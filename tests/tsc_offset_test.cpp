@@ -92,6 +92,12 @@ void testSyncBetweenRunsIsAppliedToAnExistingVcpu()
     CHECK(amdhv::tsc::chooseOffset(0x01, 1, 1, 1) == amdhv::tsc::OffsetChoice::None);
 }
 
+void testSleepLossOnlyWhenTheTscWentBackwards()
+{
+    CHECK(amdhv::tsc::sleepLoss(1000000, 500) == 999500);
+    CHECK(amdhv::tsc::sleepLoss(1000, 5000) == 0);
+}
+
 } // namespace
 
 int main()
@@ -102,6 +108,7 @@ int main()
     testRelativeIsAddedOnce();
     testSyncTscConsumesTheRelativeRequest();
     testSyncBetweenRunsIsAppliedToAnExistingVcpu();
+    testSleepLossOnlyWhenTheTscWentBackwards();
     if (fails) {
         printf("tsc_offset_test: %d failure(s)\n", fails);
         return 1;

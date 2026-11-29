@@ -6,6 +6,7 @@
 #include "Log.hpp"
 #include "SleepPolicy.hpp"
 #include "SVM.hpp"
+#include "TscOffset.hpp"
 #include "X86.hpp"
 
 namespace {
@@ -47,6 +48,23 @@ volatile bool             gReadMsrs = true;   /* set before the probe rendezvous
 volatile bool             gSuspended;
 volatile bool             gStopping;           /* disableAll() rendezvous: no new guest entries */
 uint64_t                  gSleepEpoch;          /* bumped on suspend/resume: see SleepPolicy.hpp */
+uint64_t                  gTscBeforeSleep;
+volatile bool             gWakeTscPending;
+uint64_t                  gHostTscLoss;
+
+uint64_t readTsc()
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+void recordWakeTsc()
+{
+    if (!__atomic_exchange_n(&gWakeTscPending, false, __ATOMIC_ACQ_REL))
+        return;
+    __atomic_add_fetch(&gHostTscLoss, amdhv::tsc::sleepLoss(gTscBeforeSleep, readTsc()), __ATOMIC_RELEASE);
+}
 
 /**
  * @brief Check whether a CPU can run SVM guests.
@@ -414,6 +432,8 @@ void noteSuspend()
     if (!gWantEnabled && __atomic_load_n(&gActive, __ATOMIC_ACQUIRE) == 0)
         return;
     amdhv::svm::beginSuspend(gSuspended, gSleepEpoch);
+    gTscBeforeSleep = readTsc();
+    __atomic_store_n(&gWakeTscPending, true, __ATOMIC_RELEASE);
 }
 
 /**
@@ -421,7 +441,13 @@ void noteSuspend()
  */
 void noteResume()
 {
+    recordWakeTsc();
     amdhv::svm::noteWake(gSleepEpoch);
+}
+
+uint64_t hostTscLoss()
+{
+    return __atomic_load_n(&gHostTscLoss, __ATOMIC_ACQUIRE);
 }
 
 /**
@@ -459,6 +485,7 @@ void suspend()
  */
 uint32_t resume()
 {
+    recordWakeTsc();
     if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
         return 0;
     if (!gWantEnabled) {

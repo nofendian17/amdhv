@@ -70,10 +70,9 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     if (fFirstRun) {
         fFirstRun = false;
         /* A wrong VMCB here shows up as VMEXIT_INVALID, anything worse as a panic: leave a trail. */
-        AMDHV_SYNC("vCPU %u: first VMRUN, rip=0x%llx cs.base=0x%llx efer=0x%llx cr0=0x%llx nCr3=0x%llx", fIndex,
+        AMDHV_SYNC("vCPU %u: first VMRUN, rip=0x%llx cs.base=0x%llx efer=0x%llx cr0=0x%llx space=%u", fIndex,
                  (unsigned long long)v->save.rip, (unsigned long long)v->save.cs.base,
-                 (unsigned long long)v->save.efer, (unsigned long long)v->save.cr0,
-                 (unsigned long long)v->control.nestedCr3);
+                 (unsigned long long)v->save.efer, (unsigned long long)v->save.cr0, fSpace);
     }
 
     /*
@@ -86,6 +85,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     if (amdhv::svm::needsReload(fSleepEpoch, sleepEpoch)) {
         fSleepEpoch = sleepEpoch;
         fVmcs.markAllDirty();
+        fVmcs.compensateHostTscLoss(svm::hostTscLoss());
         __atomic_store_n(&fForceTlbFlush, 1, __ATOMIC_RELEASE);
     }
 
@@ -115,6 +115,12 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             carryErr  = v->control.eventInjErr;
             v->control.eventInj    = 0;
             v->control.eventInjErr = 0;
+        }
+    };
+    auto reinjectInterruptedEvent = [&]() {
+        if (v->control.exitIntInfo & (1u << 31)) {
+            v->control.eventInj    = v->control.exitIntInfo;
+            v->control.eventInjErr = v->control.exitIntInfoErr;
         }
     };
 
@@ -235,6 +241,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         if (epochNow != fSleepEpoch) {
             fSleepEpoch = epochNow;
             fVmcs.markAllDirty();
+            fVmcs.compensateHostTscLoss(svm::hostTscLoss());
             __atomic_store_n(&fForceTlbFlush, 1, __ATOMIC_RELEASE);
             fLastCpu = -1;
         }
@@ -343,6 +350,8 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         amdhv::fpu::restoreTs(wasTs);
 
         __asm__ volatile("movq %0, %%cr2" : : "r"(hostCr2));
+        if (v->control.exitCode == EXIT_EXCP_MC)
+            __asm__ volatile("int $0x12");
         ml_set_interrupts_enabled(ints);   /* a pending host interrupt is taken right here */
 
         if (svmFix > 0) {
@@ -383,17 +392,46 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         v->control.eventInj    = 0;
         v->control.eventInjErr = 0;
 
+        if (code == EXIT_EXCP_MC) {
+            reinjectInterruptedEvent();
+            continue;
+        }
+        if (code == EXIT_EXCP_DB || code == EXIT_EXCP_AC) {
+            using namespace amdhv::vmx;
+            const unsigned vector = code == EXIT_EXCP_DB ? EXC_DB : EXC_AC;
+            const uint32_t interrupted = v->control.exitIntInfo;
+            const bool interruptedSameException = ((interrupted >> 8) & 7) == INTR_HW_EXC && (interrupted & 0xFF) == vector;
+            const bool interruptedOtherEvent = (interrupted & INTR_VALID) && !interruptedSameException;
+            if (!fVmcs.clientInterceptsException(vector) && !interruptedOtherEvent) {
+                const uint64_t dr7 = fVmcs.get(F_GUEST_DR7);
+                if (vector == EXC_DB && (dr7 & DR7_GD))
+                    fVmcs.write(F_GUEST_DR7, dr7 & ~DR7_GD);
+                bool software = false;
+                v->control.eventInj    = eventInjFromVmx(INTR_VALID | (INTR_HW_EXC << 8) | vector |
+                                                         (vectorHasErrorCode(vector) ? INTR_ERRCODE : 0), &software);
+                v->control.eventInjErr = 0;
+                if (amdhv::run::expired(mach_absolute_time(), sliceDeadline)) {
+                    timeslice = true;
+                    if (deadlineIsStop)
+                        syntheticReason = amdhv::vmx::VMX_PREEMPTION_TIMER;
+                    takePendingEvent();
+                    break;
+                }
+                continue;
+            }
+        }
+
         /*
          * In-kernel APIC: serve absolute MOV accesses to the LAPIC (0xFEE00000) and I/O APIC
          * (0xFEC00000) pages from the models when the page is not mapped. Only act when the decoded
          * address equals the faulting GPA; anything else still goes to the userspace VMM.
          */
         /* With DecodeAssists the VMCB carries the faulting instruction bytes, independent of guest
-         * paging. Without it, guestBytes() needs a guest PHYSICAL address while save.rip is guest
+         * paging. Without it, guestBytesLocked() needs a guest PHYSICAL address while save.rip is guest
          * LINEAR; with paging on they differ, so leave decoding to the userspace VMM. KVM makes the
          * same choice in svm_handle_page_fault() (insn_bytes vs. decoding from guest memory). */
         const bool guestPaging = (v->save.cr0 & AMDHV_CR0_PG) != 0;
-        if (fApicAccel && fApicLapic && code == EXIT_NPF && amdhv_npf_gpa_valid(v->control.exitInfo1)) {
+        if (fApicAccel && fApicLapic && code == EXIT_NPF && amdhv_npf_final_translation(v->control.exitInfo1)) {
             const uint64_t fault = v->control.exitInfo2;
             const uint32_t offL = amdhv::apic::mmioOffset(fault, 0xFEE00000ull);
             const uint32_t offI = fApicIoApic ? amdhv::apic::mmioOffset(fault, 0xFEC00000ull) : 0xFFFFFFFFu;
@@ -405,7 +443,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                     op = amdhv::apic::decodeMmioAssist(v->control.insnBytes, v->control.insnLen, fault);
                 } else if (!guestPaging) {
                     uint8_t insn[8] = {0};   /* 66 + 67 + opcode + modrm + disp32 */
-                    if (fShared->guestBytes(fSpace, v->save.rip, insn, sizeof(insn))) {
+                    if (fShared->guestBytesLocked(fSpace, v->save.rip, insn, sizeof(insn))) {
                         op = amdhv::apic::decodeMmio(insn, sizeof(insn));
                         if (op.disp != fault)
                             op.valid = false;
@@ -545,10 +583,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
 
         if (code == EXIT_INTR || code == EXIT_NMI) {
             /* An event that was being delivered when the host interrupt came in must be injected again. */
-            if (v->control.exitIntInfo & (1u << 31)) {
-                v->control.eventInj    = v->control.exitIntInfo;
-                v->control.eventInjErr = v->control.exitIntInfoErr;
-            }
+            reinjectInterruptedEvent();
             /* The host needed the CPU. It has it now; run on unless the slice is over. */
             if (amdhv::run::expired(mach_absolute_time(), sliceDeadline) && !injectionWaiting()) {
                 timeslice = true;
@@ -589,10 +624,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             if (val <= 0xF) {                               /* anything else is a #GP the client emulates */
                 v->control.intCtl = (v->control.intCtl & ~0xFFu) | (uint32_t)val;
                 v->save.rip       = v->control.nextRip;
-                if (v->control.exitIntInfo & (1u << 31)) {  /* an event that was being delivered goes in again */
-                    v->control.eventInj    = v->control.exitIntInfo;
-                    v->control.eventInjErr = v->control.exitIntInfoErr;
-                }
+                reinjectInterruptedEvent();                 /* an event that was being delivered goes in again */
                 if (val < fVmcs.tprThreshold()) {
                     timeslice = true;
                     syntheticReason = amdhv::vmx::VMX_TPR_BELOW_THRESHOLD;
@@ -629,7 +661,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             fHaveNextRip  = v->control.nextRip != 0;
             vmxTranslated = true;
             uint32_t perm = 0;
-            if (code == EXIT_NPF && amdhv_npf_gpa_valid(v->control.exitInfo1))
+            if (code == EXIT_NPF)
                 perm = fShared->spacePerm(fSpace, v->control.exitInfo2 & ~(uint64_t)0xFFF);
             if (!fVmcs.recordExit(perm)) {
                 vmxTranslated = false;

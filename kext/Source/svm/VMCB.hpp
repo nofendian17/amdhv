@@ -206,6 +206,9 @@ enum : uint8_t { TLB_DO_NOTHING = 0, TLB_FLUSH_ALL = 1, TLB_FLUSH_BY_ASID = 3 };
 
 /* SVM exit codes the kernel itself cares about (users get the raw value too). */
 enum : uint64_t {
+    EXIT_EXCP_DB  = 0x41,
+    EXIT_EXCP_AC  = 0x51,
+    EXIT_EXCP_MC  = 0x52,
     EXIT_INTR     = 0x60,
     EXIT_NMI      = 0x61,
     EXIT_SMI      = 0x62,

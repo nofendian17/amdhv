@@ -21,6 +21,11 @@ inline uint64_t guestOffset(uint64_t clockBase, uint64_t clockAdjust, uint64_t r
     return (clockAdjust - clockBase) + relative;
 }
 
+inline uint64_t sleepLoss(uint64_t tscBeforeSleep, uint64_t tscAfterWake)
+{
+    return tscAfterWake < tscBeforeSleep ? tscBeforeSleep - tscAfterWake : 0;
+}
+
 /* The framework sets flag bit 0x100 in the rw slice for hv_vcpu_set_tsc_relative. */
 constexpr uint64_t kRelativeFlag = 0x100ull;
 
