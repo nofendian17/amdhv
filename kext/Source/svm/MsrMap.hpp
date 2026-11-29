@@ -20,6 +20,8 @@ namespace msr {
 
 enum : uint32_t {
     MSR_TSC            = 0x10,
+    MSR_SPEC_CTRL      = 0x48,
+    MSR_PRED_CMD       = 0x49,
     MSR_SYSENTER_CS    = 0x174,
     MSR_SYSENTER_ESP   = 0x175,
     MSR_SYSENTER_EIP   = 0x176,
@@ -40,8 +42,59 @@ enum Kind : uint8_t {
     K_VMCB,          /* a plain 64-bit slot in the VMCB */
     K_TSC,           /* guest TSC = host TSC + VMCB tsc offset */
     K_EFER,          /* the guest EFER, with SVME hidden */
-    K_TSC_AUX        /* RDTSCP's value: not in the VMCB, the kext swaps the real MSR around VMRUN */
+    K_TSC_AUX,       /* RDTSCP's value: not in the VMCB, the kext swaps the real MSR around VMRUN */
+    K_SPEC_CTRL,
+    K_PRED_CMD
 };
+
+enum : uint64_t {
+    SPEC_CTRL_IBRS  = 1ull << 0,
+    SPEC_CTRL_STIBP = 1ull << 1,
+    SPEC_CTRL_SSBD  = 1ull << 2,
+    SPEC_CTRL_PSFD  = 1ull << 7,
+    PRED_CMD_IBPB   = 1ull << 0
+};
+
+enum : unsigned {
+    CPUID_80000008_EBX_IBPB  = 12,
+    CPUID_80000008_EBX_IBRS  = 14,
+    CPUID_80000008_EBX_STIBP = 15,
+    CPUID_80000008_EBX_SSBD  = 24,
+    CPUID_80000008_EBX_PSFD  = 28,
+    CPUID_8000000A_EDX_V_SPEC_CTRL = 20
+};
+
+struct SpecCtrlCaps {
+    bool     specCtrl;
+    bool     predCmd;
+    bool     hostSwapsSpecCtrl;
+    uint64_t specCtrlBits;
+};
+
+static inline SpecCtrlCaps specCtrlCaps(uint32_t cpuid80000008Ebx, uint32_t cpuid8000000AEdx)
+{
+    auto has = [](uint32_t reg, unsigned bit) { return ((reg >> bit) & 1) != 0; };
+    SpecCtrlCaps c = { false, false, false, 0 };
+    if (has(cpuid80000008Ebx, CPUID_80000008_EBX_IBRS))  c.specCtrlBits |= SPEC_CTRL_IBRS;
+    if (has(cpuid80000008Ebx, CPUID_80000008_EBX_STIBP)) c.specCtrlBits |= SPEC_CTRL_STIBP;
+    if (has(cpuid80000008Ebx, CPUID_80000008_EBX_SSBD))  c.specCtrlBits |= SPEC_CTRL_SSBD;
+    c.specCtrl = c.specCtrlBits != 0;
+    if (c.specCtrl && has(cpuid80000008Ebx, CPUID_80000008_EBX_PSFD))
+        c.specCtrlBits |= SPEC_CTRL_PSFD;
+    c.predCmd = has(cpuid80000008Ebx, CPUID_80000008_EBX_IBPB);
+    c.hostSwapsSpecCtrl = c.specCtrl && has(cpuid8000000AEdx, CPUID_8000000A_EDX_V_SPEC_CTRL);
+    return c;
+}
+
+static inline bool specCtrlValueValid(uint64_t value, const SpecCtrlCaps &caps)
+{
+    return caps.specCtrl && (value & ~caps.specCtrlBits) == 0;
+}
+
+static inline bool predCmdValueValid(uint64_t value, const SpecCtrlCaps &caps)
+{
+    return caps.predCmd && (value & ~PRED_CMD_IBPB) == 0;
+}
 
 struct Info {
     Kind     kind;
@@ -66,6 +119,8 @@ static inline Info info(uint32_t msr)
     case MSR_TSC:            return { K_TSC, 0, 8, 64 };
     case MSR_EFER:           return { K_EFER, AMDHV_MSR_SAVE(efer), 8, 64 };
     case MSR_TSC_AUX:        return { K_TSC_AUX, 0, 8, 32 };
+    case MSR_SPEC_CTRL:      return { K_SPEC_CTRL, AMDHV_MSR_SAVE(specCtrl), 8, 64 };
+    case MSR_PRED_CMD:       return { K_PRED_CMD, 0, 8, 64 };
     case MSR_PAT:            return { K_VMCB, AMDHV_MSR_SAVE(gPat), 8, 64 };
     case MSR_SYSENTER_CS:    return { K_VMCB, AMDHV_MSR_SAVE(sysenterCs), 8, 32 };
     case MSR_SYSENTER_ESP:   return { K_VMCB, AMDHV_MSR_SAVE(sysenterEsp), 8, 64 };
@@ -81,35 +136,31 @@ static inline Info info(uint32_t msr)
     }
 }
 
-/**
- * @brief Check whether an MSR is an Intel-only speculation MSR.
- *
- * @param msr MSR index.
- *
- * @return The bool result.
- */
-static inline bool intelOnlySpecMsr(uint32_t msr)
+static inline bool hostHasSpeculationMsr(Kind kind, const SpecCtrlCaps &caps)
 {
-    return msr == 0x48 || msr == 0x49;
+    return (kind == K_SPEC_CTRL && caps.specCtrl) || (kind == K_PRED_CMD && caps.predCmd);
 }
 
 /**
  * @brief Check whether an MSR must stay intercepted for host safety.
  *
  * @param msr MSR index.
+ * @param caps The host's speculation-control MSRs.
  *
  * @return The bool result.
  */
-static inline bool mustIntercept(uint32_t msr)
+static inline bool mustIntercept(uint32_t msr, const SpecCtrlCaps &caps)
 {
     Info i = info(msr);
+    if (i.kind == K_SPEC_CTRL)
+        return !caps.hostSwapsSpecCtrl;
     /*
      * EFER and TSC are host-safety intercepts. Any MSR the AMD core does not model must stay
      * intercepted too: the framework's cache mirrors Intel numbering, so enabling one of those
      * numbers native clears the MSRPM bits and a Zen guest takes #GP on RDMSR/WRMSR. Answering
      * success while keeping the intercept (Vm.cpp) leaves the emulation to the client.
      */
-    return i.kind == K_EFER || i.kind == K_TSC || i.kind == K_UNKNOWN || intelOnlySpecMsr(msr);
+    return i.kind == K_EFER || i.kind == K_TSC || i.kind == K_UNKNOWN || i.kind == K_PRED_CMD;
 }
 
 /* Is `msr` an address a guest could even write to the 8 KiB map? */

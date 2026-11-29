@@ -122,6 +122,14 @@ void testHostExceptionsAndCpl()
     CHECK(f.vmcb.control.tscOffset == 100);
     f.st.compensateHostTscLoss(25);
     CHECK(f.vmcb.control.tscOffset == 120);
+
+    f.vmcb.control.clean = kCleanableMask;
+    f.st.loadTscOffset(1000, 40);
+    CHECK(f.vmcb.control.tscOffset == 1000 && (f.vmcb.control.clean & (1u << CLEAN_INTERCEPTS)) == 0);
+    f.st.compensateHostTscLoss(40);
+    CHECK(f.vmcb.control.tscOffset == 1000);
+    f.st.compensateHostTscLoss(50);
+    CHECK(f.vmcb.control.tscOffset == 1010);
 }
 
 void testShadowAndErrors()

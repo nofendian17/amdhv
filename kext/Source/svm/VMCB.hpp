@@ -97,6 +97,8 @@ struct AMDHV_PACKED Save {
     uint64_t gPat;               /* 0x268 */
     uint64_t dbgctl;             /* 0x270 */
     uint64_t brFrom, brTo, lastExcFrom, lastExcTo;  /* 0x278 .. 0x290 */
+    uint8_t  rsvd6[0x2E0 - 0x298];
+    uint64_t specCtrl;
 };
 
 struct AMDHV_PACKED Vmcb {
@@ -163,6 +165,7 @@ AMDHV_VMCB_SAVE(sysenterEip,  0x238);
 AMDHV_VMCB_SAVE(cr2,    0x240);
 AMDHV_VMCB_SAVE(gPat,   0x268);
 AMDHV_VMCB_SAVE(dbgctl, 0x270);
+AMDHV_VMCB_SAVE(specCtrl, 0x2E0);
 #undef AMDHV_VMCB_SAVE
 
 /* The save area starts at VMCB offset 0x400. */

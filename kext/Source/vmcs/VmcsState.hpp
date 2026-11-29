@@ -266,6 +266,12 @@ public:
         markDirty(amdhv::vmcb::CLEAN_INTERCEPTS);
     }
     void adoptHostTscLoss(uint64_t hostTscLoss) { fHostTscLoss = hostTscLoss; }
+    void loadTscOffset(uint64_t offset, uint64_t hostTscLoss)
+    {
+        fVmcb->control.tscOffset = offset;
+        fHostTscLoss = hostTscLoss;
+        markDirty(amdhv::vmcb::CLEAN_INTERCEPTS);
+    }
 
 private:
     Result store(uint32_t enc, uint64_t value)

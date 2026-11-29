@@ -27,8 +27,10 @@
 #include "Npt.hpp"
 #include "SpacePool.hpp"
 #include "VmcsState.hpp"
+#include "TscOffset.hpp"
 #include "PhysMem.hpp"
 #include "VMCB.hpp"
+#include "MsrMap.hpp"
 
 namespace amdhv {
 
@@ -82,6 +84,10 @@ public:
     void     detach(com_amdhv_AMDHVVm *vcpu);
     void     kickAll();
 
+    void     syncTsc(uint64_t offset, uint64_t hostTscLoss);
+    bool     readTscSync(amdhv::tsc::Sync *out) const { return fTscSync.readUnlessPublishing(out); }
+    uint64_t tscSyncGeneration() const { return fTscSync.generation(); }
+
     /* A pinned buffer (user or kernel) and how many NPT pages still point into it. */
     struct Backing {
         IOMemoryDescriptor *md;
@@ -111,6 +117,7 @@ private:
     uint64_t                  fPagesMapped;
     volatile uint64_t         fTlbGen;    /* bumped whenever the nested page tables change */
     hv_ion_grp_t             *fIon;       /* xnu's PIO notifier group, owned by this VM */
+    amdhv::tsc::SyncCell      fTscSync;
 };
 
 class com_amdhv_AMDHVVm : public OSObject {
@@ -162,6 +169,8 @@ public:
      * take its next interrupt (up to 10 ms later, too slow for a guest that expects a 250-1000 Hz timer).
      */
     void     kick();
+    void     exitGuestMode();
+    uint64_t tscSyncApplied() const { return __atomic_load_n(&fTscSyncApplied, __ATOMIC_ACQUIRE); }
     /* hv_vcpu_invalidate_tlb: flush this vCPU's guest TLB on its next entry. */
     void     forceTlbFlush() { __atomic_store_n(&fForceTlbFlush, 1, __ATOMIC_RELEASE); }
 
@@ -186,7 +195,12 @@ public:
 private:
     bool     setup();
     void     resetLocked(uint16_t cs, uint16_t ip);
+    void     applyPendingTscSync(uint64_t hostTscLoss);
     void     dumpVmcb(const char *why);
+    IOReturn speculationMsrOp(uint32_t op, uint32_t msr, uint64_t value, uint64_t *out);
+    uint64_t guestSpecCtrl() const;
+    bool     writeGuestSpecCtrl(uint64_t value);
+    bool     writeGuestPredCmd(uint64_t value);
 
     IOLock                   *fLock;
     com_amdhv_AMDHVVmShared *fShared;
@@ -210,6 +224,7 @@ private:
     volatile uint32_t         fForceTlbFlush;    /* hv_vcpu_invalidate_tlb asked for a flush */
     uint64_t                  fTlbGenSeen;       /* the tlbGen this vCPU last flushed for */
     uint64_t                  fSleepEpoch;       /* svm::sleepEpoch() this VMCB was last valid for */
+    uint64_t                  fTscSyncApplied;
     uint32_t                  fAsid;             /* this vCPU's SVM ASID (0 = none, share the host's) */
     volatile uint32_t         fSpace;            /* hv_vm_space_t this vCPU runs in (0 = default) */
     bool                      fHasFlushByAsid;   /* CPUID Fn8000_000A EDX bit 6: TLB_CONTROL 3 is valid */
@@ -220,6 +235,8 @@ private:
     bool                      fAsidMode;         /* amdhv_asid=0: flush on every entry, as before */
     int                       fLastCpu;          /* CPU this vCPU last entered the guest on, -1 = none */
     int                       fRunCpu;           /* CPU inside VMRUN, -1 when none; atomic: kick() reads it from another thread */
+    amdhv::msr::SpecCtrlCaps    fSpecCaps;
+    uint64_t                  fSoftwareSwappedSpecCtrl;
     amdhv::GuestGprs            fGprs;
     bool                      fFirstRun;
     bool                      fHaveNextRip;

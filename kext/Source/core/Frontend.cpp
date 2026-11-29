@@ -168,7 +168,6 @@ struct HvVcpu {
     uint32_t cpuidSub;
     uint64_t cr2Page;          /* the CR2 word of the page as this driver last left it: a different value is the client's write (an injected #PF needs it) and is applied */
     uint64_t tprPage;          /* the TPR word of the page as this driver last left it: the client's write is applied when it differs */
-    uint64_t tscAppliedGen;    /* VM sync generation already written to this vCPU's VMCB */
     bool     tprLogged;        /* the client's first TPR-shadow use is logged once */
     uint8_t  managedIdx[256];  /* position in the list -> MSR cache index, 0 = a hole */
     amdhv::apic::LapicState lapic;  /* in-kernel APIC state of this vCPU */
@@ -185,10 +184,8 @@ struct HvVm {
     com_amdhv_AMDHVVmShared *shared;   /* the nested page tables and the guest memory pinned from the client */
     uint32_t fpStride;                         /* bytes per vCPU in the two FP-state arrays */
     uint32_t roArrOff;                         /* offset of the per-vCPU 4 KiB pages (managed MSR lists) in the ro area */
-    uint64_t tscOffset;                        /* from hv_vm_sync_tsc, handed to vCPUs created later */
-    bool     tscValid;
     IOLock  *tscLock;                          /* serialises vm_sync_tsc with a run's TSC decision */
-    volatile uint64_t tscGen;                  /* bumped by every vm_sync_tsc */
+    uint64_t clockHostTscLoss;
     bool     apicAccel;                        /* created with HV_VM_ACCEL_APIC (opt-in, see gApicAccel) */
     uint64_t caps[amdhv::vmx::CAP_COUNT];      /* the VMX capability words this VM's client was shown (HV_VMX_CAP_*), also what thread trap 12 answers from */
     amdhv::apic::IoApicState ioapic;           /* in-kernel APIC state (opt-in VMs) */
@@ -297,6 +294,7 @@ HvVm *vmCreate(uint64_t *info, IOReturn *err)
         vmFree(vm);
         return nullptr;
     }
+    vm->clockHostTscLoss = amdhv::svm::hostTscLoss();
 
     uint32_t fpStride = (xsaveBytes() + 63u) & ~63u;
     uint32_t roOffArr = roundPage(kRoFpOff + kMaxVcpus * fpStride);
@@ -520,10 +518,6 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
     memset(v->ro + kRoMsrPos, 0xff, amdhv::hv::kMsrCacheMax + 1);               /* no MSR is managed yet */
     v->msrPage = vm->kva[1] + vm->roArrOff + id * 0x1000u;
     bzero(v->msrPage, 0x1000);
-    if (vm->tscValid) {
-        v->cpu->vmcsWrite(0x2010, vm->tscOffset);      /* a vCPU created after hv_vm_sync_tsc gets the same offset */
-        v->tscAppliedGen = vm->tscGen;                 /* already applied: the next run must not redo it */
-    }
     vm->vcpu[id] = v;
     vm->nVcpus++;
     IOLockUnlock(vm->lock);
@@ -643,6 +637,22 @@ inline void msrSetValid(HvVcpu *v, unsigned idx, bool on)
         *msrValidWord(v, idx >> 6) |= 1ull << (idx & 63);
     else
         *msrValidWord(v, idx >> 6) &= ~(1ull << (idx & 63));
+}
+
+constexpr unsigned kSpecCtrlCacheIndex = 7;
+
+inline bool msrIsManaged(HvVcpu *v, unsigned idx) { return v->ro[kRoMsrPos + idx] != 0xff; }
+
+void refreshCachedMsrFromCore(HvVcpu *v, unsigned idx, uint32_t msr)
+{
+    if (amdhv::hv::kMsrOfIdx[idx] != msr || msrIsManaged(v, idx) || !msrIsValid(v, idx))
+        return;
+    uint64_t coreValue = 0;
+    if (v->cpu->msrOp(AMDHV_MSR_READ, msr, 0, &coreValue) != kIOReturnSuccess)
+        return;
+    *msrValWord(v, idx) = coreValue;
+    v->applied[idx] = coreValue;
+    v->appliedKnown[idx] = 1;
 }
 constexpr unsigned R_XCR0 = 50, R_DR0 = 41, R_DR4 = 45, R_DR5 = 46, R_DR6 = 47;   /* registers kept in the page, by the framework's numbers */
 
@@ -873,6 +883,17 @@ kern_return_t tSetMsrAccess(void *target, uint64_t arg)
     return (arg >> 32) ? managedOn(v, (unsigned)arg) : managedOff(v, (unsigned)arg);
 }
 
+void foldHostTscLossIntoClockLocked(HvVm *vm)
+{
+    const uint64_t hostTscLoss = amdhv::svm::hostTscLoss();
+    if (hostTscLoss == vm->clockHostTscLoss)
+        return;
+    uint64_t *clockAdjust = reinterpret_cast<uint64_t *>(vm->kva[2] + 8);
+    const uint64_t rebased = __atomic_load_n(clockAdjust, __ATOMIC_RELAXED) + (hostTscLoss - vm->clockHostTscLoss);
+    __atomic_store_n(clockAdjust, rebased, __ATOMIC_RELEASE);
+    vm->clockHostTscLoss = hostTscLoss;
+}
+
 /** hv_vm_sync_tsc: the guest sees `tsc` now; every vCPU gets the same offset. */
 kern_return_t tVmSyncTsc(void *target, uint64_t tsc)
 {
@@ -880,16 +901,14 @@ kern_return_t tVmSyncTsc(void *target, uint64_t tsc)
     HvVm *vm = static_cast<HvVm *>(target);
     if (!vmPin(vm))
         return vm ? kHvBusy : kHvNoDev;
+    const uint64_t hostTscLoss = amdhv::svm::hostTscLoss();
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     uint64_t offset = tsc - (((uint64_t)hi << 32) | lo);
     IOLockLock(vm->lock);
     IOLockLock(vm->tscLock);
-    vm->tscOffset = offset;
-    vm->tscValid = true;
-    /* The actual VMCB write is deferred to the next run, which holds fLock. Doing it here while
-     * holding vm->lock would invert the vm->lock -> tscLock -> fLock order against a run. */
-    __atomic_add_fetch(&vm->tscGen, 1, __ATOMIC_RELEASE);
+    foldHostTscLossIntoClockLocked(vm);
+    vm->shared->syncTsc(offset, hostTscLoss);
     for (unsigned id = 0; id < kMaxVcpus; id++)
         if (vm->vcpu[id]) {
             uint64_t *flags = reinterpret_cast<uint64_t *>(vm->vcpu[id]->rw);
@@ -948,7 +967,8 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
         *r8_15[i] = *gprWord(v, R_R8 + i);
     IOLockLock(v->vm->tscLock);
     const uint64_t flags = *reinterpret_cast<uint64_t *>(v->rw);   /* 0x01 slots, 0x04 MSRs, 0x08 misc; 0x20 XCR0, 0x40 DRs, 0x80 FP state, 0x100 TSC */
-    const uint64_t tscGenAtEntry = (uint64_t)__atomic_load_n(&v->vm->tscGen, __ATOMIC_ACQUIRE);
+    const uint64_t tscGenAtEntry = v->vm->shared->tscSyncGeneration();
+    foldHostTscLossIntoClockLocked(v->vm);
     IOLockUnlock(v->vm->tscLock);
     uint64_t dirty[2] = {*dirtyWord(v, 0), *dirtyWord(v, 1)};
     auto isDirty = [&](unsigned slot) { return (dirty[slot >> 6] >> (slot & 63)) & 1; };
@@ -1012,9 +1032,9 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
      * flag 0x100. The guest must read hv_tsc_clock() + value, and hv_tsc_clock() is rdtsc plus the
      * commpage's (adjust - base), so both terms go into the VMCB TSC offset. */
     IOLockLock(v->vm->tscLock);
-    const uint64_t tscGenNow = (uint64_t)__atomic_load_n(&v->vm->tscGen, __ATOMIC_ACQUIRE);
+    const uint64_t tscGenNow = v->vm->shared->tscSyncGeneration();
     const amdhv::tsc::OffsetChoice tscChoice =
-        amdhv::tsc::chooseOffset(flags, tscGenAtEntry, tscGenNow, v->tscAppliedGen);
+        amdhv::tsc::chooseOffset(flags, tscGenAtEntry, tscGenNow, cpu->tscSyncApplied());
     if (tscChoice == amdhv::tsc::OffsetChoice::Relative) {
         const volatile uint64_t *comm = reinterpret_cast<const volatile uint64_t *>(v->vm->kva[2]);
         const uint64_t rel = *reinterpret_cast<const uint64_t *>(v->rw + kRwTscRelative);
@@ -1025,18 +1045,6 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
             if (OSIncrementAtomic(&tscLogged) < 3)
                 AMDHV_INFO("hv front end: TSC offset %#llx refused by the core (0x%x)", (unsigned long long)off,
                          (unsigned)tr);
-        }
-    } else if (tscChoice == amdhv::tsc::OffsetChoice::Sync && v->vm->tscValid) {
-        /* The sync may have landed before this run even started: this vCPU's VMCB has not taken
-         * the VM-wide offset yet, so it wins over a relative request captured at entry. */
-        IOReturn tr = cpu->vmcsWrite(0x2010, v->vm->tscOffset);
-        if (tr != kIOReturnSuccess) {
-            static volatile SInt32 syncLogged;
-            if (OSIncrementAtomic(&syncLogged) < 3)
-                AMDHV_INFO("hv front end: VM-wide TSC offset %#llx refused by the core (0x%x)",
-                           (unsigned long long)v->vm->tscOffset, (unsigned)tr);
-        } else {
-            v->tscAppliedGen = tscGenNow;             /* retry on the next run if the write was refused */
         }
     }
     IOLockUnlock(v->vm->tscLock);
@@ -1120,7 +1128,7 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     if (v->vm->apicAccel) {
         /* Task traps 10/11 deliver IRQs into these same models, so serialize the whole APIC feed
          * with them. The lock is dropped before runEx() takes the core's fLock; the order here is
-         * vm->lock -> fLock, the same as tVmSyncTsc's vm->lock -> tscLock -> fLock. */
+         * vm->lock -> fLock; tVmSyncTsc takes vm->lock -> tscLock -> fRegLock and never fLock. */
         IOLockLock(v->vm->lock);
         if (v->id == 0) {
             for (unsigned p = 0; p < 2; p++) {
@@ -1221,6 +1229,7 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
         }
         msrSetValid(v, idx, false);                     /* so that a read goes to the list */
     }
+    refreshCachedMsrFromCore(v, kSpecCtrlCacheIndex, amdhv::msr::MSR_SPEC_CTRL);
 
     /* 3. What happened: the registers into the page, the exit information into its slots, exactly those valid. */
     const AMDHVRegs &o = v->out.regs;

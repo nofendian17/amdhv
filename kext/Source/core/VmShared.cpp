@@ -265,6 +265,17 @@ void com_amdhv_AMDHVVmShared::kickAll()
     IOLockUnlock(fRegLock);
 }
 
+void com_amdhv_AMDHVVmShared::syncTsc(uint64_t offset, uint64_t hostTscLoss)
+{
+    IOLockLock(fRegLock);
+    fTscSync.publishSerialised(offset, hostTscLoss);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < AMDHV_MAX_VCPUS_PER_VM; i++)
+        if (fVcpus[i])
+            fVcpus[i]->exitGuestMode();
+    IOLockUnlock(fRegLock);
+}
+
 /* Called for every page that stops pointing into `b`. The last one unpins and frees it. */
 void com_amdhv_AMDHVVmShared::dropPage(Backing *b)
 {
