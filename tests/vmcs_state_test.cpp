@@ -211,7 +211,11 @@ void testControls()
     f.st.applyControls();
     CHECK((c.interceptVec3 & (V3_RDTSC | V3_RDPMC)) == (V3_RDTSC | V3_RDPMC));
     CHECK(c.interceptVec4 & V4_RDTSCP_BIT);                     /* RDTSC exiting takes RDTSCP along */
-    CHECK(c.interceptCr == ((1u << 3) | (1u << 19) | (1u << 24) | (1u << 16)));   /* CR3 store, CR3 load, CR8 load, CR0 write (mask set) */
+    CHECK(c.interceptCr == ((1u << 3) | (1u << 19) | (1u << 24)));   /* CR3 store, CR3 load, CR8 load */
+    CHECK(c.interceptVec3 & V3_CR0_SEL_WRITE);                  /* CLTS must not exit while TS is the guest's */
+    f.st.write(0x6000, 0x60000008);                             /* CR0 mask: CD, NW, TS */
+    f.st.applyControls();
+    CHECK((c.interceptCr & (1u << 16)) && !(c.interceptVec3 & V3_CR0_SEL_WRITE));
     f.st.write(0x6000, 0);
     f.st.write(0x6002, 0x20);                                   /* CR4 mask: PAE */
     f.st.applyControls();

@@ -108,6 +108,8 @@ constexpr uint64_t EFER_LMA = 1ull << 10;
 constexpr uint32_t INT_CTL_V_IRQ = 1u << 8;
 constexpr uint32_t INT_CTL_V_IGN_TPR = 1u << 20;
 constexpr uint64_t CR0_PE = 1ull << 0;
+constexpr uint64_t CR0_MP = 1ull << 1;
+constexpr uint64_t CR0_TS = 1ull << 3;
 constexpr uint64_t RFLAGS_VM = 1ull << 17;
 constexpr uint64_t DR7_GD = 1ull << 13;
 constexpr uint32_t SEG_DPL_MASK = 3u << 5;
@@ -392,7 +394,9 @@ public:
          */
         if (tprShadowActive() && tprThreshold())
             cr |= 1u << (16 + 8);
-        if (get(F_CR0_MASK)) cr |= 1u << (16 + 0);
+        const uint64_t cr0Mask = get(F_CR0_MASK);
+        if (cr0Mask & (CR0_TS | CR0_MP)) cr |= 1u << (16 + 0);
+        else if (cr0Mask)                v3 |= V3_CR0_SEL_WRITE;
         if (get(F_CR4_MASK)) cr |= 1u << (16 + 4);
 
         /* Interrupt window: ask the CPU for a virtual interrupt and exit when the guest can take it. */

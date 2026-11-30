@@ -177,6 +177,7 @@ enum : uint32_t {
     V3_NMI      = 1u << 1,
     V3_SMI      = 1u << 2,
     V3_INIT     = 1u << 3,
+    V3_CR0_SEL_WRITE = 1u << 5,
     V3_CPUID    = 1u << 18,
     V3_INVD     = 1u << 22,
     V3_HLT      = 1u << 24,
