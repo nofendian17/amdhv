@@ -11,7 +11,9 @@
 #   kern.hv_support is flipped to 1 by the kext itself once the traps are registered.
 #
 # The kext is loaded unsigned via OpenCore (Kernel -> Add). This script only adds it
-# if the entry is not there yet; device properties/MinKernel are left alone.
+# if the entry is not there yet; an existing entry is left alone. Paths are relative
+# to the kext bundle: OpenCore joins BundlePath with them, so prefixing them with
+# AMDHV.kext/ makes it look for AMDHV.kext/AMDHV.kext/... and silently skips the kext.
 
 set -eu
 
@@ -36,7 +38,8 @@ PLIST="$OC/config.plist"
 
 /usr/libexec/PlistBuddy -c "Print :Kernel:Add" "$PLIST" >/dev/null 2>&1 || {
     echo "config.plist has no Kernel -> Add array, add the kext entry by hand:" >&2
-    echo "  BundlePath: AMDHV.kext  ExecutablePath: AMDHV.kext/Contents/MacOS/AMDHV  PlistPath: AMDHV.kext/Contents/Info.plist  Enabled: true" >&2
+    echo "  BundlePath: AMDHV.kext  Arch: x86_64  Enabled: true" >&2
+    echo "  ExecutablePath: Contents/MacOS/AMDHV  PlistPath: Contents/Info.plist  MinKernel/MaxKernel: empty" >&2
     exit 1
 }
 
@@ -47,8 +50,11 @@ if ! /usr/libexec/PlistBuddy -c "Print :Kernel:Add" "$PLIST" | grep -q "AMDHV.ke
     /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:BundlePath string AMDHV.kext" "$PLIST"
     /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Comment string AMDHV - Hypervisor.framework on AMD (QEMU)" "$PLIST"
     /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Enabled bool true" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:ExecutablePath string AMDHV.kext/Contents/MacOS/AMDHV" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:PlistPath string AMDHV.kext/Contents/Info.plist" "$PLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Arch string x86_64" "$PLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:ExecutablePath string Contents/MacOS/AMDHV" "$PLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:PlistPath string Contents/Info.plist" "$PLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:MinKernel string \"\"" "$PLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:MaxKernel string \"\"" "$PLIST"
     echo "added Kernel -> Add entry for AMDHV.kext"
 else
     echo "Kernel -> Add already has AMDHV.kext"
