@@ -46,6 +46,9 @@
 		<string>12.0.0</string>
 		<key>com.apple.kpi.mach</key>
 		<string>12.0.0</string>
+		<!-- hv_* traps and mp_cpus_call come from this KPI; RyzenHV declares it too. -->
+		<key>com.apple.kpi.private</key>
+		<string>12.0.0</string>
 		<key>com.apple.kpi.unsupported</key>
 		<string>12.0.0</string>
 	</dict>
