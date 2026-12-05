@@ -473,8 +473,16 @@ uint32_t com_amdhv_AMDHVVmShared::spacePerm(uint32_t space, uint64_t gpa)
  * the read lock is recursive here, as in spacePerm(). */
 bool com_amdhv_AMDHVVmShared::guestBytes(uint32_t space, uint64_t gpa, void *dst, size_t n)
 {
-    bool ok = false;
     IORWLockRead(fRw);
+    const bool ok = guestBytesLocked(space, gpa, dst, n);
+    IORWLockUnlock(fRw);
+    return ok;
+}
+
+/* Same copy, for callers already holding rw() for reading (the VMRUN loop's NptReadGuard). */
+bool com_amdhv_AMDHVVmShared::guestBytesLocked(uint32_t space, uint64_t gpa, void *dst, size_t n)
+{
+    bool ok = false;
     amdhv::npt::Table *table = tableFor(space);
     if (table) {
         uint64_t hpa = 0;
@@ -495,7 +503,6 @@ bool com_amdhv_AMDHVVmShared::guestBytes(uint32_t space, uint64_t gpa, void *dst
             }
         }
     }
-    IORWLockUnlock(fRw);
     return ok;
 }
 

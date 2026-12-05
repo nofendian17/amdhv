@@ -95,8 +95,10 @@ public:
         IODirection         dir;      /* what prepare() was called with: complete() must use the same */
     };
 
-    /* Copy `n` bytes at guest physical `gpa` in `space` into `dst`. Caller holds rw(). */
+    /* Copy `n` bytes at guest physical `gpa` in `space` into `dst`. guestBytes takes rw() for reading
+     * itself; guestBytesLocked expects the caller to hold it already. */
     bool guestBytes(uint32_t space, uint64_t gpa, void *dst, size_t n);
+    bool guestBytesLocked(uint32_t space, uint64_t gpa, void *dst, size_t n);
 
 private:
     bool     setup(task_t owner);
