@@ -341,7 +341,13 @@ int main(void)
 
     printf("stage 5: error codes\n");
     EXPECT(hv_vm_map(ram + 1, 0x200000, PAGE, HV_MEMORY_READ) != HV_SUCCESS, "an unaligned address is refused");
-    EXPECT(hv_vm_map(ram, 0x200000, PAGE, 0x100) != HV_SUCCESS, "unknown memory flags are refused");
+    EXPECT(hv_vm_map(ram, 0x200000, PAGE, 0x200) != HV_SUCCESS, "unknown memory flags are refused");
+    /* UEXEC/MAXPROT* are part of hv_memory_flags_t; the kext accepts and ignores them (NPT has no
+     * separate setting), so a client that passes the SDK's full flag set must not get HV_BAD_ARGUMENT. */
+    EXPECT(hv_vm_map(ram, 0x200000, PAGE,
+                     HV_MEMORY_READ | HV_MEMORY_UEXEC | HV_MEMORY_MAXPROT | HV_MEMORY_MAXPROT_READ) == HV_SUCCESS,
+           "SDK-only memory flags are accepted");
+    EXPECT(hv_vm_unmap(0x200000, PAGE) == HV_SUCCESS, "the SDK-flag mapping unmaps");
     uint64_t junk;
     EXPECT(hv_vmx_vcpu_read_vmcs(v, 0x12345, &junk) != HV_SUCCESS, "an unknown VMCS field is refused");
     {
