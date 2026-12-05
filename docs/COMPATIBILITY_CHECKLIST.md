@@ -93,7 +93,7 @@ and answered `HV_UNSUPPORTED` (mode 2 answers success for debugging only).
 | `hv_vm_space_destroy` | **Yes** | Trap 3 | `HV_BUSY` while a vCPU is bound; unmaps/unpins pages. |
 | `hv_vm_map` | **Yes** | Trap 4 | Pins caller pages; 4 KiB aligned; single-map cap 16 GiB. |
 | `hv_vm_unmap` | **Yes** | Trap 5 | Accepts sub-page ranges and rounds to page boundaries (needed by QEMU TPM). |
-| `hv_vm_protect` | **Yes** | Trap 6 | 4 KiB aligned; W/X imply R. |
+| `hv_vm_protect` | **Yes** | Trap 6 | 4 KiB aligned; W/X imply R. Adding W is refused (`HV_DENIED`) for a range the client mapped read-only: `mapDescriptorLocked()` falls back to a read-only wiring when the buffer cannot be pinned for writing, and re-adding W would let the guest write memory the client itself cannot. |
 | `hv_vm_map_space` | **Yes** | Framework → kext | Same as `hv_vm_map` into a named space. |
 | `hv_vm_unmap_space` | **Yes** | Framework → kext | Same as `hv_vm_unmap` from a named space. |
 | `hv_vm_protect_space` | **Yes** | Framework → kext | Same as `hv_vm_protect` in a named space. |

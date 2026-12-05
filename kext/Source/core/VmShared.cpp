@@ -605,11 +605,15 @@ IOReturn com_amdhv_AMDHVVmShared::protect(uint32_t space, uint64_t gpa, uint64_t
         return kIOReturnBadArgument;
     }
     IOReturn rc = kIOReturnSuccess;
-    for (uint64_t off = 0; off < size; off += 4096) {
-        if (!table->isMapped(gpa + off)) {
+    for (uint64_t off = 0; off < size && rc == kIOReturnSuccess; off += 4096) {
+        const Backing *b = static_cast<const Backing *>(table->lookup(gpa + off, nullptr, nullptr));
+        if (!b)
             rc = kIOReturnNotFound;   /* check everything first so a failure changes nothing */
-            break;
-        }
+        else if ((perm & amdhv::npt::PERM_W) && !b->wiredForWriting())
+            /* mapDescriptorLocked() falls back to a read-only wiring when the buffer cannot be pinned
+             * for writing.  Letting protect() add PERM_W afterwards would give the guest a write into
+             * memory the client itself could not write (e.g. a read-only firmware image). */
+            rc = kIOReturnNotPermitted;
     }
     if (rc == kIOReturnSuccess) {
         for (uint64_t off = 0; off < size; off += 4096)

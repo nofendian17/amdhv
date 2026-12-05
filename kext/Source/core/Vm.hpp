@@ -93,6 +93,10 @@ public:
         IOMemoryDescriptor *md;
         uint64_t            live;
         IODirection         dir;      /* what prepare() was called with: complete() must use the same */
+
+        /* kIODirectionIn means the descriptor accepts writes from the guest/device, which is what
+         * mapDescriptorLocked() falls back to kIODirectionOut without when a range can only be read. */
+        bool wiredForWriting() const { return (dir & kIODirectionIn) != 0; }
     };
 
     /* Copy `n` bytes at guest physical `gpa` in `space` into `dst`. guestBytes takes rw() for reading
