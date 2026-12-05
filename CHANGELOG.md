@@ -5,6 +5,33 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.6.0] — 2026-12-06
+
+### Added
+- Live guests survive host sleep. `hv_vcpu_run` now waits out an in-progress suspend instead of
+  returning `kIOReturnNotReady`, which the framework treats as fatal (a running guest died with
+  SIGILL at the suspend). The wait drops the per-vCPU lock and still honours kicks so
+  destroy/interrupt stay responsive; `kIOMessageSystemWillNotSleep` is handled through the same
+  re-enable path as resume. The wait decision lives in `suspendWait()` (`SleepPolicy.hpp`) with host
+  unit tests. Verified on hardware: repeated real S3 cycles with a live Virtualization.framework
+  guest, no crash reports, `vmInvalidExits`/`assertFailures` stay 0.
+- `scripts/sleep-test.sh`: one-cycle S3 acceptance tool (dry run by default; `--settle`, `--down-lan`).
+
+### Changed
+- Hypervisor.framework SDK alignment: `hv_vm_create()` requires the hypervisor entitlement and
+  returns `HV_DENIED`; `HV_DENIED`/`HV_FAULT` are named and `kIOReturnInternalError` maps to
+  `HV_FAULT`; the SDK's `UEXEC`/`MAXPROT*` memory flags are accepted and ignored instead of
+  rejected with `HV_BAD_ARGUMENT`.
+
+### Fixed
+- VM trap lifetime: traps re-resolve the task's current VM under lock instead of trusting the raw
+  `hv_task_target` captured at trap entry, and teardown marks the VM dying and waits for in-flight
+  traps before freeing it (`VmTargetPolicy.hpp`, host-tested).
+
+### Documentation
+- `docs/SLEEP_S3.md`: measured S3 behaviour on the validation host — wake-source mapping
+  (`GPP0 PT21 PT23` = RTL8125 LAN), the `darkwakelinger` abort window, and the verified runs.
+
 ## [0.5.1] — 2026-12-05
 
 ### Fixed
