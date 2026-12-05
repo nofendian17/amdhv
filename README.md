@@ -10,6 +10,32 @@ It is a simplified rewrite of the RyzenHV project: native mode only, no shim, no
 > **Experimental.** Test on a USB stick with its own OpenCore EFI first. Keep a working EFI **without**
 > this kext. A kernel bug is a panic.
 
+Current tree: **v0.5.0** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
+
+## Documentation
+
+The full map is in [docs/README.md](docs/README.md). Short version:
+
+| I want to… | Read |
+| --- | --- |
+| install the kext on OpenCore | [docs/INSTALL_TO_EFI.md](docs/INSTALL_TO_EFI.md) |
+| run a specific VM client | [docs/CLIENTS.md](docs/CLIENTS.md) |
+| see what one `hv_*` call answers | [docs/CAPABILITIES.md](docs/CAPABILITIES.md) |
+| check what is implemented and what is still open | [docs/COMPATIBILITY_CHECKLIST.md](docs/COMPATIBILITY_CHECKLIST.md) |
+| understand the source layout and tests | [docs/decisions/](docs/decisions) |
+| cut a release | [docs/SHIPPING.md](docs/SHIPPING.md) |
+
+## How it works
+
+1. OpenCore loads `AMDHV.kext`. `amdhv_enable_svm=1` enables AMD-V (SVM) on every usable CPU.
+2. `amdhv_hv=1` registers AMDHV's trap tables and callbacks with xnu in place of AppleHV.
+3. Unmodified clients call Hypervisor.framework; the kext maps the Intel-flavoured VMX API onto
+   VMCB/NPT and runs guests with `VMRUN`.
+4. `kern.hv_support` is flipped to `1` so clients that probe it before creating a VM proceed.
+
+Start the client **after** boot. Registration and SVM state are runtime-only; changing the kext
+means rebuild, reinstall and reboot.
+
 ## Requirements
 
 - "SVM Mode" **enabled in the BIOS**.
@@ -23,7 +49,7 @@ colima), VirtualBox, the Android emulator, or QEMU with `-accel hvf`. See
 ## Build
 
 ```bash
-make test          # 20 host tests, runs anywhere
+make test          # 22 host tests, runs anywhere
 make coverage      # same tests under gcov; data in build/cov/gcov
 make kext tools    # build/AMDHV.kext, build/amd-info, build/hvf-smoke, build/hvf-probe
 ```
@@ -62,11 +88,11 @@ Per-client guides: [docs/CLIENTS.md](docs/CLIENTS.md).
 | Android Studio emulator 37.3.10 | [ANDROID_STUDIO.md](docs/ANDROID_STUDIO.md) | Android 17 AVD boots; ADB, input and network work |
 | QEMU 11.1.3 (`-accel hvf`) | [QEMU.md](docs/QEMU.md) | Windows 10 and 11 reach Setup; Linux boots with `tsc=reliable` |
 
-These are single-host observations, not a support promise: colima, VirtualBox, Docker Desktop,
-Android Studio and QEMU are **not officially supported clients** of this project. Each guide covers
-install, verification through AMDHV and troubleshooting. What each Hypervisor.framework call answers
-on a given build is in [docs/CAPABILITIES.md](docs/CAPABILITIES.md), and `./build/hvf-probe` prints
-it live. Start the client after boot, when `kern.hv_support` is 1.
+These are single-host observations, not a support promise: **none of these clients is officially
+supported** by this project. Each guide covers install, verification through AMDHV and
+troubleshooting. What each Hypervisor.framework call answers on a given build is in
+[docs/CAPABILITIES.md](docs/CAPABILITIES.md), and `./build/hvf-probe` prints it live. Start the
+client after boot, when `kern.hv_support` is 1.
 
 ### Running Windows under QEMU
 
@@ -123,7 +149,8 @@ Everything else is on by default or diagnostics only. Do not add more unless tro
 
 ```bash
 sysctl kern.hv_support          # 1? if not: see boot-args above
-sudo build/amd-info stats       # vmRuns grows while a VM runs; vmFpuMismatches must stay 0
+sudo build/amd-info stats       # vmCreates/vmRuns/vmExits grow while a VM runs;
+                                # vmInvalidExits, assertFailures, vmFpuMismatches must stay 0
 sudo build/amd-info log -f      # live kernel log
 ```
 
@@ -170,12 +197,14 @@ kext/Source/   the kext, grouped by responsibility:
 include/       kext ⇄ tools ABI, log ring, VMCS field rules
 tools/         amd-info (the CLI above), hvf-smoke (public-API acceptance test),
                hvf-probe (which API calls this build answers, see docs/CAPABILITIES.md)
-tests/         the 20 host tests
+tests/         the 22 host tests
 scripts/       EFI install, symbol check, legacy QEMU boot test
-docs/          INSTALL_TO_EFI.md (manual install), CLIENTS.md (client index),
+docs/          README.md (documentation index), INSTALL_TO_EFI.md (manual install),
+               CLIENTS.md (client index),
                CAPABILITIES.md (API matrix),
                COMPATIBILITY_CHECKLIST.md (enablement, SVM and HVF checklist, gap register),
                APIC_PENDING.md (APIC wire format and open gaps), SHIPPING.md (release runbook),
+               decisions/ (ADRs),
                (see also CHANGELOG.md in the repo root),
                DOCKER_DESKTOP.md, KIRI.md, COLIMA.md, VIRTUALBOX.md,
                ANDROID_STUDIO.md, QEMU.md

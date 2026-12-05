@@ -3,6 +3,14 @@
 This is the raw, step-by-step equivalent of `scripts/install-to-efi.sh`, for when you want to do
 each change yourself or the script cannot parse your `config.plist`.
 
+**Use this when** you want to inspect or hand-edit the OpenCore config, or the script bailed out.
+**Prerequisites:** a built kext (`make kext`), a mounted EFI containing `EFI/OC/config.plist`, and
+a second EFI that boots **without** AMDHV for recovery. **Result:** the kext loads at boot,
+`kern.hv_support` reads `1`, and SVM is active on every CPU.
+
+If you only want the fast path, run `./scripts/install-to-efi.sh /Volumes/EFI` and then skip to
+[step 6](#6-reboot-and-verify). The script edits the same `Kernel → Add` entry and boot-args.
+
 Work from the repo root after building the kext (`make kext`). Keep a bootable EFI **without**
 AMDHV so you can recover from a bad edit.
 
@@ -50,8 +58,11 @@ N=$(/usr/libexec/PlistBuddy -c 'Print :Kernel:Add' "$PLIST" | grep -c BundlePath
 /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:BundlePath string AMDHV.kext" "$PLIST"
 /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Comment string AMDHV - Hypervisor.framework on AMD" "$PLIST"
 /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Enabled bool true" "$PLIST"
-/usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:ExecutablePath string AMDHV.kext/Contents/MacOS/AMDHV" "$PLIST"
-/usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:PlistPath string AMDHV.kext/Contents/Info.plist" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Arch string x86_64" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:ExecutablePath string Contents/MacOS/AMDHV" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:PlistPath string Contents/Info.plist" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:MinKernel string \"\"" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:MaxKernel string \"\"" "$PLIST"
 ```
 
 The fields are:
@@ -59,15 +70,17 @@ The fields are:
 | field | value |
 | --- | --- |
 | `BundlePath` | `AMDHV.kext` (relative to `EFI/OC/Kexts/`) |
+| `Arch` | `x86_64` |
 | `Comment` | anything descriptive |
 | `Enabled` | `true` |
-| `ExecutablePath` | `AMDHV.kext/Contents/MacOS/AMDHV` |
-| `PlistPath` | `AMDHV.kext/Contents/Info.plist` |
-| `MinKernel` / `MaxKernel` | leave empty — do not restrict the macOS version |
+| `ExecutablePath` | `Contents/MacOS/AMDHV` |
+| `PlistPath` | `Contents/Info.plist` |
+| `MinKernel` / `MaxKernel` | empty string — do not restrict the macOS version |
 
-OpenCore also accepts paths relative to the kext bundle itself (`Contents/MacOS/AMDHV`,
-`Contents/Info.plist`); the EFI on the reference machine uses that form with `Arch = Any`.
-Both work — do not add both entries.
+`ExecutablePath` and `PlistPath` are relative to the **bundle**: OpenCore joins them to
+`BundlePath`. Writing `AMDHV.kext/Contents/...` makes it look for
+`AMDHV.kext/AMDHV.kext/Contents/...`; OpenCore then silently disables the entry and macOS boots
+without the kext (`kern.hv_support` stays 0). Do not use that form.
 
 Skip this step entirely if `Print :Kernel:Add` already shows an `AMDHV.kext` entry.
 
@@ -109,6 +122,14 @@ plutil -lint "$PLIST"
   'Print :NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args' "$PLIST"
 ```
 
+Before rebooting, confirm both paths are **bundle-relative** (no `AMDHV.kext/` prefix):
+
+```bash
+/usr/libexec/PlistBuddy -c 'Print :Kernel:Add' "$PLIST" | grep -E 'PlistPath|ExecutablePath'
+# ExecutablePath = Contents/MacOS/AMDHV
+# PlistPath = Contents/Info.plist
+```
+
 ## 6. Reboot and verify
 
 Boot from this EFI (select the EFI/OpenCore entry in the boot picker), then:
@@ -136,7 +157,7 @@ two hypervisor providers cannot coexist.
 ## GUI alternative
 
 In OpenCore Configurator or ProperTree: open `EFI/OC/config.plist`, go to **Kernel → Add**, add a
-dict with the six fields from step 3, then go to **NVRAM → Add → 7C436110-... → boot-args** and
+dict with the fields from step 3, then go to **NVRAM → Add → 7C436110-... → boot-args** and
 append the two AMDHV arguments. Save, then run the `plutil -lint` check above.
 
 ## Checking for updates with OCAT
@@ -156,3 +177,10 @@ Every release ships `AMDHV-<version>-macos-x86_64.zip` with `AMDHV.kext` at the 
 OCAT picks assets whose name contains `AMDHV` and unzips them. OCAT actually decides an
 update is available by comparing the binary's MD5, so a rebuilt kext is flagged even when the
 version string is unchanged — bump the version for a real release.
+
+## Related
+
+- [README](../README.md) — build, boot-args table and limits.
+- [CLIENTS.md](CLIENTS.md) — verify a client after the reboot.
+- [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — what the installed build implements.
+- [docs index](README.md) — the full documentation map.

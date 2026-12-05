@@ -5,7 +5,9 @@ The Android emulator 37.3.10 runs a 64-bit x86_64 Android 17 AVD (`Medium_Phone_
 `qemu-system-x86_64` carries `com.apple.security.hypervisor`, so no additional signing is needed.
 
 **Not an officially supported client.** Verified on the reference host: boot completes, ADB is
-online, input and network work.
+online, input and network work. **Before you start:** AMDHV is loaded and `kern.hv_support` reads
+`1`; see [CLIENTS.md § Before starting any client](CLIENTS.md#before-starting-any-client). Start the
+emulator **after** boot.
 
 ## 1. Check AMDHV is up
 
@@ -64,3 +66,10 @@ emulator runs through HVF/AMDHV. `vmInvalidExits` and `assertFailures` stayed at
 | `adb devices` is empty | wait for boot, then `$ADB devices`; restart adb with `$ADB kill-server && $ADB start-server` |
 | `hv_vm_create` permission denied | the emulator binary lost its `com.apple.security.hypervisor` entitlement (e.g. after a manual copy); reinstall the SDK |
 | `kern.hv_support` reads 0 | AMDHV not loaded: check Kernel → Add in `config.plist`, boot-args `amdhv_enable_svm=1 amdhv_hv=1`, and `sudo build/amd-info log` |
+
+## Related
+
+- [CLIENTS.md](CLIENTS.md) — client index and the shared verification method.
+- [VIRTUALBOX.md](VIRTUALBOX.md) / [QEMU.md](QEMU.md) — the other Hypervisor.framework guides.
+- [CAPABILITIES.md](CAPABILITIES.md) — what each `hv_*` call answers.
+- [docs index](README.md) — the full documentation map.

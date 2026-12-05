@@ -4,6 +4,23 @@ Developer quick reference. AMDHV replaces AppleHV as the xnu hypervisor provider
 **AMD Ryzen / SVM** CPU can run unmodified Hypervisor.framework clients. This page tells you what is
 actually implemented, where an API is answered, and what is deliberately not supported.
 
+**How to use this page.** Start with [§0](#0-read-this-first) for the status vocabulary and the
+version the evidence belongs to. Use [§1](#1-hypervisorframework-api-matrix) when a specific
+`hv_*` call behaves unexpectedly, [§2](#2-amd-ryzen--svm-feature-matrix) for the AMD-V side,
+[§4](#4-limit-register-and-open-work) for known gaps, and [§5](#5-verification-commands-and-recorded-evidence)
+for the commands that reproduce each claim. The shorter, client-facing view is
+[CAPABILITIES.md](CAPABILITIES.md).
+
+## Contents
+
+- [0. Read this first](#0-read-this-first)
+- [1. Hypervisor.framework API matrix](#1-hypervisorframework-api-matrix)
+- [2. AMD Ryzen / SVM feature matrix](#2-amd-ryzen--svm-feature-matrix)
+- [3. Client compatibility](#3-client-compatibility)
+- [4. Limit register and open work](#4-limit-register-and-open-work)
+- [5. Verification commands and recorded evidence](#5-verification-commands-and-recorded-evidence)
+- [Sources](#sources)
+
 ## 0. Read this first
 
 ### Verdict by layer
@@ -31,9 +48,9 @@ actually implemented, where an API is answered, and what is deliberately not sup
 
 | Item | Value |
 | --- | --- |
-| Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241) |
-| Validation build | AMDHV 0.2.0, 2026-11-23 run; current runtime checks 2026-11-26 ran against the **loaded 0.3.3 kext** (UUID `642B927D`) |
-| Current tree | **v0.3.3** (`CHANGELOG.md`, tag `v0.3.3`; `Info.plist` fallback 0.3.0, stamped from tag at build time) |
+| Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241); re-validated on macOS 26.7.3 (Tahoe, SDK 26.5) |
+| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28 |
+| Current tree | **v0.5.0** (`CHANGELOG.md`, tag `v0.5.0`; `Info.plist` fallback 0.3.0, stamped from tag at build time) |
 | Host tests | `make test` → **22/22** (the API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`) |
 | Kext build | `make kext tools` → **398** imported symbols resolve (was 393; +5 xnu `hv_io_notifier_grp_*`); no ABI change |
 | Historical figures | `18 tests` / `18/18` (0.2.0), `20/20` and `21/21` in the records below belong to earlier builds |
@@ -324,10 +341,12 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | P2 | `hv_vcpu_flush` | **Closed by design** | Apple deprecated it; use `hv_vcpu_invalidate_tlb`. |
 | P3 | AVIC, VGIF, LBRV, SVML, TSC scaling, large NPT leaves | **Open** | Would change the model; not reachable from current clients. |
 
-The current kext was installed and loaded after the 2026-11-26 reboots and is stamped 0.3.3
-(UUID `642B927D`); older recorded builds stamped 0.3.2 predate the `v0.3.3` tag. Rows marked
-"Loaded 0.3.3, path untested" contain fixes that are present in the running kext but whose specific
-code path has not been exercised on hardware.
+The 0.3.3 rows were recorded after the 2026-11-26 reboots (UUID `642B927D`); older recorded builds
+stamped 0.3.2 predate the `v0.3.3` tag. Rows marked "Loaded 0.3.3, path untested" contain fixes
+that were present in that kext but whose specific code path had not been exercised on hardware. The
+current tree is **v0.5.0**, re-validated on 2026-11-28 (see [§5](#5-verification-commands-and-recorded-evidence));
+that run re-ran the standard suite, not each individual path below, so read the 0.3.3 labels as the
+build the evidence belongs to rather than as the current version.
 
 Acceptance for any change: host test + `hvf-probe` (if API surface changes) + one client run +
 `amd-info stats` with `vmInvalidExits = 0` and `assertFailures = 0`.
@@ -394,3 +413,11 @@ history of this file and in `docs/CLIENTS.md`, `docs/QEMU.md`, `docs/APIC_PENDIN
 - This repository: `docs/CAPABILITIES.md`, `docs/CLIENTS.md`, `docs/APIC_PENDING.md`,
   `kext/Source/core/Frontend.cpp`, `kext/Source/svm/VMCB.hpp`, `kext/Source/memory/Npt.hpp`,
   `kext/Source/vmcs/VmcsState.hpp`, `kext/Source/vmcs/VmcsCaps.hpp`.
+
+## Related
+
+- [README](../README.md) — build, install and boot-args.
+- [CAPABILITIES.md](CAPABILITIES.md) — the shorter, probe-oriented API view.
+- [CLIENTS.md](CLIENTS.md) — client index and verification method.
+- [SHIPPING.md](SHIPPING.md) — release gates and rollback.
+- [docs index](README.md) — the full documentation map.

@@ -3,7 +3,8 @@
 ## Quick summary
 
 - **QEMU works.** Both Windows 10 and Windows 11 reach Windows Setup through
-  HVF/AMDHV on this host (Ryzen 5 3600, macOS, AMDHV kext 0.3.3).
+  HVF/AMDHV on this host (Ryzen 5 3600, macOS, AMDHV kext 0.3.3 at the time; the
+  current tree is v0.5.0).
 - The one real trap: OVMF shows **"Press any key to boot from CD or DVD"** when
   booting from the ISO. If you miss it, the VM continues to the (still empty) disk
   and then to **PXE**. That is firmware/ISO behaviour, **not** an AMDHV failure.
@@ -13,6 +14,21 @@
 
 MacPorts QEMU already carries the `com.apple.security.hypervisor` entitlement —
 **no signing is needed**. `scripts/qemu-test.sh` is kept for reference only.
+
+**Before you start:** AMDHV is loaded and `kern.hv_support` reads `1`; see
+[CLIENTS.md § Before starting any client](CLIENTS.md#before-starting-any-client). Start QEMU
+**after** boot.
+
+## Contents
+
+- [Step 1 — Prepare a folder and disk](#step-1--prepare-a-folder-and-disk)
+- [Step 2 — Start QEMU](#step-2--start-qemu)
+- [Step 3 — Press the key at the CD prompt](#step-3--press-the-key-at-the-cd-prompt)
+- [Step 4 — Windows 11 only: skip the system requirements check](#step-4--windows-11-only-skip-the-system-requirements-check)
+- [Step 5 — After Windows is installed](#step-5--after-windows-is-installed)
+- [Linux (optional)](#linux-optional)
+- [Troubleshooting](#troubleshooting)
+- [Technical notes](#technical-notes)
 
 ---
 
@@ -187,3 +203,10 @@ serial input with Windows on this host.
 - These are single-host observations, not a support promise. QEMU is not an
   officially supported client of this project; for Windows,
   [VirtualBox](VIRTUALBOX.md) is the alternative.
+
+## Related
+
+- [CLIENTS.md](CLIENTS.md) — client index and the shared verification method.
+- [VIRTUALBOX.md](VIRTUALBOX.md) — the other Hypervisor.framework desktop-VM guide.
+- [CAPABILITIES.md](CAPABILITIES.md) — what each `hv_*` call answers.
+- [docs index](README.md) — the full documentation map.

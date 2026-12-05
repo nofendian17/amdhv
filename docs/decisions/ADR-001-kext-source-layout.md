@@ -69,3 +69,12 @@ split itself removed 1,083 lines from the original `Vm.cpp`.
   count stayed at 393, and all 18 host tests still pass.
 - `Frontend.cpp` remains above the usual ~1,000-line inspection threshold. The
   section banners and this ADR are the accepted mitigation.
+
+> The counts above (393 symbols, 18 host tests) are from the 2026-11-23 change. The current tree
+> imports 398 symbols and runs 22 host tests; the decision itself is unchanged.
+
+## Related
+
+- [../COMPATIBILITY_CHECKLIST.md](../COMPATIBILITY_CHECKLIST.md) — API and SVM evidence.
+- [../README.md](../README.md) — the documentation map.
+- [ADR-002](ADR-002-host-testing-strategy.md) — the testing strategy that pairs with this layout.

@@ -5,6 +5,9 @@ kernel extension loaded, only `com.amdhv.AMDHV`. A Windows 10 (64-bit) guest wit
 boots to the desktop.
 
 **Not an officially supported client.** This is a single-host observation, not a support promise.
+**Before you start:** AMDHV is loaded and `kern.hv_support` reads `1`; see
+[CLIENTS.md § Before starting any client](CLIENTS.md#before-starting-any-client). Start the VM
+**after** boot.
 
 ## 1. Check AMDHV is up
 
@@ -59,3 +62,10 @@ VBoxManage controlvm <vm-name> savestate
 | VM will not start | check `sysctl kern.hv_support` and AMDHV boot-args before touching VirtualBox settings |
 | black screen / no boot | confirm the guest disk and ISO are attached; a visible window alone does not prove the guest booted |
 | host panic | collect the panic log and check for a second hypervisor provider (e.g. RyzenHV) in `EFI/OC/Kexts` |
+
+## Related
+
+- [CLIENTS.md](CLIENTS.md) — client index and the shared verification method.
+- [QEMU.md](QEMU.md) — the other Hypervisor.framework desktop-VM guide.
+- [CAPABILITIES.md](CAPABILITIES.md) — what each `hv_*` call answers.
+- [docs index](README.md) — the full documentation map.

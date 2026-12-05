@@ -1,8 +1,21 @@
 # Docker with Kiri on AMDHV
 
-This gets you Docker containers with [Kiri](https://github.com/libracoder/kiri), a lightweight Rust container runtime that serves the Docker Engine API. On macOS, Kiri boots a minimal Linux VM using Apple's `Virtualization.framework` (`VZVirtualMachine`); on an AMD Hackintosh, that framework requires AMDHV's `Hypervisor.framework` backing (`amdhv_hv=1` and `kern.hv_support=1`).
+[Kiri](https://github.com/libracoder/kiri) is a lightweight Rust container runtime that serves the
+Docker Engine API. On macOS it boots a minimal Linux VM through Apple's
+`Virtualization.framework` (`VZVirtualMachine`); on an AMD Hackintosh that framework needs AMDHV's
+`Hypervisor.framework` backing (`amdhv_hv=1` and `kern.hv_support=1`).
 
-Unlike QEMU backends that link directly against `Hypervisor.framework` (`hv_vm_create`), `Virtualization.framework` requires the `com.apple.security.virtualization` code-signing entitlement (bundled and notarized in official `Kiri.app` releases). No Rosetta is needed on Intel: `linux/amd64` images run natively in the x86_64 guest.
+Two things make the VZ path different from QEMU:
+
+- Kiri links against `Virtualization.framework`, not `Hypervisor.framework` directly. The app needs
+  the `com.apple.security.virtualization` code-signing entitlement, which official notarized
+  `Kiri.app` releases already carry.
+- No Rosetta is involved on Intel: `linux/amd64` images run natively in the x86_64 guest.
+
+**Not an officially supported client.** The steps below are an observation from the reference host,
+not a support promise. **Before you start:** AMDHV is loaded and `kern.hv_support` reads `1`; see
+[CLIENTS.md § Before starting any client](CLIENTS.md#before-starting-any-client). Start the Kiri VM
+**after** boot.
 
 ## 1. Install
 
@@ -48,8 +61,8 @@ The Kiri VM powers off automatically after 60 seconds idle (`VM asleep: idle`) a
 ## 4. Verify it runs through AMDHV
 
 ```bash
-sudo build/amd-info stats  # vmRuns grows while the Kiri VM runs
-                                                 # vmFpuMismatches must stay 0
+sudo build/amd-info stats  # vmCreates/vmRuns/vmExits grow while the Kiri VM runs;
+                           # vmInvalidExits, assertFailures and vmFpuMismatches must stay 0
 tail -n 20 ~/.kiri/daemon.log                    # shows "VM booted ms=... cpus=... memory_mib=..."
 docker --context kiri run --rm alpine echo hello # end-to-end test
 ```
@@ -75,3 +88,10 @@ Default VM resources on Intel start at 4096 MiB RAM (`4096` in `~/.kiri/vm.json`
 | `codesign` check shows no entitlement | only run official signed/notarized Kiri builds, or sign a custom build with `crates/kiri/kiri.entitlements` |
 | `amd64` image fails on Intel | Kiri x86_64 guest runs `amd64` images natively; verify the Kiri app version matches the CPU (`x86_64` vs `arm64`) |
 | `kern.hv_support` reads 0 | AMDHV not loaded: check Kernel → Add in `config.plist`, boot-args `amdhv_enable_svm=1 amdhv_hv=1`, and `sudo build/amd-info log` |
+
+## Related
+
+- [CLIENTS.md](CLIENTS.md) — client index and the shared verification method.
+- [DOCKER_DESKTOP.md](DOCKER_DESKTOP.md) / [COLIMA.md](COLIMA.md) — the other Virtualization.framework Docker runtimes.
+- [CAPABILITIES.md](CAPABILITIES.md) — what each `hv_*` call answers.
+- [docs index](README.md) — the full documentation map.
