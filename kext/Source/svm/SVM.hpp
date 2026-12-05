@@ -39,6 +39,20 @@ void     suspend();
 uint32_t resume();
 
 /*
+ * True while a sleep is in progress: suspend() has turned SVM off and resume() (or
+ * cancelSuspend()) has not finished. VmRun uses it to tell "the host is asleep, wait for
+ * the resume" from "SVM failed to enable, report an error to the client".
+ */
+bool isSuspended();
+
+/*
+ * The sleep was cancelled after suspend() (the PM layer sends kIOMessageSystemWillNotSleep).
+ * Turn SVM back on and end the suspended state so vCPUs waiting in run() continue. No-op
+ * when no suspend is in progress.
+ */
+uint32_t cancelSuspend();
+
+/*
  * The kernel's hv_suspend()/hv_resume() callbacks. hv_suspend() runs on the
  * boot CPU after the other CPUs are off and the APIC is shut down, so these
  * only move the sleep state: no rendezvous, no MSR writes, no logging. The

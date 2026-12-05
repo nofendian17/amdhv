@@ -135,6 +135,14 @@ IOReturn com_amdhv_AMDHV::sleepWakeHandler(void *target, void *, UInt32 messageT
         AMDHV_STAT_INC(sleepEvents);
         amdhv::svm::suspend();
         break;
+    case kIOMessageSystemWillNotSleep:
+        /* The transition was cancelled after WillSleep (user activity, a late veto). If SVM was
+         * already turned off, turn it back on: vCPU threads wait in hv_vcpu_run for the resume. */
+        if (amdhv::svm::cancelSuspend() && me->fSelfTest) {
+            uint32_t ok, total;
+            amdhv::svm::verifyAll(&ok, &total);
+        }
+        break;
     case kIOMessageSystemHasPoweredOn:
         AMDHV_STAT_INC(wakeEvents);
         if (amdhv::svm::resume() && me->fSelfTest) {

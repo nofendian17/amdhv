@@ -107,7 +107,15 @@ void testEncoding()
     CHECK(normalizePerm(&p) && p == (PERM_W | PERM_R));
     p = PERM_X;
     CHECK(normalizePerm(&p) && p == (PERM_X | PERM_R));
-    p = 8;
+
+    /* hv_memory_flags_t bits the SDK defines but x86 NPT cannot express: accepted and dropped. */
+    p = PERM_R | PERM_UEXEC;
+    CHECK(normalizePerm(&p) && p == PERM_R);
+    p = PERM_R | PERM_W | PERM_MAXPROT | PERM_MAXPROT_READ | PERM_MAXPROT_WRITE;
+    CHECK(normalizePerm(&p) && p == (PERM_R | PERM_W));
+    p = PERM_X | PERM_MAXPROT_EXEC | PERM_MAXPROT_UEXEC;
+    CHECK(normalizePerm(&p) && p == (PERM_X | PERM_R));
+    p = PERM_R | (1u << 9);                       /* still outside the SDK's flag set */
     CHECK(!normalizePerm(&p));
 
     CHECK(decodeLeaf(encodeLeaf(0x1000, 0)) == 0);
@@ -184,7 +192,7 @@ void testErrors()
         CHECK(t.map(0, 0x1001, PERM_R, OWN1) == BAD_ARG);                 /* unaligned hpa */
         CHECK(t.map(kGpaLimit, 0x1000, PERM_R, OWN1) == BAD_ARG);         /* out of range */
         CHECK(t.map(0, 1ull << 52, PERM_R, OWN1) == BAD_ARG);             /* hpa too wide */
-        CHECK(t.map(0, 0x1000, 8, OWN1) == BAD_ARG);                      /* unknown perm bit */
+        CHECK(t.map(0, 0x1000, 1u << 9, OWN1) == BAD_ARG);               /* unknown perm bit */
         CHECK(t.map(0, 0x1000, PERM_R, nullptr) == BAD_ARG);              /* owner required */
         CHECK(t.tablePages() == 1);                                       /* nothing was built */
 
@@ -194,7 +202,7 @@ void testErrors()
         CHECK(o == OWN1);                                                 /* unchanged by the failed map */
 
         CHECK(t.protect(0x6000, PERM_R) == NOT_MAPPED);
-        CHECK(t.protect(0x5000, 8) == BAD_ARG);
+        CHECK(t.protect(0x5000, 1u << 9) == BAD_ARG);
         CHECK(t.protect(kGpaLimit, PERM_R) == NOT_MAPPED);
         CHECK(t.lookup(kGpaLimit, nullptr, nullptr) == nullptr);
     }

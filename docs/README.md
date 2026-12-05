@@ -38,6 +38,7 @@ All commands are shown relative to the repo root. Build output lives in `build/`
 ## Release and operations
 
 - [SHIPPING.md](SHIPPING.md) — release runbook: feature flags, staged rollout, monitoring, rollback.
+- [SLEEP_S3.md](SLEEP_S3.md) — why the host wakes from S3, the wake source, and the counter acceptance run.
 - [CHANGELOG.md](../CHANGELOG.md) — what changed in each release.
 
 ## Status vocabulary

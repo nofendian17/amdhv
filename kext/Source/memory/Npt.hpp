@@ -28,8 +28,23 @@
 namespace amdhv {
 namespace npt {
 
-/* Same values as the hv_memory_flags_t of Hypervisor.framework. */
-enum : uint32_t { PERM_R = 1u << 0, PERM_W = 1u << 1, PERM_X = 1u << 2, PERM_MASK = 7u };
+/* Same values as the hv_memory_flags_t of Hypervisor.framework. The UEXEC and MAXPROT bits are
+ * accepted for API compatibility but have no separate NPT setting: encodeLeaf() always sets US
+ * (the guest's own page tables enforce user/supervisor) and MAXPROT is a hint for the hypervisor. */
+enum : uint32_t {
+    PERM_R = 1u << 0,
+    PERM_W = 1u << 1,
+    PERM_X = 1u << 2,
+    PERM_UEXEC = 1u << 3,
+    PERM_MAXPROT = 1u << 4,
+    PERM_MAXPROT_READ = 1u << 5,
+    PERM_MAXPROT_WRITE = 1u << 6,
+    PERM_MAXPROT_EXEC = 1u << 7,
+    PERM_MAXPROT_UEXEC = 1u << 8,
+    PERM_MASK = 7u,
+    PERM_SDK_ONLY = PERM_UEXEC | PERM_MAXPROT | PERM_MAXPROT_READ | PERM_MAXPROT_WRITE |
+                    PERM_MAXPROT_EXEC | PERM_MAXPROT_UEXEC,
+};
 
 const uint64_t kPageSize = 4096;
 const uint64_t kGpaLimit = 1ull << 48;   /* 4-level walk */
@@ -40,11 +55,14 @@ const uint64_t E_US        = 1ull << 2;
 const uint64_t E_NX        = 1ull << 63;
 const uint64_t E_ADDR_MASK = 0x000FFFFFFFFFF000ull;
 
-/** x86 cannot express write-only or execute-only, so W and X imply R. Returns false for unknown bits. */
+/** x86 cannot express write-only or execute-only, so W and X imply R. The SDK-only UEXEC/MAXPROT
+ * bits are accepted and dropped; anything outside the SDK's flag set is rejected. */
 static inline bool normalizePerm(uint32_t *p)
 {
-    if (*p & ~PERM_MASK)
+    const uint32_t perm = *p & ~PERM_SDK_ONLY;
+    if (perm & ~PERM_MASK)
         return false;
+    *p = perm;
     if (*p & (PERM_W | PERM_X))
         *p |= PERM_R;
     return true;
