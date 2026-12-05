@@ -51,8 +51,6 @@ class com_amdhv_AMDHVVmShared : public OSObject {
 public:
     /* `owner` is the task that created it (a vCPU may only join from the same task). */
     static com_amdhv_AMDHVVmShared *create(task_t owner, IOReturn *err);
-    /* Looks a VM up by id; takes a reference, nullptr when there is none or it belongs to another task. */
-    static com_amdhv_AMDHVVmShared *find(uint64_t id, task_t owner);
 
     bool init() override;
     void free() override;
@@ -108,7 +106,8 @@ private:
     bool     setup(task_t owner);
     IOReturn mapDescriptorLocked(amdhv::npt::Table &table, IOMemoryDescriptor *md, uint64_t gpa,
                                  uint64_t size, uint32_t perm);
-    static void dropPage(Backing *b);
+    bool     withinMapLimitsLocked(const amdhv::npt::Table &table, uint64_t gpa, uint64_t size) const;
+    void     dropPage(Backing *b);
     static void releaseOwner(void *ctx, void *owner);
     amdhv::npt::Table *tableFor(uint32_t space);      /* caller holds fRw */
 
@@ -121,6 +120,7 @@ private:
     amdhv::npt::Table           fSpaces[amdhv::space::kMax];
     amdhv::space::Pool          fSpaceIds;
     uint64_t                  fPagesMapped;
+    uint64_t                  fLiveBackings;
     volatile uint64_t         fTlbGen;    /* bumped whenever the nested page tables change */
     hv_ion_grp_t             *fIon;       /* xnu's PIO notifier group, owned by this VM */
     amdhv::tsc::SyncCell      fTscSync;

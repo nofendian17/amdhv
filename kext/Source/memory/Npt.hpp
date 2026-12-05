@@ -96,6 +96,12 @@ static inline unsigned indexAt(uint64_t gpa, int level)
     return (unsigned)((gpa >> (12 + 9 * (level - 1))) & 0x1FF);
 }
 
+/** Address span covered by one entry of `level` (level 1 = 4 KiB ... level 4 = 512 GiB). */
+static inline uint64_t entrySpan(int level)
+{
+    return 1ull << (12 + 9 * (level - 1));
+}
+
 struct Page {
     void    *va;       /* zeroed, 4 KiB, physically contiguous */
     uint64_t pa;
@@ -198,10 +204,8 @@ public:
         *mapped = 0;
         if ((gpa & 0xFFF) || (size & 0xFFF) || size == 0)
             return BAD_ARG;
-        for (uint64_t off = 0; off < size; off += kPageSize) {
-            if (isMapped(gpa + off))
-                return BUSY;
-        }
+        if (nextMapped(gpa, gpa + size) != gpa + size)
+            return BUSY;
         while (*mapped < size) {
             uint64_t pa = 0, len = 0;
             if (!segment(ctx, *mapped, &pa, &len) || (pa & 0xFFF))
@@ -268,6 +272,42 @@ public:
     }
 
     bool isMapped(uint64_t gpa) const { return lookup(gpa, nullptr, nullptr) != nullptr; }
+
+    /*
+     * First mapped page in [from, limit), or `limit` when there is none. Walks only the populated
+     * tables instead of probing every page, so a sparse range is cheap to scan.
+     */
+    uint64_t nextMapped(uint64_t from, uint64_t limit) const
+    {
+        if (limit > kGpaLimit)
+            limit = kGpaLimit;
+        uint64_t gpa = from & ~(kPageSize - 1);
+        while (fRoot && gpa < limit) {
+            const Node *n = fRoot;
+            int lvl = 4;
+            while (lvl > 1 && n->slot[indexAt(gpa, lvl)]) {
+                n = static_cast<const Node *>(n->slot[indexAt(gpa, lvl)]);
+                lvl--;
+            }
+            if (lvl == 1 && n->slot[indexAt(gpa, 1)])
+                return gpa;
+            gpa = (gpa | (entrySpan(lvl) - 1)) + 1;
+        }
+        return limit;
+    }
+
+    /* Number of missing page-table pages that [gpa, gpa + size) would need (the root already exists). */
+    size_t missingTables(uint64_t gpa, uint64_t size) const
+    {
+        size_t missing = 0;
+        for (int lvl = 3; lvl >= 1; lvl--) {
+            const uint64_t tableSpan = entrySpan(lvl + 1);
+            for (uint64_t region = gpa & ~(tableSpan - 1); region < gpa + size; region += tableSpan)
+                if (!hasTable(region, lvl))
+                    missing++;
+        }
+        return missing;
+    }
 
     /*
      * Drops everything. `release` is called once per still-mapped page with its
@@ -339,6 +379,15 @@ private:
         path[3] = n;
         idx[3]  = indexAt(gpa, 1);
         return n;
+    }
+
+    /* True when the table at `level` (1 = PT ... 3 = PD) along `gpa` exists. */
+    bool hasTable(uint64_t gpa, int level) const
+    {
+        const Node *n = fRoot;
+        for (int lvl = 4; n && lvl > level; lvl--)
+            n = static_cast<const Node *>(n->slot[indexAt(gpa, lvl)]);
+        return n != nullptr;
     }
 
     /* Frees empty tables from path[depth] upwards (never the root) and unhooks them from their parent. */
