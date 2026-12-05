@@ -240,7 +240,7 @@ constexpr uint32_t VMX_ENTRY_FAILURE = 1u << 31;
 /* VM-exit interruption information (Intel SDM Vol. 3, 24.9.2). */
 constexpr uint32_t INTR_VALID      = 1u << 31;
 constexpr uint32_t INTR_ERRCODE    = 1u << 11;
-enum IntrType : uint32_t { INTR_EXT = 0, INTR_NMI = 2, INTR_HW_EXC = 3, INTR_SW_INT = 4, INTR_SW_EXC = 5 };
+enum IntrType : uint32_t { INTR_EXT = 0, INTR_NMI = 2, INTR_HW_EXC = 3, INTR_SW_INT = 4, INTR_SW_EXC = 6 };
 
 struct SvmExit {
     uint64_t code;       /* control.exitCode */

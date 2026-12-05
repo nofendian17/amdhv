@@ -222,7 +222,7 @@ void testExits()
     CHECK((v.intrInfo & 0xFF) == 14 && (v.intrInfo & INTR_VALID) && (v.intrInfo & INTR_ERRCODE) && v.intrError == 2 && v.qual == 0xdead000);
     CHECK(v.guestLinear == 0xdead000);   /* VMCS_RO_GUEST_LIN_ADDR is exposed by the SDK */
     CHECK(((v.intrInfo >> 8) & 7) == INTR_HW_EXC);
-    CHECK(translateExit(ex(0x40 + 3), &v) && ((v.intrInfo >> 8) & 7) == 5);   /* #BP: VMX software exception (type 5, SDM 24.9.2); 6 is privileged SW exception/ICEBP */
+    CHECK(translateExit(ex(0x40 + 3), &v) && ((v.intrInfo >> 8) & 7) == INTR_SW_EXC);
     CHECK(translateExit(ex(0x40 + 6), &v) && !(v.intrInfo & INTR_ERRCODE));
     CHECK(translateExit(ex(0x40 + 13, 0x10), &v) && (v.intrInfo & INTR_ERRCODE) && v.intrError == 0x10);
     CHECK(translateExit(ex(EXIT_NMI), &v) && v.reason == VMX_EXC_NMI && ((v.intrInfo >> 8) & 7) == INTR_NMI && (v.intrInfo & 0xFF) == 2);
