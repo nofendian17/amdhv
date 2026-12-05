@@ -20,6 +20,7 @@
 #include "KernelDecls.hpp"
 #include "Vm.hpp"
 #include "VmcsCaps.hpp"
+#include "VmTargetPolicy.hpp"
 #include "TscOffset.hpp"
 #include "ApicState.hpp"
 #include "Log.hpp"
@@ -136,6 +137,12 @@ constexpr uint32_t kInfoBytes = 0x118;
  * callbacks must stay registered: unregistering is refused. */
 volatile SInt32 gLiveVms = 0;
 
+/* Guards each task's target -> VM association and every VM's inFlight/dying. xnu hands a trap the
+ * raw target pointer it stored when the trap was entered, so a trap must re-resolve the current
+ * target under this lock instead of using that pointer. Allocated by start(), before any trap is
+ * registered. */
+IOLock *gTargetLock = nullptr;
+
 /* The TPR shadow (VMX control bit 21) is offered to every VM: it lets Windows change its CR8 without a VM exit, which is most of the exits of
  * a Windows boot. On by default; the boot-arg amdhv_tpr_shadow=0 or `amd-info hv tpr 0` turns it off for the VMs created from then on. */
 volatile int gTprShadow = 1;
@@ -176,8 +183,8 @@ struct HvVcpu {
 };
 struct HvVm {
     IOLock *lock;
-    volatile int inFlight;             /* traps currently holding this VM (guarded by `lock`) */
-    bool     dying;                    /* tVmDestroy has claimed it; new traps must fail with Busy */
+    volatile int inFlight;             /* traps currently holding this VM (guarded by gTargetLock) */
+    bool     dying;                    /* teardown has claimed it; new traps must fail (guarded by gTargetLock) */
     IOBufferMemoryDescriptor *md[3];   /* rw, ro, commpage */
     IOMemoryMap *map[3];
     uint8_t *kva[3];
@@ -211,23 +218,29 @@ uint32_t xsaveBytes()
     return c;
 }
 
-/** Every per-VM trap must pin the VM before touching it: tVmDestroy can otherwise free it mid-trap. */
-inline bool vmPin(HvVm *vm)
+/**
+ * @brief Pin the calling task's current VM before a trap touches it.
+ *
+ * @param captured The target xnu passed to the trap. It may already be freed, so it is only used
+ *                 to make the call site explicit; the current target is re-resolved under the lock.
+ *
+ * @return The VM to use, or nullptr when the task has none or it is being torn down.
+ */
+inline HvVm *vmPin(HvVm *captured)
 {
-    if (!vm)
-        return false;
-    IOLockLock(vm->lock);
-    if (vm->dying) {
-        IOLockUnlock(vm->lock);
-        return false;
+    IOLockLock(gTargetLock);
+    HvVm *vm = static_cast<HvVm *>(amdhv::vmtarget::resolveTarget(hv_get_task_target(), captured));
+    if (!amdhv::vmtarget::mayPin(vm, vm ? vm->dying : false)) {
+        IOLockUnlock(gTargetLock);
+        return nullptr;
     }
     vm->inFlight++;
-    IOLockUnlock(vm->lock);
-    return true;
+    IOLockUnlock(gTargetLock);
+    return vm;
 }
 
 /**
- * @brief Release a per-VM reference taken by a trap.
+ * @brief Release a per-VM reference taken by a trap, waking a waiting task teardown at zero.
  *
  * @param vm Virtual machine object.
  */
@@ -235,10 +248,12 @@ inline void vmUnpin(HvVm *vm)
 {
     if (!vm)
         return;
-    IOLockLock(vm->lock);
+    IOLockLock(gTargetLock);
     if (vm->inFlight > 0)
         vm->inFlight--;
-    IOLockUnlock(vm->lock);
+    if (amdhv::vmtarget::teardownCanFree(vm->dying, vm->inFlight))
+        IOLockWakeup(gTargetLock, (void *)&vm->inFlight, false);
+    IOLockUnlock(gTargetLock);
 }
 
 /**
@@ -405,7 +420,17 @@ kern_return_t tVmCreate(void *target, uint64_t arg)
         vmFree(vm);
         return kHvError;
     }
-    hv_set_task_target(vm);
+    /* Publish the VM as this task's target under the same lock vmPin() uses. A second thread of the
+     * task may have created one while this one was building its VM; only one may win. */
+    IOLockLock(gTargetLock);
+    const bool another = hv_get_task_target() != nullptr;
+    if (!another)
+        hv_set_task_target(vm);
+    IOLockUnlock(gTargetLock);
+    if (another) {
+        vmFree(vm);
+        return kHvBusy;
+    }
     return kHvOk;
 }
 
@@ -417,22 +442,28 @@ kern_return_t tVmCreate(void *target, uint64_t arg)
  *
  * @return The kern_return_t result.
  */
-kern_return_t tVmDestroy(void *target, uint64_t arg)
+kern_return_t tVmDestroy(void *, uint64_t arg)
 {
     note(HV_TASK_TRAP, 1, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vm)
+    /* Claim the task's current target under the same lock vmPin() uses. The `target` xnu passed
+     * may already be freed, so it is not used. A second destroy on this task must not free the VM
+     * twice, and a trap that already pinned it must not lose its lock. */
+    IOLockLock(gTargetLock);
+    HvVm *vm = static_cast<HvVm *>(hv_get_task_target());
+    if (!vm) {
+        IOLockUnlock(gTargetLock);
         return kHvNoDev;
-    /* Claim destruction under the same lock vmPin() uses. A second destroy on this task must
-     * not free the VM twice, and a trap that already pinned it must not lose its lock. */
+    }
     IOLockLock(vm->lock);
-    if (vm->dying || vm->nVcpus || vm->inFlight) {
-        IOLockUnlock(vm->lock);
+    const bool vcpusLeft = vm->nVcpus != 0;
+    IOLockUnlock(vm->lock);
+    if (!amdhv::vmtarget::mayClaimDestroy(vm, vm->dying, vcpusLeft, vm->inFlight)) {
+        IOLockUnlock(gTargetLock);
         return kHvBusy;
     }
     vm->dying = true;
-    IOLockUnlock(vm->lock);
     hv_set_task_target(nullptr);
+    IOLockUnlock(gTargetLock);
     vmFree(vm);
     {                                   /* this shows that the teardown came back (a hung exit has no such line) */
         static volatile SInt32 doneLogged;
@@ -455,11 +486,9 @@ void fpuToPage(HvVcpu *v);
 kern_return_t tVcpuCreate(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 12, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
     if (!vm)
         return kHvNoDev;
-    if (!vmPin(vm))
-        return kHvBusy;
     struct { uint64_t idPtr, flags; } a = {0, 0};
     if (copyin((user_addr_t)arg, &a, sizeof(a))) {
         vmUnpin(vm);
@@ -898,9 +927,9 @@ void foldHostTscLossIntoClockLocked(HvVm *vm)
 kern_return_t tVmSyncTsc(void *target, uint64_t tsc)
 {
     note(HV_TASK_TRAP, 7, tsc);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vmPin(vm))
-        return vm ? kHvBusy : kHvNoDev;
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
+        return kHvNoDev;
     const uint64_t hostTscLoss = amdhv::svm::hostTscLoss();
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -1303,9 +1332,9 @@ kern_return_t tVcpuRunUntil(void *target, uint64_t arg)
 kern_return_t tVcpuInterrupt(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 13, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vmPin(vm))
-        return vm ? kHvBusy : kHvNoDev;
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
+        return kHvNoDev;
     IOLockLock(vm->lock);                              /* a vCPU cannot be freed while the lock is held */
     for (unsigned id = 0; id < kMaxVcpus; id++)
         if (((arg >> id) & 1) && vm->vcpu[id] && vm->vcpu[id]->cpu)
@@ -1323,11 +1352,24 @@ void cbNoopVcpu(void *) {}
  */
 void cbNoopVolatile(void *, int) {}
 /**
- * @brief Free a task VM when the owning task exits.
+ * @brief Free a task VM when the owning task exits, once no trap still holds it.
  *
- * @param vm Virtual machine object.
+ * @param target The exiting task's VM.
  */
-void cbTaskDestroy(void *vm) { vmFree(static_cast<HvVm *>(vm)); }
+void cbTaskDestroy(void *target)
+{
+    HvVm *vm = static_cast<HvVm *>(target);
+    if (!vm)
+        return;
+    /* Mark the VM dead so no new trap pins it, then wait for the traps that already hold it. The
+     * old code freed it immediately; on exec() other threads can still be inside a trap. */
+    IOLockLock(gTargetLock);
+    vm->dying = true;
+    while (!amdhv::vmtarget::teardownCanFree(vm->dying, vm->inFlight))
+        IOLockSleep(gTargetLock, (void *)&vm->inFlight, THREAD_UNINT);
+    IOLockUnlock(gTargetLock);
+    vmFree(vm);
+}
 
 /** hv_suspend() runs on the boot CPU after the other CPUs are off and the APIC is shut down, so it
  * cannot rendezvous or touch MSRs. It only closes the door on new guest entries; the PM notification
@@ -1393,8 +1435,8 @@ kern_return_t mapItem(HvVm *vm, uint64_t arg, MapItem *it)
 kern_return_t tVmSpaceCreate(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 2, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vmPin(vm))
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
         return kHvNoDev;
     uint32_t id = 0;
     kern_return_t k = hvFromIo(vm->shared->spaceCreate(&id));
@@ -1410,8 +1452,8 @@ kern_return_t tVmSpaceCreate(void *target, uint64_t arg)
 kern_return_t tVmSpaceDestroy(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 3, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vmPin(vm))
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
         return kHvNoDev;
     kern_return_t k = arg > 0xFFFFFFFFull ? kHvBadArg : hvFromIo(vm->shared->spaceDestroy((uint32_t)arg));
     vmUnpin(vm);
@@ -1429,8 +1471,8 @@ kern_return_t tVmSpaceDestroy(void *target, uint64_t arg)
 kern_return_t tVmMap(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 4, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vmPin(vm))
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
         return kHvNoDev;
     MapItem it;
     kern_return_t k = mapItem(vm, arg, &it);
@@ -1455,8 +1497,8 @@ kern_return_t tVmMap(void *target, uint64_t arg)
 kern_return_t tVmUnmap(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 5, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vmPin(vm))
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
         return kHvNoDev;
     MapItem it;
     kern_return_t k = mapItem(vm, arg, &it);
@@ -1480,8 +1522,8 @@ kern_return_t tVmUnmap(void *target, uint64_t arg)
 kern_return_t tVmProtect(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 6, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vmPin(vm))
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
         return kHvNoDev;
     MapItem it;
     kern_return_t k = mapItem(vm, arg, &it);
@@ -1540,8 +1582,8 @@ struct ApicCtlArg { uint64_t op, a, b, c, d, e, f, g; };
 kern_return_t tIntCtl(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 10, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vm || !vmPin(vm))
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
         return kHvNoDev;
     ApicCtlArg x;
     if (copyin((user_addr_t)arg, &x, sizeof(x))) {
@@ -1616,8 +1658,8 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
 kern_return_t tLapicMsi(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 11, arg);
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vm || !vmPin(vm))
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm)
         return kHvNoDev;
     const amdhv::apic::LapicMsiWire w = amdhv::apic::decodeLapicMsi((uint32_t)arg, (uint32_t)(arg >> 32));
     if (w.valid) {
@@ -1646,8 +1688,8 @@ kern_return_t tLapicMsi(void *target, uint64_t arg)
  * send rights, so this front end only forwards the request to the VM's group. */
 static kern_return_t ionTrap(void *target, uint64_t arg, bool add)
 {
-    HvVm *vm = static_cast<HvVm *>(target);
-    if (!vm || !vm->shared || !vm->shared->ionGroup() || !vmPin(vm))
+    HvVm *vm = vmPin(static_cast<HvVm *>(target));
+    if (!vm || !vm->shared || !vm->shared->ionGroup())
         return kHvNoDev;
     uint64_t w[5] = {0};
     kern_return_t rc = copyin((user_addr_t)arg, w, sizeof(w)) ? kHvError : kHvOk;
@@ -1817,6 +1859,10 @@ bool sysctlTaken() { return gSupportSet; }
  */
 static bool registerTraps()
 {
+    if (!gTargetLock) {
+        AMDHV_WARN("hv front end: target lock missing, not registering");
+        return false;
+    }
     /*
      * On this Mac Apple's own AppleHV is loaded and has registered its tables (a native hv_vm_create answers with AppleHV's own
      * error). The kernel accepts only one registration, so Apple's is released first. Its callbacks are left alone: they are only
@@ -2011,6 +2057,12 @@ bool setSysctl(bool on)
 void start(com_amdhv_AMDHV *service)
 {
     gSvc = service;
+    if (!gTargetLock)
+        gTargetLock = IOLockAlloc();
+    if (!gTargetLock) {
+        AMDHV_ERR("hv front end: cannot allocate the target lock, not starting");
+        return;
+    }
     uint32_t v = 0;
     uint32_t tprArg = 1;
     if (PE_parse_boot_argn("amdhv_tpr_shadow", &tprArg, sizeof(tprArg)))
@@ -2040,7 +2092,13 @@ void start(com_amdhv_AMDHV *service)
 bool stop()
 {
     setSysctl(false);
-    return setMode(0);
+    const bool ok = setMode(0);
+    /* setMode(0) refuses to unregister while live VMs exist; their traps still need the lock. */
+    if (ok && gTargetLock) {
+        IOLockFree(gTargetLock);
+        gTargetLock = nullptr;
+    }
+    return ok;
 }
 
 } // namespace hv
