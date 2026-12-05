@@ -1572,12 +1572,12 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
         if (!w.valid)
             break;
         for (unsigned id = 0; id < kMaxVcpus; id++) {
-            HvVcpu *target = vm->vcpu[id];
-            if (!target || !target->cpu)
+            HvVcpu *vcpu = vm->vcpu[id];
+            if (!vcpu || !vcpu->cpu)
                 continue;
-            if (w.destination != 0xFF && target->lapic.apic_id != w.destination)
+            if (w.destination != 0xFF && vcpu->lapic.apic_id != w.destination)
                 continue;
-            amdhv::apic::setIrr(target->lapic, w.vector);
+            amdhv::apic::setIrr(vcpu->lapic, w.vector);
         }
         break;
     }
@@ -1588,9 +1588,9 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
         const amdhv::apic::LapicIntrWire w = amdhv::apic::decodeLapicIntr(x.a, x.b);
         if (w.vcpu >= kMaxVcpus)
             break;
-        HvVcpu *target = vm->vcpu[w.vcpu];
-        if (target && target->cpu)
-            amdhv::apic::setIrr(target->lapic, w.vector);
+        HvVcpu *vcpu = vm->vcpu[w.vcpu];
+        if (vcpu && vcpu->cpu)
+            amdhv::apic::setIrr(vcpu->lapic, w.vector);
         break;
     }
     case 0x7a: break;                       /* APIC bus frequency: no timer emulation yet */
