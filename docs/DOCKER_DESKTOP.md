@@ -7,6 +7,10 @@ calls go through AMDHV (`amdhv_hv=1`, `kern.hv_support=1`).
 **Not an officially supported client.** Verified on the reference host: the engine starts and an
 nginx container answered HTTP 200 (`nginx/1.31.9`).
 
+**Before you start:** AMDHV is loaded and `kern.hv_support` reads `1`; see
+[CLIENTS.md § Before starting any client](CLIENTS.md#before-starting-any-client). Start Docker
+Desktop **after** boot.
+
 ## 1. Check AMDHV is up
 
 ```bash
@@ -44,8 +48,8 @@ curl -sI http://localhost:8080 | head -1     # HTTP/1.1 200 OK
 ## 4. Verify it runs through AMDHV
 
 ```bash
-sudo build/amd-info stats  # vmCreates/vmExits grow while the VM runs
-                                             # vmInvalidExits and assertFailures must stay 0
+sudo build/amd-info stats  # vmCreates/vmRuns/vmExits grow while the VM runs;
+                           # vmInvalidExits, assertFailures and vmFpuMismatches must stay 0
 ```
 
 ## Troubleshooting
@@ -55,3 +59,10 @@ sudo build/amd-info stats  # vmCreates/vmExits grow while the VM runs
 | "stuck starting the engine" | check `sysctl kern.hv_support` and AMDHV boot-args; the LinuxKit guest must boot before the engine comes up |
 | `docker-credential-desktop: executable file not found` | `docker` in PATH is Kiri's CLI; use `~/.docker/bin/docker` or fix PATH |
 | `kern.hv_support` reads 0 | AMDHV not loaded: check Kernel → Add in `config.plist`, boot-args `amdhv_enable_svm=1 amdhv_hv=1`, and `sudo build/amd-info log` |
+
+## Related
+
+- [CLIENTS.md](CLIENTS.md) — client index and the shared verification method.
+- [KIRI.md](KIRI.md) / [COLIMA.md](COLIMA.md) — the other Virtualization.framework Docker runtimes.
+- [CAPABILITIES.md](CAPABILITIES.md) — what each `hv_*` call answers.
+- [docs index](README.md) — the full documentation map.

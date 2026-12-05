@@ -21,6 +21,11 @@ inline uint64_t guestOffset(uint64_t clockBase, uint64_t clockAdjust, uint64_t r
     return (clockAdjust - clockBase) + relative;
 }
 
+inline uint64_t sleepLoss(uint64_t tscBeforeSleep, uint64_t tscAfterWake)
+{
+    return tscAfterWake < tscBeforeSleep ? tscBeforeSleep - tscAfterWake : 0;
+}
+
 /* The framework sets flag bit 0x100 in the rw slice for hv_vcpu_set_tsc_relative. */
 constexpr uint64_t kRelativeFlag = 0x100ull;
 
@@ -37,7 +42,7 @@ inline bool relativeApplies(uint64_t flags, uint64_t genAtEntry, uint64_t genNow
     return relativeApplies(flags) && genAtEntry == genNow;
 }
 
-/** Which VMCB offset write this run has to perform. */
+/** Which VMCB offset write this run has to perform. Sync is performed by the core's run loop. */
 enum class OffsetChoice : uint8_t { None, Relative, Sync };
 
 /**
@@ -46,7 +51,8 @@ enum class OffsetChoice : uint8_t { None, Relative, Sync };
  * `appliedGen` is the generation whose offset this vCPU's VMCB already holds. A sync that has not
  * been applied yet wins even when it completed before this run started: otherwise the VM-wide
  * offset would never reach a vCPU created before the sync. A sync after the flags snapshot also
- * invalidates a captured relative request, so clients cannot layer both offsets.
+ * invalidates a captured relative request, so clients cannot layer both offsets. The run loop
+ * loads a pending sync right before VMRUN, so it also overrides a relative request applied here.
  *
  * @param flags Flags word captured at run entry.
  * @param genAtEntry Sync generation captured at run entry.
@@ -62,6 +68,48 @@ inline OffsetChoice chooseOffset(uint64_t flags, uint64_t genAtEntry, uint64_t g
         return OffsetChoice::Relative;
     return OffsetChoice::None;
 }
+
+struct Sync {
+    uint64_t offset;
+    uint64_t hostTscLoss;
+    uint64_t generation;
+};
+
+inline uint64_t syncedOffset(const Sync &sync, uint64_t hostTscLossNow)
+{
+    return sync.offset + (hostTscLossNow - sync.hostTscLoss);
+}
+
+class SyncCell {
+public:
+    void publishSerialised(uint64_t offset, uint64_t hostTscLoss)
+    {
+        const uint64_t seq = __atomic_load_n(&fSeq, __ATOMIC_RELAXED);
+        __atomic_store_n(&fSeq, seq + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&fOffset, offset, __ATOMIC_RELAXED);
+        __atomic_store_n(&fHostTscLoss, hostTscLoss, __ATOMIC_RELAXED);
+        __atomic_store_n(&fSeq, seq + 2, __ATOMIC_RELEASE);
+    }
+
+    bool readUnlessPublishing(Sync *out) const
+    {
+        const uint64_t before = __atomic_load_n(&fSeq, __ATOMIC_ACQUIRE);
+        out->offset = __atomic_load_n(&fOffset, __ATOMIC_RELAXED);
+        out->hostTscLoss = __atomic_load_n(&fHostTscLoss, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint64_t after = __atomic_load_n(&fSeq, __ATOMIC_RELAXED);
+        out->generation = before / 2;
+        return before == after && (before & 1) == 0;
+    }
+
+    uint64_t generation() const { return __atomic_load_n(&fSeq, __ATOMIC_ACQUIRE) / 2; }
+
+private:
+    uint64_t fSeq = 0;
+    uint64_t fOffset = 0;
+    uint64_t fHostTscLoss = 0;
+};
 
 } // namespace tsc
 } // namespace amdhv

@@ -92,6 +92,32 @@ void testSyncBetweenRunsIsAppliedToAnExistingVcpu()
     CHECK(amdhv::tsc::chooseOffset(0x01, 1, 1, 1) == amdhv::tsc::OffsetChoice::None);
 }
 
+void testSleepLossOnlyWhenTheTscWentBackwards()
+{
+    CHECK(amdhv::tsc::sleepLoss(1000000, 500) == 999500);
+    CHECK(amdhv::tsc::sleepLoss(1000, 5000) == 0);
+}
+
+void testSyncIsRebasedOntoLaterSleepLoss()
+{
+    const amdhv::tsc::Sync sync = { 0x5000, 100, 1 };
+    CHECK(amdhv::tsc::syncedOffset(sync, 100) == 0x5000);
+    CHECK(amdhv::tsc::syncedOffset(sync, 350) == 0x5000 + 250);
+}
+
+void testSyncCellGenerations()
+{
+    amdhv::tsc::SyncCell cell;
+    amdhv::tsc::Sync sync = { 1, 1, 1 };
+    CHECK(cell.generation() == 0);
+    CHECK(cell.readUnlessPublishing(&sync) && sync.generation == 0);
+    cell.publishSerialised(0x1234, 7);
+    cell.publishSerialised(0x5678, 9);
+    CHECK(cell.generation() == 2);
+    CHECK(cell.readUnlessPublishing(&sync));
+    CHECK(sync.offset == 0x5678 && sync.hostTscLoss == 9 && sync.generation == 2);
+}
+
 } // namespace
 
 int main()
@@ -102,6 +128,9 @@ int main()
     testRelativeIsAddedOnce();
     testSyncTscConsumesTheRelativeRequest();
     testSyncBetweenRunsIsAppliedToAnExistingVcpu();
+    testSleepLossOnlyWhenTheTscWentBackwards();
+    testSyncIsRebasedOntoLaterSleepLoss();
+    testSyncCellGenerations();
     if (fails) {
         printf("tsc_offset_test: %d failure(s)\n", fails);
         return 1;

@@ -87,7 +87,49 @@ void testStateFields()
 
     /* Direct controls. */
     CHECK(f.st.write(0x2010, 0xdeadbeef00ull) == R_OK && f.vmcb.control.tscOffset == 0xdeadbeef00ull);
-    CHECK(f.st.write(0x4004, 0x20000) == R_OK && f.vmcb.control.interceptExc == 0x20000);   /* intercept #UD? bit 17 = #AC */
+    CHECK(f.st.write(0x4004, 1u << 6) == R_OK && f.vmcb.control.interceptExc == ((1u << 6) | kHostInterceptedExceptions));
+    CHECK(rd(f, 0x4004) == (1u << 6) && !f.st.clientInterceptsException(EXC_AC));
+}
+
+void testHostExceptionsAndCpl()
+{
+    Fixture f;
+    f.st.applyControls();
+    f.vmcb.control.clean = kCleanableMask;
+    f.vmcb.control.interceptExc = 0;
+    f.st.applyControls();
+    CHECK(f.vmcb.control.interceptExc == kHostInterceptedExceptions && rd(f, 0x4004) == 0);
+    CHECK((f.vmcb.control.clean & (1u << CLEAN_INTERCEPTS)) == 0);
+
+    CHECK(intelCpl(0x10, 0x2, 3) == 0);
+    CHECK(intelCpl(0x11, 0x2 | RFLAGS_VM, 0) == 3);
+    CHECK(intelCpl(0x11, 0x2, 3) == 3 && intelCpl(0x11, 0x2, 0) == 0);
+
+    f.st.write(0x6800, 0x11);
+    f.st.write(0x4818, 0xF3);
+    CHECK(f.vmcb.save.cpl == 3 && (rd(f, 0x4818) & 0x60) == 0x60);
+    f.vmcb.save.cpl = 0;
+    f.st.write(0x6820, 0x202);
+    CHECK(f.vmcb.save.cpl == 0 && (rd(f, 0x4818) & 0x60) == 0);
+    f.st.write(0x6820, 0x20202);
+    CHECK(f.vmcb.save.cpl == 3);
+    f.st.write(0x6800, 0x10);
+    CHECK(f.vmcb.save.cpl == 0);
+
+    f.vmcb.control.tscOffset = 100;
+    f.st.adoptHostTscLoss(5);
+    f.st.compensateHostTscLoss(5);
+    CHECK(f.vmcb.control.tscOffset == 100);
+    f.st.compensateHostTscLoss(25);
+    CHECK(f.vmcb.control.tscOffset == 120);
+
+    f.vmcb.control.clean = kCleanableMask;
+    f.st.loadTscOffset(1000, 40);
+    CHECK(f.vmcb.control.tscOffset == 1000 && (f.vmcb.control.clean & (1u << CLEAN_INTERCEPTS)) == 0);
+    f.st.compensateHostTscLoss(40);
+    CHECK(f.vmcb.control.tscOffset == 1000);
+    f.st.compensateHostTscLoss(50);
+    CHECK(f.vmcb.control.tscOffset == 1010);
 }
 
 void testShadowAndErrors()
@@ -169,7 +211,11 @@ void testControls()
     f.st.applyControls();
     CHECK((c.interceptVec3 & (V3_RDTSC | V3_RDPMC)) == (V3_RDTSC | V3_RDPMC));
     CHECK(c.interceptVec4 & V4_RDTSCP_BIT);                     /* RDTSC exiting takes RDTSCP along */
-    CHECK(c.interceptCr == ((1u << 3) | (1u << 19) | (1u << 24) | (1u << 16)));   /* CR3 store, CR3 load, CR8 load, CR0 write (mask set) */
+    CHECK(c.interceptCr == ((1u << 3) | (1u << 19) | (1u << 24)));   /* CR3 store, CR3 load, CR8 load */
+    CHECK(c.interceptVec3 & V3_CR0_SEL_WRITE);                  /* CLTS must not exit while TS is the guest's */
+    f.st.write(0x6000, 0x60000008);                             /* CR0 mask: CD, NW, TS */
+    f.st.applyControls();
+    CHECK((c.interceptCr & (1u << 16)) && !(c.interceptVec3 & V3_CR0_SEL_WRITE));
     f.st.write(0x6000, 0);
     f.st.write(0x6002, 0x20);                                   /* CR4 mask: PAE */
     f.st.applyControls();
@@ -222,8 +268,8 @@ void testEventInjection()
     uint32_t gp = (1u << 31) | (1u << 11) | (3u << 8) | 13;                                /* #GP with error code */
     CHECK(eventInjFromVmx(gp, &soft) == gp && !soft);
     CHECK(eventInjFromVmx((1u << 31) | (4u << 8) | 0x80, &soft) == ((1u << 31) | (4u << 8) | 0x80) && soft);   /* INT 0x80 */
-    CHECK(eventInjFromVmx((1u << 31) | (5u << 8) | 3, &soft) == ((1u << 31) | (3u << 8) | 3) && soft);         /* #BP: INT3 trap, SVM type 3 */
-    CHECK(eventInjFromVmx((1u << 31) | (6u << 8) | 1, &soft) == ((1u << 31) | (4u << 8) | 1) && soft);         /* ICEBP: no SVM type, INTn skip */
+    CHECK(eventInjFromVmx((1u << 31) | (5u << 8) | 1, &soft) == ((1u << 31) | (4u << 8) | 1) && soft);         /* ICEBP: no SVM type, INTn skip */
+    CHECK(eventInjFromVmx((1u << 31) | (6u << 8) | 3, &soft) == ((1u << 31) | (3u << 8) | 3) && soft);         /* #BP: INT3 trap, SVM type 3 */
     CHECK(eventInjFromVmx((1u << 31) | (7u << 8) | 1, &soft) == 0);                        /* "other" type: not injectable */
 
     Fixture f;
@@ -432,6 +478,7 @@ int main()
     testShimFieldTable();
     testCapabilities();
     testStateFields();
+    testHostExceptionsAndCpl();
     testShadowAndErrors();
     testInterruptibility();
     testControls();

@@ -2,20 +2,34 @@
 
 AMDHV registers in place of AppleHV, so any x86 client that uses Hypervisor.framework — directly
 (`hv_vm_create`) or through Virtualization.framework (`VZVirtualMachine`) — reaches the kext.
-This page links the per-client guides.
+This page is the entry point for the per-client guides, the shared verification method, and the
+pitfalls that are not client-specific.
 
 **None of these clients is officially supported by this project.** The results below are
-observations from one host (AMD Ryzen 5 3600 / Zen 2, macOS Sequoia) with the listed client versions
-and the 0.1.x kext. Treat them as examples, not a compatibility guarantee.
+observations from one host (AMD Ryzen 5 3600 / Zen 2) with the listed client versions and the kext
+version noted in each guide. Treat them as examples, not a compatibility guarantee.
 
-| client | backend | observed result | guide |
-| --- | --- | --- | --- |
-| Docker Desktop 4.100.0 | VZ | engine starts; containers serve traffic | [DOCKER_DESKTOP.md](DOCKER_DESKTOP.md) |
-| Kiri 0.2.2 | VZ | Linux/amd64 runs natively; Docker API works | [KIRI.md](KIRI.md) |
-| colima 0.10.3 | VZ | 4 vCPU/8 GiB VM starts; `docker run hello-world` succeeds | [COLIMA.md](COLIMA.md) |
-| VirtualBox 7.2.22 | HVF | Windows 10 (64-bit) boots to desktop | [VIRTUALBOX.md](VIRTUALBOX.md) |
-| Android Studio emulator 37.3.10 | HVF | Android 17 AVD boots; ADB, input and network work | [ANDROID_STUDIO.md](ANDROID_STUDIO.md) |
-| QEMU 11.1.3 (`-accel hvf`) | HVF | Windows 10/11 reach Setup; Linux boots with `tsc=reliable` | [QEMU.md](QEMU.md) |
+## Pick a client
+
+| If you want… | Backend | Guide |
+| --- | --- | --- |
+| Docker Desktop's LinuxKit engine | Virtualization.framework | [DOCKER_DESKTOP.md](DOCKER_DESKTOP.md) |
+| a lightweight Docker runtime | Virtualization.framework | [KIRI.md](KIRI.md) |
+| a CLI-managed Docker VM | Virtualization.framework | [COLIMA.md](COLIMA.md) |
+| a Windows/Linux desktop VM | Hypervisor.framework | [VIRTUALBOX.md](VIRTUALBOX.md) |
+| an Android emulator | Hypervisor.framework | [ANDROID_STUDIO.md](ANDROID_STUDIO.md) |
+| a general QEMU VM (Windows 10/11) | Hypervisor.framework | [QEMU.md](QEMU.md) |
+
+Observed results for the tested versions:
+
+| client | backend | observed result |
+| --- | --- | --- |
+| Docker Desktop 4.100.0 | VZ | engine starts; containers serve traffic |
+| Kiri 0.2.2 | VZ | Linux/amd64 runs natively; Docker API works |
+| colima 0.10.3 | VZ | 4 vCPU/8 GiB VM starts; `docker run hello-world` succeeds |
+| VirtualBox 7.2.22 | HVF | Windows 10 (64-bit) boots to desktop |
+| Android Studio emulator 37.3.10 | HVF | Android 17 AVD boots; ADB, input and network work |
+| QEMU 11.1.3 (`-accel hvf`) | HVF | Windows 10/11 reach Setup; Linux boots with `tsc=reliable` |
 
 For the low-level API surface, see [CAPABILITIES.md](CAPABILITIES.md), or run `./build/hvf-probe`
 on a live machine.
@@ -36,10 +50,11 @@ the [README Install section](../README.md#install).
 
 ## How to confirm a client really uses AMDHV
 
-`build/amd-info stats` is the shared check. `vmCreates` and `vmExits` grow while a guest runs;
-`vmInvalidExits` and `assertFailures` should stay at zero. For a stronger check, suspend/pause the
-client's VM process: `vmExits` stops increasing, and resumes when the VM runs again. That method
-was used to confirm the VirtualBox and Android results, since a visible window alone proves nothing.
+`build/amd-info stats` is the shared check. `vmCreates`, `vmRuns` and `vmExits` grow while a guest
+runs; `vmInvalidExits`, `assertFailures` and `vmFpuMismatches` should stay at zero. For a stronger
+check, suspend/pause the client's VM process: `vmExits` stops increasing, and resumes when the VM
+runs again. That method was used to confirm the VirtualBox and Android results, since a visible
+window alone proves nothing.
 
 ## Not supported: Parallels Desktop
 
@@ -69,3 +84,11 @@ from the table above instead.
   has it and needs no signing step. VZ clients instead need `com.apple.security.virtualization`.
 - The `docker` in PATH may point at Kiri's CLI; use `~/.docker/bin/docker` or an explicit
   `--context` for a specific runtime.
+
+## Related
+
+- [README](../README.md) — build, install and boot-args.
+- [INSTALL_TO_EFI.md](INSTALL_TO_EFI.md) — manual install and rollback.
+- [CAPABILITIES.md](CAPABILITIES.md) — what each `hv_*` call answers.
+- [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — evidence and open-work register.
+- [docs index](README.md) — the full documentation map.

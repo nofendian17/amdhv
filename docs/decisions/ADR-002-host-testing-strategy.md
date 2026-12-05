@@ -57,3 +57,12 @@ headers would otherwise overwrite each other's `.gcov` files).
   quote 99.24% as kext-wide coverage.
 - `make coverage` writes instrumented binaries and gcov data under `build/cov/`,
   which is gitignored.
+
+> The 18 tests and 99.24% figures are from the original decision. The current tree runs 22 host
+> tests; re-run `make coverage` for current numbers instead of quoting these.
+
+## Related
+
+- [../README.md](../README.md) — build, `make test` and `make coverage`.
+- [../COMPATIBILITY_CHECKLIST.md](../COMPATIBILITY_CHECKLIST.md) — what the tests and probes cover.
+- [ADR-001](ADR-001-kext-source-layout.md) — the source layout these headers live in.

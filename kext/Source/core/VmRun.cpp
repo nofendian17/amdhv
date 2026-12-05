@@ -25,6 +25,19 @@ using namespace amdhv::vmcb;
 namespace {
 
 const uint64_t kTimesliceNs = 10ull * 1000 * 1000;   /* return to userland at least every ~10 ms */
+const unsigned kExcGeneralProtection = 13;
+
+uint64_t gLastVmOnCpu[AMDHV_MAX_CPUS];
+
+void flushPredictorsOnVmSwitch(int cpu, uint64_t vmId)
+{
+    if (cpu >= 0 && cpu < AMDHV_MAX_CPUS) {
+        if (gLastVmOnCpu[cpu] == vmId)
+            return;
+        gLastVmOnCpu[cpu] = vmId;
+    }
+    amdhv_wrmsr(amdhv::msr::MSR_PRED_CMD, amdhv::msr::PRED_CMD_IBPB);
+}
 
 
 /**
@@ -70,10 +83,9 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     if (fFirstRun) {
         fFirstRun = false;
         /* A wrong VMCB here shows up as VMEXIT_INVALID, anything worse as a panic: leave a trail. */
-        AMDHV_SYNC("vCPU %u: first VMRUN, rip=0x%llx cs.base=0x%llx efer=0x%llx cr0=0x%llx nCr3=0x%llx", fIndex,
+        AMDHV_SYNC("vCPU %u: first VMRUN, rip=0x%llx cs.base=0x%llx efer=0x%llx cr0=0x%llx space=%u", fIndex,
                  (unsigned long long)v->save.rip, (unsigned long long)v->save.cs.base,
-                 (unsigned long long)v->save.efer, (unsigned long long)v->save.cr0,
-                 (unsigned long long)v->control.nestedCr3);
+                 (unsigned long long)v->save.efer, (unsigned long long)v->save.cr0, fSpace);
     }
 
     /*
@@ -86,6 +98,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     if (amdhv::svm::needsReload(fSleepEpoch, sleepEpoch)) {
         fSleepEpoch = sleepEpoch;
         fVmcs.markAllDirty();
+        fVmcs.compensateHostTscLoss(svm::hostTscLoss());
         __atomic_store_n(&fForceTlbFlush, 1, __ATOMIC_RELEASE);
     }
 
@@ -116,6 +129,23 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             v->control.eventInj    = 0;
             v->control.eventInjErr = 0;
         }
+    };
+    auto reinjectInterruptedEvent = [&]() {
+        if (v->control.exitIntInfo & (1u << 31)) {
+            v->control.eventInj    = v->control.exitIntInfo;
+            v->control.eventInjErr = v->control.exitIntInfoErr;
+        }
+    };
+    auto stepOverMsrInstruction = [&]() {
+        v->save.rip  = v->control.nextRip ? v->control.nextRip : v->save.rip + v->control.insnLen;
+        fHaveNextRip = false;
+    };
+    auto injectGeneralProtection = [&]() {
+        using namespace amdhv::vmx;
+        bool software = false;
+        v->control.eventInj    = eventInjFromVmx(INTR_VALID | (INTR_HW_EXC << 8) | INTR_ERRCODE | kExcGeneralProtection,
+                                                 &software);
+        v->control.eventInjErr = 0;
     };
 
     /*
@@ -232,12 +262,15 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
          * run() entry is stale here. Re-read it with interrupts off: clean bits and TLB entries
          * cached before the power removal must not be trusted by the VMRUN below. */
         const uint64_t epochNow = svm::sleepEpoch();
+        const uint64_t hostTscLoss = svm::hostTscLoss();
         if (epochNow != fSleepEpoch) {
             fSleepEpoch = epochNow;
             fVmcs.markAllDirty();
+            fVmcs.compensateHostTscLoss(hostTscLoss);
             __atomic_store_n(&fForceTlbFlush, 1, __ATOMIC_RELEASE);
             fLastCpu = -1;
         }
+        applyPendingTscSync(hostTscLoss);
 
         /*
          * VMRUN does not touch x87/SSE/AVX state or XCR0. Swap them by hand, still with interrupts off, so
@@ -310,10 +343,21 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             fTlbGenSeen = tlbGen;
         fLastCpu = runCpu;
 
+        if (fSpecCaps.predCmd)
+            flushPredictorsOnVmSwitch(runCpu, fShared->id());
+        const bool swapSpecCtrlInSoftware = fSpecCaps.specCtrl && !fSpecCaps.hostSwapsSpecCtrl;
+        const uint64_t hostSpecCtrl = swapSpecCtrlInSoftware ? amdhv_rdmsr(amdhv::msr::MSR_SPEC_CTRL) : 0;
+        const bool specCtrlDiffers = swapSpecCtrlInSoftware && hostSpecCtrl != fSoftwareSwappedSpecCtrl;
+        if (specCtrlDiffers)
+            amdhv_wrmsr(amdhv::msr::MSR_SPEC_CTRL, fSoftwareSwappedSpecCtrl);
+
         const uint64_t execStart = mach_absolute_time();
         amdhv_svm_vmrun(&fGprs, fVmcb.pa, fHostVmcb.pa);
         fExecAbs += mach_absolute_time() - execStart;
         __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
+
+        if (specCtrlDiffers)
+            amdhv_wrmsr(amdhv::msr::MSR_SPEC_CTRL, hostSpecCtrl);
 
         if (fHasTscAux) {
             fVmcs.setTscAux(amdhv_rdmsr(amdhv::msr::MSR_TSC_AUX));
@@ -343,6 +387,8 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         amdhv::fpu::restoreTs(wasTs);
 
         __asm__ volatile("movq %0, %%cr2" : : "r"(hostCr2));
+        if (v->control.exitCode == EXIT_EXCP_MC)
+            __asm__ volatile("int $0x12");
         ml_set_interrupts_enabled(ints);   /* a pending host interrupt is taken right here */
 
         if (svmFix > 0) {
@@ -383,17 +429,46 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         v->control.eventInj    = 0;
         v->control.eventInjErr = 0;
 
+        if (code == EXIT_EXCP_MC) {
+            reinjectInterruptedEvent();
+            continue;
+        }
+        if (code == EXIT_EXCP_DB || code == EXIT_EXCP_AC) {
+            using namespace amdhv::vmx;
+            const unsigned vector = code == EXIT_EXCP_DB ? EXC_DB : EXC_AC;
+            const uint32_t interrupted = v->control.exitIntInfo;
+            const bool interruptedSameException = ((interrupted >> 8) & 7) == INTR_HW_EXC && (interrupted & 0xFF) == vector;
+            const bool interruptedOtherEvent = (interrupted & INTR_VALID) && !interruptedSameException;
+            if (!fVmcs.clientInterceptsException(vector) && !interruptedOtherEvent) {
+                const uint64_t dr7 = fVmcs.get(F_GUEST_DR7);
+                if (vector == EXC_DB && (dr7 & DR7_GD))
+                    fVmcs.write(F_GUEST_DR7, dr7 & ~DR7_GD);
+                bool software = false;
+                v->control.eventInj    = eventInjFromVmx(INTR_VALID | (INTR_HW_EXC << 8) | vector |
+                                                         (vectorHasErrorCode(vector) ? INTR_ERRCODE : 0), &software);
+                v->control.eventInjErr = 0;
+                if (amdhv::run::expired(mach_absolute_time(), sliceDeadline)) {
+                    timeslice = true;
+                    if (deadlineIsStop)
+                        syntheticReason = amdhv::vmx::VMX_PREEMPTION_TIMER;
+                    takePendingEvent();
+                    break;
+                }
+                continue;
+            }
+        }
+
         /*
          * In-kernel APIC: serve absolute MOV accesses to the LAPIC (0xFEE00000) and I/O APIC
          * (0xFEC00000) pages from the models when the page is not mapped. Only act when the decoded
          * address equals the faulting GPA; anything else still goes to the userspace VMM.
          */
         /* With DecodeAssists the VMCB carries the faulting instruction bytes, independent of guest
-         * paging. Without it, guestBytes() needs a guest PHYSICAL address while save.rip is guest
+         * paging. Without it, guestBytesLocked() needs a guest PHYSICAL address while save.rip is guest
          * LINEAR; with paging on they differ, so leave decoding to the userspace VMM. KVM makes the
          * same choice in svm_handle_page_fault() (insn_bytes vs. decoding from guest memory). */
         const bool guestPaging = (v->save.cr0 & AMDHV_CR0_PG) != 0;
-        if (fApicAccel && fApicLapic && code == EXIT_NPF && amdhv_npf_gpa_valid(v->control.exitInfo1)) {
+        if (fApicAccel && fApicLapic && code == EXIT_NPF && amdhv_npf_final_translation(v->control.exitInfo1)) {
             const uint64_t fault = v->control.exitInfo2;
             const uint32_t offL = amdhv::apic::mmioOffset(fault, 0xFEE00000ull);
             const uint32_t offI = fApicIoApic ? amdhv::apic::mmioOffset(fault, 0xFEC00000ull) : 0xFFFFFFFFu;
@@ -405,7 +480,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                     op = amdhv::apic::decodeMmioAssist(v->control.insnBytes, v->control.insnLen, fault);
                 } else if (!guestPaging) {
                     uint8_t insn[8] = {0};   /* 66 + 67 + opcode + modrm + disp32 */
-                    if (fShared->guestBytes(fSpace, v->save.rip, insn, sizeof(insn))) {
+                    if (fShared->guestBytesLocked(fSpace, v->save.rip, insn, sizeof(insn))) {
                         op = amdhv::apic::decodeMmio(insn, sizeof(insn));
                         if (op.disp != fault)
                             op.valid = false;
@@ -487,24 +562,49 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             }
         }
 
-/*
-         * MSR_IA32_SPEC_CTRL (0x48) and MSR_IA32_PRED_CMD (0x49) are Intel-only: the AMD CPU has no
-         * such MSR, so a native RDMSR/WRMSR raises #GP in the guest. msrOp() reports the client's
-         * enable_native_msr call as successful but keeps the MSRPM intercept; handle the exit here
-         * as a no-op instead. A Linux guest writes PRED_CMD on each secondary CPU while booting
+        if (code == EXIT_MSR) {
+            using namespace amdhv::msr;
+            const uint32_t msrNum = (uint32_t)fGprs.rcx;
+            const Kind kind = info(msrNum).kind;
+            if (hostHasSpeculationMsr(kind, fSpecCaps)) {
+                const bool isWrite = (v->control.exitInfo1 & 1) != 0;
+                const uint64_t written = ((uint64_t)(uint32_t)fGprs.rdx << 32) | (uint32_t)v->save.rax;
+                bool accepted;
+                if (kind == K_SPEC_CTRL && !isWrite) {
+                    const uint64_t value = guestSpecCtrl();
+                    v->save.rax = (uint32_t)value;
+                    fGprs.rdx   = (uint32_t)(value >> 32);
+                    accepted    = true;
+                } else if (kind == K_SPEC_CTRL) {
+                    accepted = writeGuestSpecCtrl(written);
+                } else {
+                    accepted = isWrite && writeGuestPredCmd(written);
+                }
+                if (accepted)
+                    stepOverMsrInstruction();
+                else
+                    injectGeneralProtection();
+                continue;
+            }
+        }
+
+        /*
+         * MSR_IA32_SPEC_CTRL (0x48) and MSR_IA32_PRED_CMD (0x49) on a host CPU that lacks them: a
+         * native RDMSR/WRMSR would raise #GP in the guest. msrOp() refuses the client's
+         * enable_native_msr call for them and the MSRPM intercept stays; handle the exit here as a
+         * no-op instead. A Linux guest writes PRED_CMD on each secondary CPU while booting
          * (write_ibpb) and panics if that write ever reaches the hardware.
          */
-        if (code == EXIT_MSR && (fGprs.rcx == 0x48 || fGprs.rcx == 0x49)) {
+        if (code == EXIT_MSR && (fGprs.rcx == amdhv::msr::MSR_SPEC_CTRL || fGprs.rcx == amdhv::msr::MSR_PRED_CMD)) {
             static volatile SInt32 logged;
             if (OSIncrementAtomic(&logged) <= 4)
-                AMDHV_INFO("VmRun: emulated guest access to Intel-only MSR %#llx on AMD",
+                AMDHV_INFO("VmRun: emulated guest access to speculation MSR %#llx the host CPU lacks",
                            (unsigned long long)fGprs.rcx);
             if (!(v->control.exitInfo1 & 1)) {   /* RDMSR: EDX:EAX = 0 */
                 v->save.rax = 0;
                 fGprs.rdx   = 0;
             }
-            v->save.rip  = v->control.nextRip ? v->control.nextRip : v->save.rip + v->control.insnLen;
-            fHaveNextRip = false;
+            stepOverMsrInstruction();
             continue;
         }
 
@@ -514,17 +614,17 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
          * keeps the intercept and the access is emulated here, exactly as msrOp() would: a read adds the
          * offset, a write moves it. The client never sees an exit it did not ask for.
          */
-        if (code == EXIT_MSR && fGprs.rcx == 0x10 && fTscNative) {
+        if (code == EXIT_MSR && (uint32_t)fGprs.rcx == amdhv::msr::MSR_TSC && fTscNative) {
+            fVmcs.compensateHostTscLoss(svm::hostTscLoss());
             uint32_t lo, hi;
             __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
             const uint64_t hostTsc = ((uint64_t)hi << 32) | lo;
             if (v->control.exitInfo1 & 1) {          /* WRMSR: EDX:EAX = the TSC the guest wants */
-                const uint64_t value = ((uint64_t)fGprs.rdx << 32) | (uint32_t)v->save.rax;
-                v->control.tscOffset = value - hostTsc;
-                fVmcs.markDirty(CLEAN_INTERCEPTS);   /* the TSC offset is in the intercepts group */
-                fVmcs.markDirty(amdhv::vmcb::CLEAN_INTERCEPTS);   /* TSC offset is in the intercepts group */
+                const uint64_t value = ((uint64_t)(uint32_t)fGprs.rdx << 32) | (uint32_t)v->save.rax;
+                fVmcs.writeMsr(amdhv::msr::MSR_TSC, hostTsc, value);
             } else {                                  /* RDMSR: EDX:EAX = guest TSC */
-                const uint64_t guestTsc = hostTsc + v->control.tscOffset;
+                uint64_t guestTsc = 0;
+                fVmcs.readMsr(amdhv::msr::MSR_TSC, hostTsc, &guestTsc);
                 v->save.rax = (uint32_t)guestTsc;
                 fGprs.rdx   = (uint32_t)(guestTsc >> 32);
             }
@@ -545,10 +645,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
 
         if (code == EXIT_INTR || code == EXIT_NMI) {
             /* An event that was being delivered when the host interrupt came in must be injected again. */
-            if (v->control.exitIntInfo & (1u << 31)) {
-                v->control.eventInj    = v->control.exitIntInfo;
-                v->control.eventInjErr = v->control.exitIntInfoErr;
-            }
+            reinjectInterruptedEvent();
             /* The host needed the CPU. It has it now; run on unless the slice is over. */
             if (amdhv::run::expired(mach_absolute_time(), sliceDeadline) && !injectionWaiting()) {
                 timeslice = true;
@@ -589,10 +686,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             if (val <= 0xF) {                               /* anything else is a #GP the client emulates */
                 v->control.intCtl = (v->control.intCtl & ~0xFFu) | (uint32_t)val;
                 v->save.rip       = v->control.nextRip;
-                if (v->control.exitIntInfo & (1u << 31)) {  /* an event that was being delivered goes in again */
-                    v->control.eventInj    = v->control.exitIntInfo;
-                    v->control.eventInjErr = v->control.exitIntInfoErr;
-                }
+                reinjectInterruptedEvent();                 /* an event that was being delivered goes in again */
                 if (val < fVmcs.tprThreshold()) {
                     timeslice = true;
                     syntheticReason = amdhv::vmx::VMX_TPR_BELOW_THRESHOLD;
@@ -629,7 +723,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             fHaveNextRip  = v->control.nextRip != 0;
             vmxTranslated = true;
             uint32_t perm = 0;
-            if (code == EXIT_NPF && amdhv_npf_gpa_valid(v->control.exitInfo1))
+            if (code == EXIT_NPF)
                 perm = fShared->spacePerm(fSpace, v->control.exitInfo2 & ~(uint64_t)0xFFF);
             if (!fVmcs.recordExit(perm)) {
                 vmxTranslated = false;

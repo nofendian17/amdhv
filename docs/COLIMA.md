@@ -8,6 +8,7 @@ Verified on the reference machine (Zen 2 / Ryzen 5 3600, macOS Sequoia, MacPorts
 lima 2.3.0, 4 vCPU / 8 GiB, `colima start --vm-type vz` and `docker run hello-world`.
 
 **The one rule:** start colima **after** boot, when AMDHV is already up and `kern.hv_support` is 1.
+See [CLIENTS.md § Before starting any client](CLIENTS.md#before-starting-any-client).
 
 ## 1. Install
 
@@ -51,8 +52,8 @@ grep vmType ~/.colima/*/colima.yaml
 
 ```bash
 colima status                                 # arch x86_64, runtime docker
-sudo build/amd-info stats  # vmRuns grows while the VM runs
-                                              # vmInvalidExits must stay 0
+sudo build/amd-info stats  # vmCreates/vmRuns/vmExits grow while the VM runs;
+                           # vmInvalidExits, assertFailures and vmFpuMismatches must stay 0
 ~/.docker/bin/docker --context colima run --rm hello-world
 ```
 
@@ -75,3 +76,10 @@ or set `docker context use colima` with that binary.
 | `colima status` → "empty value" | the VM never came up: fix the kext first, then `colima start --verbose` |
 | `hv_vm_create` permission denied | the VZ client lacks `com.apple.security.virtualization` — reinstall/re-sign limactl; QEMU signing does not apply to the VZ path |
 | `kern.hv_support` reads 0 | AMDHV not loaded: check Kernel → Add in `config.plist`, boot-args `amdhv_enable_svm=1 amdhv_hv=1`, and `sudo build/amd-info log` |
+
+## Related
+
+- [CLIENTS.md](CLIENTS.md) — client index and the shared verification method.
+- [DOCKER_DESKTOP.md](DOCKER_DESKTOP.md) / [KIRI.md](KIRI.md) — the other Virtualization.framework Docker runtimes.
+- [CAPABILITIES.md](CAPABILITIES.md) — what each `hv_*` call answers.
+- [docs index](README.md) — the full documentation map.

@@ -30,11 +30,24 @@ int main()
     CHECK(info(0xC0000103).kind == K_TSC_AUX); /* TSC_AUX: kept by the kext, swapped around VMRUN */
     CHECK(info(0x80).kind == K_UNKNOWN);
 
-    /* Intel-only speculation MSRs: they stay unknown to the MSR cache and must never go native on AMD. */
-    CHECK(intelOnlySpecMsr(0x48) && intelOnlySpecMsr(0x49));
-    CHECK(!intelOnlySpecMsr(0x10) && !intelOnlySpecMsr(0x1B) && !intelOnlySpecMsr(0x80) &&
-          !intelOnlySpecMsr(MSR_EFER));
-    CHECK(info(0x48).kind == K_UNKNOWN && info(0x49).kind == K_UNKNOWN);
+    i = info(MSR_SPEC_CTRL);             CHECK(i.kind == K_SPEC_CTRL && i.vmcbOff == 0x400 + 0x2E0);
+    CHECK(info(MSR_PRED_CMD).kind == K_PRED_CMD);
+
+    const uint32_t zen3Ebx = (1u << 12) | (1u << 14) | (1u << 15) | (1u << 17) | (1u << 24);
+    const SpecCtrlCaps zen3 = specCtrlCaps(zen3Ebx, 1u << 20);
+    const SpecCtrlCaps noVirt = specCtrlCaps(zen3Ebx, 0);
+    const SpecCtrlCaps none = specCtrlCaps(0, 1u << 20);
+    CHECK(zen3.specCtrl && zen3.predCmd && zen3.hostSwapsSpecCtrl);
+    CHECK(noVirt.specCtrl && !noVirt.hostSwapsSpecCtrl);
+    CHECK(!none.specCtrl && !none.predCmd && !none.hostSwapsSpecCtrl);
+    CHECK(specCtrlValueValid(SPEC_CTRL_IBRS | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD, zen3) && specCtrlValueValid(0, zen3));
+    CHECK(!specCtrlValueValid(SPEC_CTRL_PSFD, zen3) && !specCtrlValueValid(1ull << 32, zen3) &&
+          !specCtrlValueValid(0, none));
+    CHECK(specCtrlValueValid(SPEC_CTRL_PSFD, specCtrlCaps(zen3Ebx | (1u << 28), 0)));
+    CHECK(predCmdValueValid(PRED_CMD_IBPB, zen3) && predCmdValueValid(0, zen3) && !predCmdValueValid(2, zen3) &&
+          !predCmdValueValid(PRED_CMD_IBPB, none));
+    CHECK(!mustIntercept(MSR_SPEC_CTRL, zen3) && mustIntercept(MSR_SPEC_CTRL, noVirt) &&
+          mustIntercept(MSR_SPEC_CTRL, none) && mustIntercept(MSR_PRED_CMD, zen3));
 
     /*
      * MSRs that must stay intercepted even when the client asks for native access. TSC is the one with a
@@ -42,14 +55,13 @@ int main()
      * physical TSC. TSC_AUX is deliberately not here: the kext swaps it around VMRUN, so a native write is
      * captured after the exit.
      */
-    CHECK(mustIntercept(MSR_TSC));
-    CHECK(mustIntercept(MSR_EFER));
-    CHECK(mustIntercept(0x48) && mustIntercept(0x49));
-    CHECK(!mustIntercept(MSR_LSTAR) && !mustIntercept(MSR_FS_BASE) && !mustIntercept(MSR_TSC_AUX));
+    CHECK(mustIntercept(MSR_TSC, zen3));
+    CHECK(mustIntercept(MSR_EFER, zen3));
+    CHECK(!mustIntercept(MSR_LSTAR, zen3) && !mustIntercept(MSR_FS_BASE, zen3) && !mustIntercept(MSR_TSC_AUX, zen3));
     /* Every MSR the AMD core does not model stays intercepted, even when the framework's Intel-
      * shaped cache offers it (0xDA0 = IA32_XSS, 0xDC0.. = Intel PT, 0x6xx = Intel LBR). */
-    CHECK(mustIntercept(0xDA0) && mustIntercept(0xDC0) && mustIntercept(0x680) &&
-          mustIntercept(0x1B) && mustIntercept(0x80));
+    CHECK(mustIntercept(0xDA0, zen3) && mustIntercept(0xDC0, zen3) && mustIntercept(0x680, zen3) &&
+          mustIntercept(0x1B, zen3) && mustIntercept(0x80, zen3));
     /* The guard is load-bearing: setNative() alone would clear the TSC intercept. */
     {
         uint8_t tscMap[kMsrpmSize];

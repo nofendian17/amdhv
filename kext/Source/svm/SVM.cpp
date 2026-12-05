@@ -6,6 +6,7 @@
 #include "Log.hpp"
 #include "SleepPolicy.hpp"
 #include "SVM.hpp"
+#include "TscOffset.hpp"
 #include "X86.hpp"
 
 namespace {
@@ -47,6 +48,23 @@ volatile bool             gReadMsrs = true;   /* set before the probe rendezvous
 volatile bool             gSuspended;
 volatile bool             gStopping;           /* disableAll() rendezvous: no new guest entries */
 uint64_t                  gSleepEpoch;          /* bumped on suspend/resume: see SleepPolicy.hpp */
+uint64_t                  gTscBeforeSleep;
+volatile bool             gWakeTscPending;
+uint64_t                  gHostTscLoss;
+
+uint64_t readTsc()
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+void recordWakeTsc()
+{
+    if (!__atomic_exchange_n(&gWakeTscPending, false, __ATOMIC_ACQ_REL))
+        return;
+    __atomic_add_fetch(&gHostTscLoss, amdhv::tsc::sleepLoss(gTscBeforeSleep, readTsc()), __ATOMIC_RELEASE);
+}
 
 /**
  * @brief Check whether a CPU can run SVM guests.
@@ -330,7 +348,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
     out->numAsids          = p.numAsids;
     out->svmFeatures       = p.features;
     out->nCpusSvmUsable    = usableCount();
-    out->nCpusSvmActive    = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    out->nCpusSvmActive    = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
 
     for (uint32_t i = 0; i < gNCpus; i++) {
         const CpuProbe &c = gProbe[i];
@@ -350,7 +368,7 @@ uint32_t enableAll()
 {
     AMDHV_STAT_INC(enableCalls);
 
-    const uint32_t before = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    const uint32_t before = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     if (before && before == usableCount())
         return before;                 /* fully enabled, nothing to retry */
 
@@ -368,7 +386,7 @@ uint32_t enableAll()
 
     mp_rendezvous_no_intrs(enableAction, nullptr);
 
-    uint32_t active = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     AMDHV_STAT_ADD(enableCpusOk, active - before);   /* CPUs added by this call, not a recount */
     if (active != usableCount()) {
         AMDHV_ERR("enableAll: only %u of %u CPUs took the enable path", active, usableCount());
@@ -414,6 +432,8 @@ void noteSuspend()
     if (!gWantEnabled && __atomic_load_n(&gActive, __ATOMIC_ACQUIRE) == 0)
         return;
     amdhv::svm::beginSuspend(gSuspended, gSleepEpoch);
+    gTscBeforeSleep = readTsc();
+    __atomic_store_n(&gWakeTscPending, true, __ATOMIC_RELEASE);
 }
 
 /**
@@ -421,7 +441,13 @@ void noteSuspend()
  */
 void noteResume()
 {
+    recordWakeTsc();
     amdhv::svm::noteWake(gSleepEpoch);
+}
+
+uint64_t hostTscLoss()
+{
+    return __atomic_load_n(&gHostTscLoss, __ATOMIC_ACQUIRE);
 }
 
 /**
@@ -459,6 +485,7 @@ void suspend()
  */
 uint32_t resume()
 {
+    recordWakeTsc();
     if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
         return 0;
     if (!gWantEnabled) {
@@ -473,7 +500,7 @@ uint32_t resume()
     bzero(gOn, sizeof(gOn));
     mp_rendezvous_no_intrs(enableAction, nullptr);
 
-    uint32_t active = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     /* Clear "suspended" even when the re-enable was partial: rescan() can finish it, and
      * activeOnAllUsable() still refuses to run a guest until every usable CPU is back. */
     amdhv::svm::endResume(gSuspended, gSleepEpoch);
@@ -537,7 +564,7 @@ bool verifyAll(uint32_t *ok, uint32_t *total)
  */
 uint32_t activeCpuCount()
 {
-    return __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    return (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
 }
 
 /**
@@ -548,7 +575,7 @@ uint32_t activeCpuCount()
 bool activeOnAllUsable()
 {
     return canEnterGuest(__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) ||
-                         __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), __atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
+                         __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
 }
 
 /**

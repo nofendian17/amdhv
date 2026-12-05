@@ -4,6 +4,7 @@
  * so the vCPU run loop has a file of its own. No behaviour change.
  */
 #include <IOKit/IOLib.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 
 #include "KernelDecls.hpp"
@@ -89,6 +90,25 @@ void nptFreeMem(void *, void *p, size_t n)
 const amdhv::npt::Allocator kNptAllocator = { nullptr, nptAllocPage, nptFreePage, nptAllocMem,
                                             nptFreeMem };
 
+/*
+ * Per-VM limits on what a client can wire.  A VM cannot usefully map more than the host has,
+ * but without a cap one client could pin all of memory or grow the NPT without bound.
+ */
+const uint64_t kMaxLiveBackings         = 256 * 1024;
+const uint64_t kTablePagesPer2MiBMapped = 2;
+const uint64_t kSparseLayoutTablePages  = 4096;
+
+uint64_t mappedBytesLimit()
+{
+    return max_mem - max_mem / 4;
+}
+
+uint64_t tablePagesLimit()
+{
+    const uint64_t twoMiB = amdhv::npt::entrySpan(2);
+    return mappedBytesLimit() / twoMiB * kTablePagesPer2MiBMapped + kSparseLayoutTablePages;
+}
+
 } // namespace
 
 namespace {
@@ -156,24 +176,6 @@ com_amdhv_AMDHVVmShared *com_amdhv_AMDHVVmShared::create(task_t owner, IOReturn 
     return sh;
 }
 
-com_amdhv_AMDHVVmShared *com_amdhv_AMDHVVmShared::find(uint64_t id, task_t owner)
-{
-    IOLock *reg = sharedLock();
-    if (!reg)
-        return nullptr;
-    com_amdhv_AMDHVVmShared *found = nullptr;
-    IOLockLock(reg);
-    for (unsigned i = 0; i < sizeof(gShared) / sizeof(gShared[0]); i++) {
-        if (gShared[i] && gShared[i]->fId == id && gShared[i]->fOwner == owner) {
-            found = gShared[i];
-            found->retain();          /* free() takes the lock before it unlinks, so it cannot be mid-destruction here */
-            break;
-        }
-    }
-    IOLockUnlock(reg);
-    return found;
-}
-
 bool com_amdhv_AMDHVVmShared::init()
 {
     if (!OSObject::init())
@@ -184,6 +186,7 @@ bool com_amdhv_AMDHVVmShared::init()
     fRegLock = nullptr;
     bzero(fVcpus, sizeof(fVcpus));
     fPagesMapped = 0;
+    fLiveBackings = 0;
     fTlbGen = 1;                  /* 1, not 0: every vCPU's first run flushes the TLB */
     fIon = nullptr;
     fSpaceIds.reset();            /* space 0 (fNpt) is the default; the rest start free */
@@ -265,6 +268,17 @@ void com_amdhv_AMDHVVmShared::kickAll()
     IOLockUnlock(fRegLock);
 }
 
+void com_amdhv_AMDHVVmShared::syncTsc(uint64_t offset, uint64_t hostTscLoss)
+{
+    IOLockLock(fRegLock);
+    fTscSync.publishSerialised(offset, hostTscLoss);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < AMDHV_MAX_VCPUS_PER_VM; i++)
+        if (fVcpus[i])
+            fVcpus[i]->exitGuestMode();
+    IOLockUnlock(fRegLock);
+}
+
 /* Called for every page that stops pointing into `b`. The last one unpins and frees it. */
 void com_amdhv_AMDHVVmShared::dropPage(Backing *b)
 {
@@ -273,6 +287,7 @@ void com_amdhv_AMDHVVmShared::dropPage(Backing *b)
     b->md->complete(b->dir);
     b->md->release();
     IOFree(b, sizeof(*b));
+    fLiveBackings--;
 }
 
 /* Table::clear/shutdown callback: one call per page that is still mapped. */
@@ -281,7 +296,7 @@ void com_amdhv_AMDHVVmShared::releaseOwner(void *ctx, void *owner)
     com_amdhv_AMDHVVmShared *vm = static_cast<com_amdhv_AMDHVVmShared *>(ctx);
     vm->fPagesMapped--;
     AMDHV_STAT_ADD(vmPagesMapped, -1);
-    dropPage(static_cast<Backing *>(owner));
+    vm->dropPage(static_cast<Backing *>(owner));
 }
 
 /** Where byte `offset` of `ctx` (an IOMemoryDescriptor) lives in physical memory, see amdhv::npt::SegmentFn. */
@@ -307,11 +322,15 @@ static bool mdSegment(void *ctx, uint64_t offset, uint64_t *pa, uint64_t *len)
 IOReturn com_amdhv_AMDHVVmShared::mapDescriptorLocked(amdhv::npt::Table &table, IOMemoryDescriptor *md,
                                                         uint64_t gpa, uint64_t size, uint32_t perm)
 {
-    for (uint64_t off = 0; off < size; off += 4096) {
-        if (table.isMapped(gpa + off)) {
-            AMDHV_DBG("VM map: guest page 0x%llx is already mapped", (unsigned long long)(gpa + off));
-            return kIOReturnBusy;
-        }
+    const uint64_t alreadyMapped = table.nextMapped(gpa, gpa + size);
+    if (alreadyMapped != gpa + size) {
+        AMDHV_DBG("VM map: guest page 0x%llx is already mapped", (unsigned long long)alreadyMapped);
+        return kIOReturnBusy;
+    }
+    if (!withinMapLimitsLocked(table, gpa, size)) {
+        AMDHV_WARN("VM map: gpa 0x%llx size 0x%llx exceeds the VM's mapped memory or page table limit",
+                 (unsigned long long)gpa, (unsigned long long)size);
+        return kIOReturnNoResources;
     }
 
     IODirection dir = kIODirectionInOut;
@@ -342,6 +361,7 @@ IOReturn com_amdhv_AMDHVVmShared::mapDescriptorLocked(amdhv::npt::Table &table, 
     b->md   = md;
     b->live = 1;          /* the builder's own reference, dropped below */
     b->dir  = dir;
+    fLiveBackings++;
 
     uint64_t done = 0;    /* bytes of the range that are mapped so far */
     amdhv::npt::Status st = table.mapRange(gpa, size, perm, b, &mdSegment, md, &done);
@@ -373,6 +393,19 @@ IOReturn com_amdhv_AMDHVVmShared::mapDescriptorLocked(amdhv::npt::Table &table, 
     }
     dropPage(b);          /* frees the backing right away if nothing is mapped */
     return rc;
+}
+
+bool com_amdhv_AMDHVVmShared::withinMapLimitsLocked(const amdhv::npt::Table &table, uint64_t gpa,
+                                                    uint64_t size) const
+{
+    if (fLiveBackings >= kMaxLiveBackings)
+        return false;
+    if (fPagesMapped * amdhv::npt::kPageSize + size > mappedBytesLimit())
+        return false;
+    uint64_t tablePages = fNpt.tablePages();
+    for (unsigned i = 0; i < amdhv::space::kMax; i++)
+        tablePages += fSpaces[i].tablePages();
+    return tablePages + table.missingTables(gpa, size) <= tablePagesLimit();
 }
 
 /* The table of `space`, or nullptr when the space does not exist. Caller holds fRw. */
@@ -462,8 +495,16 @@ uint32_t com_amdhv_AMDHVVmShared::spacePerm(uint32_t space, uint64_t gpa)
  * the read lock is recursive here, as in spacePerm(). */
 bool com_amdhv_AMDHVVmShared::guestBytes(uint32_t space, uint64_t gpa, void *dst, size_t n)
 {
-    bool ok = false;
     IORWLockRead(fRw);
+    const bool ok = guestBytesLocked(space, gpa, dst, n);
+    IORWLockUnlock(fRw);
+    return ok;
+}
+
+/* Same copy, for callers already holding rw() for reading (the VMRUN loop's NptReadGuard). */
+bool com_amdhv_AMDHVVmShared::guestBytesLocked(uint32_t space, uint64_t gpa, void *dst, size_t n)
+{
+    bool ok = false;
     amdhv::npt::Table *table = tableFor(space);
     if (table) {
         uint64_t hpa = 0;
@@ -484,7 +525,6 @@ bool com_amdhv_AMDHVVmShared::guestBytes(uint32_t space, uint64_t gpa, void *dst
             }
         }
     }
-    IORWLockUnlock(fRw);
     return ok;
 }
 
@@ -557,7 +597,8 @@ IOReturn com_amdhv_AMDHVVmShared::unmap(uint32_t space, uint64_t gpa, uint64_t s
         IORWLockUnlock(fRw);
         return kIOReturnBadArgument;
     }
-    for (uint64_t page = first; page < last; page += 4096) {
+    for (uint64_t page = table->nextMapped(first, last); page < last;
+         page = table->nextMapped(page + 4096, last)) {
         void *owner = table->unmap(page);
         if (owner) {
             fPagesMapped--;
@@ -587,11 +628,15 @@ IOReturn com_amdhv_AMDHVVmShared::protect(uint32_t space, uint64_t gpa, uint64_t
         return kIOReturnBadArgument;
     }
     IOReturn rc = kIOReturnSuccess;
-    for (uint64_t off = 0; off < size; off += 4096) {
-        if (!table->isMapped(gpa + off)) {
+    for (uint64_t off = 0; off < size && rc == kIOReturnSuccess; off += 4096) {
+        const Backing *b = static_cast<const Backing *>(table->lookup(gpa + off, nullptr, nullptr));
+        if (!b)
             rc = kIOReturnNotFound;   /* check everything first so a failure changes nothing */
-            break;
-        }
+        else if ((perm & amdhv::npt::PERM_W) && !b->wiredForWriting())
+            /* mapDescriptorLocked() falls back to a read-only wiring when the buffer cannot be pinned
+             * for writing.  Letting protect() add PERM_W afterwards would give the guest a write into
+             * memory the client itself could not write (e.g. a read-only firmware image). */
+            rc = kIOReturnNotPermitted;
     }
     if (rc == kIOReturnSuccess) {
         for (uint64_t off = 0; off < size; off += 4096)

@@ -54,6 +54,7 @@ void noteResume();
  * flushes its TLB before the next VMRUN.
  */
 uint64_t sleepEpoch();
+uint64_t hostTscLoss();
 
 /*
  * Reads EFER and VM_HSAVE_PA back on every CPU and checks they hold what

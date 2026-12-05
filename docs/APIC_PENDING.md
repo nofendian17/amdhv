@@ -1,8 +1,21 @@
-# APIC work: consolidated status (no further reboot requested yet)
+# APIC implementation status and wire format
 
-This file collects everything learned so far so the remaining work can land in **one** kext build
-and be checked in **one** reboot. The current tree already contains all fixes except the final
-argument decoder, which is present but unverified.
+This page records what the in-kernel APIC path does today, the wire format recovered from live
+probes, and the gaps that remain. It exists so the next change can be checked in one reboot instead
+of one reboot per unknown.
+
+**Status:** the APIC path is opt-in (`amdhv_apic=1`). A default VM answers `HV_UNSUPPORTED` for the
+APIC family. `hv_vcpu_apic_read`/`write` are compatibility no-ops by design; the implemented calls are
+listed below. See [COMPATIBILITY_CHECKLIST.md §1.5](COMPATIBILITY_CHECKLIST.md#15-apic-family-33--opt-in)
+for the per-call matrix.
+
+## Contents
+
+- [Verified on live boots](#verified-on-live-boots)
+- [Decoded thread-13 wire format](#decoded-thread-13-wire-format)
+- [Still open](#still-open)
+- [Why no more reboot was requested](#why-no-more-reboot-was-requested)
+- [Final verification](#final-verification-kext-fcf902db-f14e-3cf5-8c51-ac966d9f7499)
 
 ## Verified on live boots
 
@@ -16,7 +29,7 @@ argument decoder, which is present but unverified.
 | Guest interrupt delivery | `--apic-run`: IRQ0 → vector `0x30`, guest exits at handler RIP `0x1200` |
 | SMAP panic | caused by `memcpy` to a user pointer in get_state; fixed with `copyout`/`copyin` via a kernel buffer |
 | Failures after last reboot | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 |
-| Full probe | `79 of 79`, `hvf-smoke` `PASS`, `make test` 18/18 |
+| Full probe | `79 of 79`, `hvf-smoke` `PASS`, `make test` 18/18 (at the time; the current tree runs 22) |
 
 ## Decoded thread-13 wire format
 
@@ -58,7 +71,7 @@ would be guesswork with a reboot per attempt. `hv_vcpu_apic_read`/`write` are th
    an API for that. A dyld interpose shim in the client process is the only remaining avenue; that is
    a separate userspace project and is explicitly out of scope here. Do not add kext stubs for them —
    the calls never arrive.
-4. **No guest-visible LAPIC MMIO emulation** — APIC register access is only through the API model;
+3. **No guest-visible LAPIC MMIO emulation** — APIC register access is only through the API model;
    `kext/Source/arch/ApicMmio.hpp` + `tests/apic_mmio_test.cpp` decode the two absolute MOV forms a guest uses
    for absolute APIC accesses. The NPF path now uses that decoder, but only emulates when the decoded
    address equals the faulting GPA; the instruction is read from guest memory through
@@ -69,7 +82,7 @@ would be guesswork with a reboot per attempt. `hv_vcpu_apic_read`/`write` are th
    exits at `RIP 0x1007`. EAX reads `0x160`, not the modelled TPR `0x55`: Apple's framework maps the
    LAPIC page itself in an APIC-accelerated VM, so the NPF fallback did not fire. Treat the NPF path
    as a safety net, not the primary APIC access route.
-5. The APIC work is merged into `main` (PR #6 / `release/v0.3.0`); the live gaps above still mean
+4. The APIC work is merged into `main` (PR #6 / `release/v0.3.0`); the live gaps above still mean
     this is not claimed as full compatibility.
 
 ## Why no more reboot was requested
@@ -88,3 +101,11 @@ another discovery step.
 - All failure counters (`vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches`) are 0.
 - EOI and I/O APIC MMIO changes are in this build; the guest APIC pages are mapped by Apple's
   framework, so the NPF fallback is not exercised by the current probes.
+
+## Related
+
+- [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md#15-apic-family-33--opt-in) — per-call APIC
+  status in the full API matrix.
+- [CAPABILITIES.md](CAPABILITIES.md) — the probe-oriented API view.
+- [SHIPPING.md](SHIPPING.md) — why APIC stays opt-in in a release.
+- [docs index](README.md) — the full documentation map.

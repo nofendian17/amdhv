@@ -97,6 +97,8 @@ struct AMDHV_PACKED Save {
     uint64_t gPat;               /* 0x268 */
     uint64_t dbgctl;             /* 0x270 */
     uint64_t brFrom, brTo, lastExcFrom, lastExcTo;  /* 0x278 .. 0x290 */
+    uint8_t  rsvd6[0x2E0 - 0x298];
+    uint64_t specCtrl;
 };
 
 struct AMDHV_PACKED Vmcb {
@@ -163,6 +165,7 @@ AMDHV_VMCB_SAVE(sysenterEip,  0x238);
 AMDHV_VMCB_SAVE(cr2,    0x240);
 AMDHV_VMCB_SAVE(gPat,   0x268);
 AMDHV_VMCB_SAVE(dbgctl, 0x270);
+AMDHV_VMCB_SAVE(specCtrl, 0x2E0);
 #undef AMDHV_VMCB_SAVE
 
 /* The save area starts at VMCB offset 0x400. */
@@ -174,6 +177,7 @@ enum : uint32_t {
     V3_NMI      = 1u << 1,
     V3_SMI      = 1u << 2,
     V3_INIT     = 1u << 3,
+    V3_CR0_SEL_WRITE = 1u << 5,
     V3_CPUID    = 1u << 18,
     V3_INVD     = 1u << 22,
     V3_HLT      = 1u << 24,
@@ -206,6 +210,9 @@ enum : uint8_t { TLB_DO_NOTHING = 0, TLB_FLUSH_ALL = 1, TLB_FLUSH_BY_ASID = 3 };
 
 /* SVM exit codes the kernel itself cares about (users get the raw value too). */
 enum : uint64_t {
+    EXIT_EXCP_DB  = 0x41,
+    EXIT_EXCP_AC  = 0x51,
+    EXIT_EXCP_MC  = 0x52,
     EXIT_INTR     = 0x60,
     EXIT_NMI      = 0x61,
     EXIT_SMI      = 0x62,

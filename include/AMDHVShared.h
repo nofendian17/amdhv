@@ -188,7 +188,7 @@ enum {
     AMDHV_EXIT_IO,           /* IN/OUT, decode with amdhv_ioio_*() */
     AMDHV_EXIT_CPUID,
     AMDHV_EXIT_MSR,          /* info1: 0 = RDMSR, 1 = WRMSR; ECX = MSR */
-    AMDHV_EXIT_NPF,          /* nested page fault; info2 = GPA only when info1 bit 32 is set */
+    AMDHV_EXIT_NPF,          /* nested page fault; info2 = faulting GPA, info1 bit 32 = final translation, bit 33 = page walk */
     AMDHV_EXIT_SHUTDOWN,     /* triple fault */
     AMDHV_EXIT_INVALID,      /* VMRUN rejected the VMCB, see the kernel log */
     AMDHV_EXIT_VMMCALL,
@@ -368,13 +368,13 @@ static inline int amdhv_npf_is_write(uint64_t info1) { return (int)((info1 >> 1)
  */
 static inline int amdhv_npf_is_fetch(uint64_t info1) { return (int)((info1 >> 4) & 1); }
 /**
- * @brief Check whether the nested-page fault reports a valid guest physical address.
+ * @brief Check whether the nested-page fault hit the final guest physical address of the access.
  *
  * @param info1 SVM EXITINFO1 for the exit.
  *
  * @return The int result.
  */
-static inline int amdhv_npf_gpa_valid(uint64_t info1) { return (int)((info1 >> 32) & 1); } /* EXITINFO2 is a guest physical address */
+static inline int amdhv_npf_final_translation(uint64_t info1) { return (int)((info1 >> 32) & 1); } /* not a guest page-table read; EXITINFO2 is always the faulting GPA */
 /**
  * @brief Check whether the nested-page fault happened during a page-table walk.
  *

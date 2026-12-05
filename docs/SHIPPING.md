@@ -5,6 +5,16 @@ service: there is no canary fleet or health endpoint. The equivalents are boot-a
 `amd-info` counters (monitoring), and a known-good EFI (rollback). **Nothing here is a deployment
 action by itself** — each stage needs a human decision.
 
+## Contents
+
+- [1. Current state](#1-current-state-evidence-not-intent)
+- [2. Feature flags](#2-feature-flags-boot-args)
+- [3. Staged rollout](#3-staged-rollout)
+- [4. Monitoring and observability](#4-monitoring-and-observability)
+- [5. Rollback plan](#5-rollback-plan)
+- [6. Pre-launch sign-off](#6-pre-launch-sign-off)
+- [7. Client retest history](#7-client-retest-history-2026-11-23-kext-fcf902db-030)
+
 ## 1. Current state (evidence, not intent)
 
 | Gate | Evidence | Status |
@@ -12,16 +22,15 @@ action by itself** — each stage needs a human decision.
 | Host tests | `make test`: 22/22 (`host_test` … `exitinfo_test`) | Green |
 | Kext build | `make kext`, `check-kext-symbols`: 398/398 symbols resolve | Green |
 | Public API probe | `hvf-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
-| APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, 5 `HV_ERROR`; `--apic-inject` reaches all three handlers | Green |
-| PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green |
+| APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, 5 `HV_ERROR`; `--apic-inject` reaches all three handlers | Green (last recorded 2026-11-26) |
+| PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (last recorded 2026-11-26) |
 | Exit info | `--exitinfo`: all six `HV_ERROR` with no event; `--exitinfo-mmio`: code 7 + `0x10100`, code 4 + `vec=0x30` | Green (INIT/SIPI/#GP pending) |
-| Guest delivery | `--apic-run`: IRQ0 → vector `0x30`, exit at `RIP 0x1200` | Green |
+| Guest delivery | `--apic-run`: IRQ0 → vector `0x30`, exit at `RIP 0x1200` | Green (last recorded 2026-11-26) |
 | Smoke | `hvf-smoke`: `PASS` | Green |
 | Host sanity | `amd-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green |
 | Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 | Green |
-| Code review | APIC work merged via PR #6 (`release/v0.3.0`); this refactor branch is still pending review | **Open** |
-| Client re-test after APIC work | Recorded 2026-11-23 on the installed 0.3.0 kext — see §7 (VZ/Kiri pass; VirtualBox/QEMU/Android blocked by missing local binaries) | **Partial** |
-| Changelog / release tag | `CHANGELOG.md` has a 0.3.0 section matching `kext/Info.plist`; annotated tag `v0.3.0` points at `c096121` on `main`. GitHub release not verifiable from the repo. | **Partial** |
+| Repository state | `v0.5.0` tag at `c90e6c6`; `HEAD` carries the macOS 26 validation and compiler-stamp commits after it. GitHub release assets are not verifiable from the repo. | **Check before publishing** |
+| Client re-test | Recorded 2026-11-23 on the 0.3.0 kext (§7); the 2026-11-28 0.5.0 run covered tests, probe and selftest, not clients | **Partial** |
 
 The `v*` tag is the source of truth for the version. `kext/Makefile` writes it into the built
 `Info.plist`; the value committed in `kext/Info.plist` is only a fallback for source archives
@@ -32,30 +41,35 @@ The `v*` tag is the source of truth for the version. `kext/Makefile` writes it i
 | Flag | Default | Purpose | Owner / expiry |
 | --- | --- | --- | --- |
 | `amdhv_enable_svm=1`, `amdhv_hv=1` | off | Required to run at all | Permanent config |
-| `amdhv_apic=1` | **off** | Opt in to `hv_vm_create(HV_VM_ACCEL_APIC)` and the in-kernel APIC path | Keep opt-in until APIC semantics are complete; review at v0.4.0 |
+| `amdhv_apic=1` | **off** | Opt in to `hv_vm_create(HV_VM_ACCEL_APIC)` and the in-kernel APIC path | Keep opt-in until APIC semantics are complete; no target date |
 | `amdhv_tpr_shadow=0` | offered | Hide TPR shadow from guests | Debug only |
 | `amdhv_asid=0` | on | Disable per-vCPU ASIDs, full flushes | Debug only |
 | `amdhv_hv_sysctl=0` | set to 1 | Leave `kern.hv_support` alone | Debug only |
+| `amdhv_selftest=1` | off | Verify SVM after enable and wake | Diagnostics |
+| `amdhv_fpu_check=1` | off | Compare host FPU state after every exit | Diagnostics |
+| `amdhv_loglevel=N` / `amdhv_iolog=N` | info | Kernel log levels | Diagnostics |
 | `-amdhv_off` | absent | Kill switch: kext loads but does nothing | Emergency, permanent |
 
-Rule: ship code with `amdhv_apic=0` (default). The APIC path is a beta gate, not a default
-rollout. Test both states in CI terms: the full probe runs with the default VM, `--apic*` runs with
-the flag on.
+The full, user-facing table is in the [README boot-args section](../README.md#boot-args). Rule:
+ship code with `amdhv_apic=0` (default). The APIC path is a beta gate, not a default rollout. Test
+both states in CI terms: the full probe runs with the default VM, `--apic*` runs with the flag on.
 
 ## 3. Staged rollout
 
-1. **Merge / tag**: `docs/limitation-validation`, `docs/boot-args-apic` and `release/v0.3.0` are
-   already merged into `main`, the kext version is already **0.3.0**, and the annotated tag
-   `v0.3.0` already points at `c096121`. Merge `refactor/structure-and-tools` (source layout,
-   docs and tool clean-up; no behaviour change and no version bump needed).
-2. **Baseline deploy (flag off)**: build the 0.3.0 kext, install to OpenCore with only the two
-   required boot-args. Verify `hvf-smoke`, `hvf-probe`, `amd-info selftest`, counters, and the
-   existing clients (VZ/Kiri, VirtualBox, Android, QEMU Linux). This is the production gate.
-3. **Beta gate (flag on)**: on a small set of test hosts add `amdhv_apic=1`, run `--apic`,
-   `--apic-run`, `--apic-mmio`, and one APIC-using client if available. Monitor for one boot cycle
-   and one guest session.
-4. **Full rollout**: only if baseline and beta are green. Keep `amdhv_apic` opt-in; "full" means all
-   users can run 0.3.0, not that every host enables APIC.
+The steps are version-agnostic. Let `<tag>` be the release tag you are shipping; the current tree is
+`v0.5.0`.
+
+1. **Merge and tag.** Merge the release PR into `main`, confirm `git describe --tags --abbrev=0`
+   shows the intended `v*` tag, and check that `CHANGELOG.md` has a matching section. The kext
+   version is stamped from the tag by `kext/Makefile`; do not edit it by hand. Push the tag.
+2. **Baseline deploy (flag off).** Build the kext (`make kext tools`) and install it to OpenCore
+   with only the two required boot-args. Verify `hvf-smoke`, `hvf-probe --matrix`, `amd-info
+   selftest`, the failure counters, and the clients you can run (VZ/Kiri, VirtualBox, Android, QEMU
+   Linux). This is the production gate.
+3. **Beta gate (flag on).** On a small set of test hosts add `amdhv_apic=1`, then run `--apic`,
+   `--apic-run` and `--apic-mmio`. Monitor for one boot cycle and one guest session.
+4. **Publish.** Only if baseline and beta are green. Keep `amdhv_apic` opt-in; "full rollout" means
+   users can run `<tag>`, not that every host enables APIC.
 
 Advance criteria: all failure counters remain 0, no new panic log, `hvf-smoke` PASS, probe 79/79.
 Hold/investigate on any nonzero counter or a client regression. Roll back on a kernel panic or a
@@ -76,9 +90,9 @@ S3 wake regression.
 
 1. Immediate kill switch: remove `amdhv_apic=1` from `boot-args` (one reboot), or add `-amdhv_off`
    to disable the kext entirely (one reboot).
-2. Kext rollback: install the `v0.2.0` kext from the GitHub release or rebuild it with
-   `git checkout v0.2.0 && make kext && ./scripts/install-to-efi.sh <EFI>`. The installer keeps
-   `config.plist.amdhv-backup`; keep a copy of the previous `AMDHV.kext` before replacing it.
+2. Kext rollback: install the previous release kext from the GitHub release, or rebuild it with
+   `git checkout <previous-tag> && make kext && ./scripts/install-to-efi.sh <EFI>`. The installer
+   keeps `config.plist.amdhv-backup`; keep a copy of the previous `AMDHV.kext` before replacing it.
 3. Verify: `kmutil showloaded | grep AMDHV`, `amd-info selftest`, `hvf-smoke`, counters.
 
 Time to rollback: flag change < 5 min including reboot; kext replacement < 15 min including reboot.
@@ -86,14 +100,14 @@ No data migration is involved — guest disks belong to the clients, not AMDHV.
 
 ## 6. Pre-launch sign-off
 
-- [ ] Refactor PR merged into `main`; `v0.3.0` tag verified at `c096121`, GitHub release checked against `CHANGELOG.md`
-- [ ] Baseline clients re-tested on the 0.3.0 build with APIC off
+- [ ] Release PR merged into `main`; the `v*` tag is verified and GitHub release notes match `CHANGELOG.md`
+- [ ] Baseline clients re-tested on the release build with APIC off
 - [ ] Beta hosts tested with `amdhv_apic=1`
 - [ ] Failure counters still 0 after one hour of real guest use
-- [ ] Rollback kext (v0.2.0) and config backup verified present
-- [ ] Documentation: README boot-args table, CAPABILITIES, COMPATIBILITY_CHECKLIST, APIC_PENDING
+- [ ] Previous release kext and config backup verified present
+- [ ] Documentation updated: README boot-args table, CAPABILITIES, COMPATIBILITY_CHECKLIST, APIC_PENDING
 
-## 7. Client retest (2026-11-23, kext `FCF902DB`)
+## 7. Client retest history (2026-11-23, kext `FCF902DB`, 0.3.0)
 
 | Client | Result | Evidence |
 | --- | --- | --- |
@@ -105,3 +119,11 @@ No data migration is involved — guest disks belong to the clients, not AMDHV.
 
 `kern.hv_support=1`; failure counters remain 0; no new AMDHV panic since this boot (the only
 recent panic file is the older SMAP one from 17:16, already fixed and documented).
+
+## Related
+
+- [README](../README.md) — build, install and boot-args.
+- [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — detailed evidence behind the gates.
+- [INSTALL_TO_EFI.md](INSTALL_TO_EFI.md) — install and rollback steps.
+- [CHANGELOG.md](../CHANGELOG.md) — release notes.
+- [docs index](README.md) — the full documentation map.

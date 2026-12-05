@@ -113,6 +113,16 @@ void asidFree(uint32_t id)
     IOLockUnlock(l);
 }
 
+amdhv::msr::SpecCtrlCaps hostSpecCtrlCaps(uint32_t svmFeatures)
+{
+    uint32_t r[4];
+    amdhv_cpuid(0x80000000u, 0, r);
+    if (r[0] < 0x80000008u)
+        return amdhv::msr::specCtrlCaps(0, svmFeatures);
+    amdhv_cpuid(0x80000008u, 0, r);
+    return amdhv::msr::specCtrlCaps(r[1], svmFeatures);
+}
+
 } // namespace
 
 /* ---- one vCPU ---- */
@@ -170,11 +180,25 @@ com_amdhv_AMDHVVm *com_amdhv_AMDHVVm::create(const AMDHVInfo &info, task_t owner
     vm->fHasDecodeAssists = (info.svmFeatures & AMDHV_SVM_FEAT_DECODE_ASSISTS) != 0;
     vm->fHasPauseFilter = (info.svmFeatures & AMDHV_SVM_FEAT_PAUSE_FILTER) != 0;
     vm->fHasPauseThresh = (info.svmFeatures & AMDHV_SVM_FEAT_PAUSE_THRESH) != 0;
+    vm->fSpecCaps       = hostSpecCtrlCaps(info.svmFeatures);
     IOReturn arc = sh->attach(vm, &vm->fIndex);
     if (arc != kIOReturnSuccess) {
         AMDHV_WARN("VmCreate: VM %llu has no room for another vCPU", (unsigned long long)sh->id());
         vm->release();
         *err = arc;
+        return nullptr;
+    }
+    /*
+     * One ASID per vCPU, like KVM: two vCPUs of the same VM can be in different address spaces
+     * (different guest CR3) at the same time, and a shared ASID would let one vCPU's translations be
+     * used by the other on a CPU where both have run. ASID 0 is the host's and VMRUN rejects it
+     * (APM 15.5.1), so an empty pool fails the vCPU.
+     */
+    vm->fAsid = asidAlloc();
+    if (!vm->fAsid) {
+        AMDHV_ERR("VmCreate: no ASID left for vCPU %u of VM %llu", vm->fIndex, (unsigned long long)sh->id());
+        vm->release();
+        *err = kIOReturnNoResources;
         return nullptr;
     }
     if (!vm->setup()) {
@@ -219,11 +243,14 @@ bool com_amdhv_AMDHVVm::init()
     fForceTlbFlush = 0;
     fTlbGenSeen    = 0;           /* 0 != fTlbGen (starts at 1): the first run flushes */
     fSleepEpoch    = svm::sleepEpoch();
-    fHasFlushByAsid = false;      /* create() fills this in from CPUID before setup() */
+    fTscSyncApplied = 0;
+    fHasFlushByAsid = false;     /* create() fills this in from CPUID before setup() */
     fHasVmcbClean   = false;      /* same */
     fHasPauseFilter = false;      /* same */
     fHasPauseThresh = false;      /* same */
-    fLastCpu       = -1;          /* no CPU has cached this ASID yet: the first run flushes */
+    fSpecCaps       = amdhv::msr::specCtrlCaps(0, 0);
+    fSoftwareSwappedSpecCtrl = 0;
+    fLastCpu      = -1;          /* no CPU has cached this ASID yet: the first run flushes */
     {
         uint32_t asidMode = 1;
         PE_parse_boot_argn("amdhv_asid", &asidMode, sizeof(asidMode));
@@ -269,16 +296,6 @@ void com_amdhv_AMDHVVm::free()
 
 bool com_amdhv_AMDHVVm::setup()
 {
-    /*
-     * One ASID per vCPU, like KVM: two vCPUs of the same VM can be in different address spaces
-     * (different guest CR3) at the same time, and a shared ASID would let one vCPU's translations be
-     * used by the other on a CPU where both have run. 0 means the pool is empty; the vCPU then shares
-     * the host's ASID and run() flushes the whole TLB on every entry.
-     */
-    fAsid = asidAlloc();
-    if (!fAsid)
-        AMDHV_WARN("VmCreate: no ASID left, vCPU %u shares the host's ASID (flush on every run)", fIndex);
-
     if (!physAlloc(&fVmcb, 4096) || !physAlloc(&fHostVmcb, 4096) || !physAlloc(&fIopm, 12288) ||
         !physAlloc(&fMsrpm, 8192))
         return false;
@@ -315,11 +332,8 @@ bool com_amdhv_AMDHVVm::setup()
     fFirstRun = true;
     fSpace = 0;
     resetLocked(0, 0);
-    uint64_t rootPa = 0;
-    fShared->spaceRoot(0, &rootPa);
-    AMDHV_INFO("vCPU %u of VM %llu created: vmcb pa 0x%llx, npt root pa 0x%llx", fIndex,
-             (unsigned long long)fShared->id(), (unsigned long long)fVmcb.pa,
-             (unsigned long long)rootPa);
+    applyPendingTscSync(svm::hostTscLoss());
+    AMDHV_INFO("vCPU %u of VM %llu created", fIndex, (unsigned long long)fShared->id());
     return true;
 }
 
@@ -379,7 +393,7 @@ void com_amdhv_AMDHVVm::resetLocked(uint16_t cs, uint16_t ip)
                       V4_SKINIT | V4_WBINVD | V4_MONITOR | V4_MWAIT;
     c.iopmBasePa    = fIopm.pa;
     c.msrpmBasePa   = fMsrpm.pa;
-    c.asid          = fAsid;                   /* per vCPU; 0 is the host's (and forces a full flush) */
+    c.asid          = fAsid;                   /* per vCPU, never the host's 0 */
     c.tlbCtl        = (fAsid && fHasFlushByAsid) ? TLB_FLUSH_BY_ASID : TLB_FLUSH_ALL;
     fTlbGenSeen     = 0;
     fForceTlbFlush  = 1;                       /* a reset VMCB must not reuse an old translation */
@@ -417,9 +431,12 @@ void com_amdhv_AMDHVVm::resetLocked(uint16_t cs, uint16_t ip)
     s.rsp    = 0;
     s.rax    = 0;
     s.gPat   = kGuestPat;
+    s.specCtrl = 0;
+    fSoftwareSwappedSpecCtrl = 0;
 
     fHaveNextRip = false;
     fVmcs.reset();
+    fVmcs.adoptHostTscLoss(svm::hostTscLoss());
     if (fGuestFpu.va) {
         amdhv::fpu::initArea((uint8_t *)fGuestFpu.va, 4096);
         fGuestXcr0 = amdhv::fpu::XCR0_X87;
@@ -480,7 +497,7 @@ IOReturn com_amdhv_AMDHVVm::setRegs(const AMDHVRegs *in)
     if (v->save.rip != in->rip)
         fHaveNextRip = false;
     v->save.rip    = in->rip;
-    v->save.rflags = in->rflags | 0x2;   /* bit 1 is always set */
+    fVmcs.write(amdhv::vmx::F_GUEST_RFLAGS, in->rflags | 0x2);   /* bit 1 is always set */
     IOLockUnlock(fLock);
     return kIOReturnSuccess;
 }
@@ -505,9 +522,23 @@ void com_amdhv_AMDHVVm::kick()
 {
     __atomic_store_n(&fKick, 1, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    exitGuestMode();
+}
+
+void com_amdhv_AMDHVVm::exitGuestMode()
+{
     int cpu = __atomic_load_n(&fRunCpu, __ATOMIC_ACQUIRE);
     if (cpu >= 0 && cpu < 64 && __sync_bool_compare_and_swap(&gKickInFlight[cpu], 0, 1))
         mp_cpus_call(1ull << cpu, 2 /* NOSYNC */, kickAction, nullptr);
+}
+
+void com_amdhv_AMDHVVm::applyPendingTscSync(uint64_t hostTscLoss)
+{
+    amdhv::tsc::Sync sync;
+    if (!fShared->readTscSync(&sync) || sync.generation == fTscSyncApplied)
+        return;
+    fVmcs.loadTscOffset(amdhv::tsc::syncedOffset(sync, hostTscLoss), hostTscLoss);
+    __atomic_store_n(&fTscSyncApplied, sync.generation, __ATOMIC_RELEASE);
 }
 
 uint64_t com_amdhv_AMDHVVm::execTimeNs()
@@ -523,9 +554,12 @@ IOReturn com_amdhv_AMDHVVm::msrOp(uint32_t op, uint32_t msrNum, uint64_t value, 
     Info mi = info(msrNum);
     if (mi.kind == K_UNKNOWN)
         return kIOReturnBadArgument;
+    if (mi.kind == K_SPEC_CTRL || mi.kind == K_PRED_CMD)
+        return speculationMsrOp(op, msrNum, value, out);
 
     IOReturn rc = kIOReturnSuccess;
     IOLockLock(fLock);
+    fVmcs.compensateHostTscLoss(svm::hostTscLoss());
     switch (op) {
     case AMDHV_MSR_READ: {
         uint64_t tsc = 0;
@@ -560,7 +594,7 @@ IOReturn com_amdhv_AMDHVVm::msrOp(uint32_t op, uint32_t msrNum, uint64_t value, 
         /* The guest EFER must keep SVME set, so it can never be written without an exit. */
         if (mi.kind == K_EFER)
             rc = kIOReturnBadArgument;
-        else if (enable && amdhv::msr::mustIntercept(msrNum)) {
+        else if (enable && amdhv::msr::mustIntercept(msrNum, fSpecCaps)) {
             /* Answer success so the client believes the MSR is native, but leave the MSRPM intercept
              * set: run() emulates the access. TSC is the one that would corrupt the host: SVM applies
              * TSC_OFFSET to reads only, so a native WRMSR 10h writes the physical TSC. */
@@ -573,6 +607,70 @@ IOReturn com_amdhv_AMDHVVm::msrOp(uint32_t op, uint32_t msrNum, uint64_t value, 
     }
     IOLockUnlock(fLock);
     return rc;
+}
+
+IOReturn com_amdhv_AMDHVVm::speculationMsrOp(uint32_t op, uint32_t msrNum, uint64_t value, uint64_t *out)
+{
+    using namespace amdhv::msr;
+    const Kind kind = info(msrNum).kind;
+    if (!hostHasSpeculationMsr(kind, fSpecCaps))
+        return kIOReturnBadArgument;
+
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(fLock);
+    switch (op) {
+    case AMDHV_MSR_READ:
+        if (kind == K_SPEC_CTRL)
+            *out = guestSpecCtrl();
+        else
+            rc = kIOReturnBadArgument;
+        break;
+    case AMDHV_MSR_WRITE: {
+        const bool accepted = kind == K_SPEC_CTRL ? writeGuestSpecCtrl(value) : writeGuestPredCmd(value);
+        if (!accepted)
+            rc = kIOReturnBadArgument;
+        break;
+    }
+    case AMDHV_MSR_NATIVE_ENABLE:
+    case AMDHV_MSR_NATIVE_DISABLE: {
+        const bool enable = op == AMDHV_MSR_NATIVE_ENABLE;
+        const bool keepIntercept = enable && mustIntercept(msrNum, fSpecCaps);
+        if (!keepIntercept && !setNative((uint8_t *)fMsrpm.va, msrNum, enable))
+            rc = kIOReturnBadArgument;
+        break;
+    }
+    default:
+        rc = kIOReturnBadArgument;
+    }
+    IOLockUnlock(fLock);
+    return rc;
+}
+
+uint64_t com_amdhv_AMDHVVm::guestSpecCtrl() const
+{
+    if (fSpecCaps.hostSwapsSpecCtrl)
+        return ((const Vmcb *)fVmcb.va)->save.specCtrl;
+    return fSoftwareSwappedSpecCtrl;
+}
+
+bool com_amdhv_AMDHVVm::writeGuestSpecCtrl(uint64_t value)
+{
+    if (!amdhv::msr::specCtrlValueValid(value, fSpecCaps))
+        return false;
+    if (fSpecCaps.hostSwapsSpecCtrl)
+        ((Vmcb *)fVmcb.va)->save.specCtrl = value;
+    else
+        fSoftwareSwappedSpecCtrl = value;
+    return true;
+}
+
+bool com_amdhv_AMDHVVm::writeGuestPredCmd(uint64_t value)
+{
+    if (!amdhv::msr::predCmdValueValid(value, fSpecCaps))
+        return false;
+    if (value & amdhv::msr::PRED_CMD_IBPB)
+        amdhv_wrmsr(amdhv::msr::MSR_PRED_CMD, amdhv::msr::PRED_CMD_IBPB);
+    return true;
 }
 
 IOReturn com_amdhv_AMDHVVm::getFpu(AMDHVFpuState *out)
@@ -603,6 +701,7 @@ IOReturn com_amdhv_AMDHVVm::setFpu(const AMDHVFpuState *in)
 IOReturn com_amdhv_AMDHVVm::vmcsRead(uint32_t field, uint64_t *value)
 {
     IOLockLock(fLock);
+    fVmcs.compensateHostTscLoss(svm::hostTscLoss());
     amdhv::vmx::Result r = fVmcs.read(field, value);
     IOLockUnlock(fLock);
     return r == amdhv::vmx::R_OK ? kIOReturnSuccess : kIOReturnBadArgument;
@@ -662,6 +761,7 @@ IOReturn com_amdhv_AMDHVVm::vmcsWrite(uint32_t field, uint64_t value)
     if (field >= amdhv::vmx::X_DR0 && field <= amdhv::vmx::X_DR3 && (uint64_t)(((int64_t)(value << 16)) >> 16) != value)
         return kIOReturnBadArgument;
     IOLockLock(fLock);
+    fVmcs.compensateHostTscLoss(svm::hostTscLoss());
     amdhv::vmx::Result r = fVmcs.write(field, value);
     if (r == amdhv::vmx::R_OK && field == amdhv::vmx::F_GUEST_RIP)
         fHaveNextRip = false;           /* the client moved RIP itself */
@@ -693,12 +793,12 @@ void com_amdhv_AMDHVVm::dumpVmcb(const char *why)
     AMDHV_ERR("  cs sel=0x%x base=0x%llx lim=0x%x attr=0x%x  dr6=0x%llx dr7=0x%llx",
             v->save.cs.selector, (unsigned long long)v->save.cs.base, v->save.cs.limit,
             v->save.cs.attrib, (unsigned long long)v->save.dr6, (unsigned long long)v->save.dr7);
-    AMDHV_ERR("  asid=%u nested_ctl=0x%llx n_cr3=0x%llx v3=0x%x v4=0x%x int_ctl=0x%x",
+    AMDHV_ERR("  asid=%u nested_ctl=0x%llx n_cr3 %s v3=0x%x v4=0x%x int_ctl=0x%x",
             v->control.asid, (unsigned long long)v->control.nestedCtl,
-            (unsigned long long)v->control.nestedCr3, v->control.interceptVec3,
+            v->control.nestedCr3 ? "set" : "unset", v->control.interceptVec3,
             v->control.interceptVec4, v->control.intCtl);
-    AMDHV_ERR("  iopm=0x%llx msrpm=0x%llx exit=0x%llx info1=0x%llx info2=0x%llx",
-            (unsigned long long)v->control.iopmBasePa, (unsigned long long)v->control.msrpmBasePa,
+    AMDHV_ERR("  iopm %s msrpm %s exit=0x%llx info1=0x%llx info2=0x%llx",
+            v->control.iopmBasePa ? "set" : "unset", v->control.msrpmBasePa ? "set" : "unset",
             (unsigned long long)v->control.exitCode, (unsigned long long)v->control.exitInfo1,
             (unsigned long long)v->control.exitInfo2);
 }

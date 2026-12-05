@@ -13,15 +13,29 @@ The probe forks/execs itself for the four probes that need a task without a VM (
 variant, a second `hv_vm_create`, the vCPU count and the full API matrix). Everything else runs in
 one task.
 
-The enablement, SVM-core and framework checklist behind this matrix — including what is deliberately
-not implemented and the gap register — is in
+**How to read this page.** "Yes" means a real code path with a host test and/or live probe;
+"Framework" means Hypervisor.framework answers it in userspace; "No-op" returns success without a
+VM effect; "No" is an unsupported stub. The full status vocabulary is in the
+[docs index](README.md#status-vocabulary). For the long-form evidence and open-work register, see
 [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md).
 
+## Contents
+
+- [What VZ actually calls](#what-vz-actually-calls)
+- [Historical baseline (0.2.0)](#historical-baseline-020-before-the-03-fixes)
+- [The API matrix](#the-api-matrix)
+- [Full public API matrix, measured on 0.2.0](#full-public-api-matrix-measured-on-020)
+- [Capability words follow the implementation](#capability-words-follow-the-implementation)
+- [Guest compatibility seen on this host](#guest-compatibility-seen-on-this-host)
+- [In-kernel APIC work](#in-kernel-apic-work-phase-3-in-progress)
+- [A framework quirk worth knowing](#a-framework-quirk-worth-knowing)
+
 Version caveat: the probe records below were measured on the 2026-11-23 validation build (AMDHV
-0.2.0). The current tree is **v0.3.3** (`CHANGELOG.md`, tag `v0.3.3`; `kext/Makefile` stamps that
-tag into the built `Info.plist`, whose committed fallback is 0.3.0). The current tree's `make test`
-runs 22 host tests and the kext imports 398 symbols; the older counts in the records below are from
-the 2026-11-23 validation build.
+0.2.0). The current tree is **v0.5.0** (`CHANGELOG.md`, tag `v0.5.0`; `kext/Makefile` stamps that
+tag into the built `Info.plist`, whose committed fallback is 0.3.0) and was re-validated on
+2026-11-28 on macOS 26.7.3 (SDK 26.5). The current tree's `make test` runs 22 host tests and the
+kext imports 398 symbols; the older counts in the records below are from the 2026-11-23 validation
+build.
 
 ## What VZ actually calls
 
@@ -45,7 +59,7 @@ argument, so it cannot be "called with FOREVER".) VZ therefore does not depend o
 timer, but the `run_until` path is on its hot path today. A finite deadline is clamped onto the
 core's 10 ms slice and reported as VMX exit reason 52; VZ never asks for one.
 
-## Baseline probe output (before the fixes in this branch)
+## Historical baseline (0.2.0, before the 0.3 fixes)
 
 ```
 hv_vm_create(HV_VM_ACCEL_APIC)                       HV_UNSUPPORTED
@@ -288,7 +302,7 @@ The rebuilt kext was installed to the EFI partition and loaded after a reboot on
   connected; pausing the VM stops the AMDHV exit counter and resuming restarts it.
 - `vmInvalidExits` and `assertFailures` stayed 0 and no new panic log was written.
 
-## What changed in this branch
+## What changed in 0.3.x
 
 - `AMDHV_MAX_VCPUS_PER_VM` is 64, matching the 64 slices the front end already reserves and the
   VZ maximum. After a reboot the probe prints `64 of 64`.
@@ -384,3 +398,11 @@ Calling `hv_vm_create` a second time in one task answers `HV_BUSY` (correct), bu
 kext is not involved: Apple's userspace framework corrupts its own heap on the error path. The
 probe runs that sequence in a child and exits before destroying, and so should any test that checks
 the one-VM-per-task rule.
+
+## Related
+
+- [README](../README.md) — build, install and boot-args.
+- [CLIENTS.md](CLIENTS.md) — which clients use this surface.
+- [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — evidence and open-work register.
+- [APIC_PENDING.md](APIC_PENDING.md) — APIC wire format and remaining gaps.
+- [docs index](README.md) — the full documentation map.

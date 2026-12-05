@@ -4,6 +4,23 @@ Developer quick reference. AMDHV replaces AppleHV as the xnu hypervisor provider
 **AMD Ryzen / SVM** CPU can run unmodified Hypervisor.framework clients. This page tells you what is
 actually implemented, where an API is answered, and what is deliberately not supported.
 
+**How to use this page.** Start with [§0](#0-read-this-first) for the status vocabulary and the
+version the evidence belongs to. Use [§1](#1-hypervisorframework-api-matrix) when a specific
+`hv_*` call behaves unexpectedly, [§2](#2-amd-ryzen--svm-feature-matrix) for the AMD-V side,
+[§4](#4-limit-register-and-open-work) for known gaps, and [§5](#5-verification-commands-and-recorded-evidence)
+for the commands that reproduce each claim. The shorter, client-facing view is
+[CAPABILITIES.md](CAPABILITIES.md).
+
+## Contents
+
+- [0. Read this first](#0-read-this-first)
+- [1. Hypervisor.framework API matrix](#1-hypervisorframework-api-matrix)
+- [2. AMD Ryzen / SVM feature matrix](#2-amd-ryzen--svm-feature-matrix)
+- [3. Client compatibility](#3-client-compatibility)
+- [4. Limit register and open work](#4-limit-register-and-open-work)
+- [5. Verification commands and recorded evidence](#5-verification-commands-and-recorded-evidence)
+- [Sources](#sources)
+
 ## 0. Read this first
 
 ### Verdict by layer
@@ -31,9 +48,9 @@ actually implemented, where an API is answered, and what is deliberately not sup
 
 | Item | Value |
 | --- | --- |
-| Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241) |
-| Validation build | AMDHV 0.2.0, 2026-11-23 run; current runtime checks 2026-11-26 ran against the **loaded 0.3.3 kext** (UUID `642B927D`) |
-| Current tree | **v0.3.3** (`CHANGELOG.md`, tag `v0.3.3`; `Info.plist` fallback 0.3.0, stamped from tag at build time) |
+| Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241); re-validated on macOS 26.7.3 (Tahoe, SDK 26.5) |
+| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28 |
+| Current tree | **v0.5.0** (`CHANGELOG.md`, tag `v0.5.0`; `Info.plist` fallback 0.3.0, stamped from tag at build time) |
 | Host tests | `make test` → **22/22** (the API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`) |
 | Kext build | `make kext tools` → **398** imported symbols resolve (was 393; +5 xnu `hv_io_notifier_grp_*`); no ABI change |
 | Historical figures | `18 tests` / `18/18` (0.2.0), `20/20` and `21/21` in the records below belong to earlier builds |
@@ -76,7 +93,7 @@ and answered `HV_UNSUPPORTED` (mode 2 answers success for debugging only).
 | `hv_vm_space_destroy` | **Yes** | Trap 3 | `HV_BUSY` while a vCPU is bound; unmaps/unpins pages. |
 | `hv_vm_map` | **Yes** | Trap 4 | Pins caller pages; 4 KiB aligned; single-map cap 16 GiB. |
 | `hv_vm_unmap` | **Yes** | Trap 5 | Accepts sub-page ranges and rounds to page boundaries (needed by QEMU TPM). |
-| `hv_vm_protect` | **Yes** | Trap 6 | 4 KiB aligned; W/X imply R. |
+| `hv_vm_protect` | **Yes** | Trap 6 | 4 KiB aligned; W/X imply R. Adding W is refused (`HV_DENIED`) for a range the client mapped read-only: `mapDescriptorLocked()` falls back to a read-only wiring when the buffer cannot be pinned for writing, and re-adding W would let the guest write memory the client itself cannot. |
 | `hv_vm_map_space` | **Yes** | Framework → kext | Same as `hv_vm_map` into a named space. |
 | `hv_vm_unmap_space` | **Yes** | Framework → kext | Same as `hv_vm_unmap` from a named space. |
 | `hv_vm_protect_space` | **Yes** | Framework → kext | Same as `hv_vm_protect` in a named space. |
@@ -231,18 +248,19 @@ that `Npt::lookup()` strips.
 | VMCB layout (App.B) | **Yes** | `VMCB.hpp` static_asserts: intercept words `000/004/008/00C`, clean `0xC0`, nRIP `0xC8`, insn bytes `0xD0`. Verified against APM rev. 3.46 Table B-1/B-2 (`000/004/008/00C/010/03C/040/048/050/070/078/080/0A8/0B0/0C0/0C8/0D0/268`). |
 | VMCB clean bits | **Yes** | `CleanBits.hpp`; only enabled when CPUID reports `VMCB_CLEAN`. `INT_CTL` and `CR2` stay dirty. APM §15.15.3: bit 11 = AVIC, bit 12 = CET; `kAllCleanMask=0x0FFF` marks AVIC clean (unused here) and leaves CET untouched. |
 | Always-on intercepts | **Yes** | INTR, NMI, SMI, INIT, CPUID, INVD, SHUTDOWN, I/O, MSR, VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT. |
-| Client-driven intercepts | **Yes** | HLT, INVLPG, RDPMC, RDTSC(P), PAUSE, MWAIT, MONITOR, WBINVD, CR0/3/4/8, MOV-DR, exception bitmap, interrupt window. |
+| Client-driven intercepts | **Yes** | HLT, INVLPG, RDPMC, RDTSC(P), PAUSE, MWAIT, MONITOR, WBINVD, CR0/3/4/8, MOV-DR, exception bitmap (the host keeps #DB/#AC/#MC), interrupt window. |
 | PAUSE filter | **Yes** | Count 3000, threshold 128, only when CPUID `PauseFilter`/`PauseThresh` are present. |
 | I/O / MSR permission maps | **Yes** | 12 KiB / 8 KiB all-ones; every port/MSR exits to the client; native MSRs clear their bits. |
 | `V_INTR_MASKING`, `V_TPR`, `V_IRQ` | **Yes** | TPR shadow with CR8 exit path; interrupt-window injection. |
-| Event injection / re-injection | **Yes** | `eventInj` + `eventInjErr`; external interrupt and NMI exits re-injected. VMX type 5 (#BP/#OF) now maps to SVM type 3 (INT3/INTO trap, APM §15.20), type 6 (ICEBP) keeps the INTn skip; `nextRip` is set for software-generated events. |
+| Event injection / re-injection | **Yes** | `eventInj` + `eventInjErr`; external interrupt and NMI exits re-injected. VMX type 6 (#BP/#OF) maps to SVM type 3 (INT3/INTO trap, APM §15.20); type 5 (ICEBP) keeps the INTn skip because AMD has no privileged-software-exception type. `nextRip` is set for software-generated events. |
 | ASID + TLB | **Yes** | One ASID per vCPU; `TLB_FLUSH_BY_ASID` only when translations can be stale; `TLB_FLUSH_ALL` fallback. |
 | Nested paging | **Yes (4 KiB only)** | 4-level walk, `US`/`NX`, permissions AND across levels. |
-| NPF exit info | **Yes** | GPA only used when DecodeAssists `EXITINFO1[32]` says `EXITINFO2` is valid. APM §15.25.7: bit 32 = final GPA translation, bit 33 = guest page-table walk; `VmxMap.hpp` sets VMX qual bits 7/8 accordingly. Instruction length comes from VMCB `0xD0` (APM §15.8.4) because `nRIP` is zero for NPF (§15.7.1). APM Table 15-3 confirms MOV DRx has no bit-63 validity flag — reading GPR from bits 3:0 without checking it is correct. |
+| NPF exit info | **Yes** | `EXITINFO2` always holds the faulting GPA. APM §15.25.7 defines `EXITINFO1[32]` as a fault on the final translation and `[33]` as a guest page-table walk; `VmxMap.hpp` uses those for VMX qualification bits 7/8 while always reporting the GPA. Instruction length comes from VMCB `0xD0` (APM §15.8.4) because `nRIP` is zero for NPF (§15.7.1). APM Table 15-3 confirms MOV DRx has no bit-63 validity flag — reading GPR from bits 3:0 without checking it is correct. |
 | Guest state save/restore | **Yes** | `VMSAVE host → VMLOAD guest → VMRUN → VMSAVE guest → VMLOAD host`. |
 | Guest EFER, PAT, DR6/DR7, DR0–DR3, `TSC_AUX` | **Yes** | DR0–DR3 manually saved/restored around VMRUN (`VmRun.cpp`); `TSC_AUX` swapped because VMRUN does not. |
 | x87/SSE/AVX + XCR0 | **Yes** | XSAVE areas swapped by hand; PKU bits masked on CPUID leaf 7 because macOS never enables PKRU. |
-| Guest TSC offset / `WRMSR 10h` | **Yes** | `VMCB.tscOffset`; `WRMSR 10h` emulated so the guest cannot write the host TSC. |
+| Guest TSC offset / `WRMSR 10h` | **Yes** | `VMCB.tscOffset`; `WRMSR 10h` emulated so the guest cannot write the host TSC. `hv_vm_sync_tsc` is applied immediately before VMRUN through a seqlock, and host TSC loss across sleep is folded into the offset so guest TSC stays monotonic. |
+| `SPEC_CTRL` / `PRED_CMD` | **Yes** | `SPEC_CTRL` (0x48) uses VMCB save `0x2E0` when the host swaps it in hardware, otherwise a manual swap around VMRUN; `PRED_CMD` (0x49) runs IBPB on the host and predictors are flushed on a VM switch. |
 | NRIPS / `VMEXIT_INVALID` diagnostics | **Yes** | NRIPS required at creation; `dumpVmcb()` prints the rejected state. |
 | Run deadline / kick | **Yes** | 10 ms slice + client deadline; `hv_vcpu_interrupt` sends an IPI into VMRUN. |
 
@@ -264,7 +282,6 @@ reachable through the calls VZ/QEMU/VirtualBox/Android make on this host.
 | 15.30 | `TscRateMsr` / TSC scaling | **No** | Guest TSC uses offset only. The CPUID bit is still passed through, so a guest that writes `0xC0000104` gets an emulated no-op instead of scaled TSC. |
 | 15.33 | Nested virtualization (VGIF, vVMSAVE/VMLOAD) | **No** | Host keeps CLGI/STGI; no nested VMRUN path. |
 | 15.34–15.36 | SEV / SEV-ES / SEV-SNP | **No** | No CPUID `8000_001F`, key management, GHCB or RMP handling; Apple exposes no API. |
-| 15.37 | `SPEC_CTRL` virtualization | **No** | Intel MSRs emulated as unsupported; AMD VMCB save field at `0x2E0` reserved. |
 | NPT | 2 MiB / 1 GiB leaves, execute-only, A/D bits | **No** | `encodeLeaf()` never sets PS; not advertised in capability words. |
 | 2.2 | `TSCRATE`, `LBRV`, `SVML`, `VGIF`, `vVMSAVE/VMLOAD` | **No** | Probed in `AMDHVInfo.svmFeatures`, no enabling code path. |
 
@@ -306,11 +323,11 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | P1 | `rescan` during suspend | **Loaded 0.3.3, path untested** | Host-save pages are allocated for CPUs that come online while suspended; only the enable rendezvous is gated on `!gSuspended`. |
 | P1 | `enableAll` after partial enable | **Loaded 0.3.3, path untested** | A partial enable is retried for CPUs still off; the stats counter records the delta instead of recounting. |
 | P2 | TSC sync vs. concurrent run | **Verified on 0.3.3** | A dedicated `vm->tscLock`, a VM-wide sync generation and a per-vCPU applied generation serialise `tVmSyncTsc` with `vcpuRun`'s flags snapshot and VMCB offset write. A sync wins whether it lands before, during or between runs; lock order stays `vm->lock → tscLock → fLock` with no inverse path. `tsc_offset_test` covers the decision; a post-reboot probe with a pre-existing vCPU confirmed the VMCB offset changes from 0 to the sync value. |
-| P2 | In-kernel APIC MMIO decode | **Loaded 0.3.3, path untested** | When guest CR0.PG is set, the in-kernel APIC MMIO shortcut is skipped and the NPF goes to the userspace VMM, because guest linear RIP is not a guest physical address. |
-| P2 | Latent `find()` UAF | **Open (no callers)** | The VM registry does not own a reference, so `find()` can retain an object whose refcount already reached zero. No current caller; fix by giving the registry its own reference. |
+| P2 | In-kernel APIC MMIO decode | **Loaded 0.5.0, paging path untested** | With DecodeAssists the faulting instruction bytes come from VMCB `0xD1` and are independent of guest paging, so the APIC shortcut also runs when CR0.PG is set. Without DecodeAssists and with paging on, the NPF goes to the userspace VMM because guest linear RIP is not a guest physical address (`guestBytesLocked()` needs the physical one). |
+| P2 | Latent `find()` UAF | **Closed** | The VM registry lookup was never called and did not own a reference, so it could retain a VM whose refcount had already reached zero. Removed instead of giving the registry another owner. |
 | P1 | Intel-only MSRs enabled native | **Verified on 0.3.3** | `mustIntercept()` keeps every MSR the AMD core does not model intercepted (`K_UNKNOWN`), covering `0xDA0`, `0xDC0..0xDDF`, `0x680..0x6DF`, so a forwarded request cannot clear the MSRPM bits and make a Zen guest #GP. `msr_map_test` covers the rule. On this macOS 15.8.3 SDK the framework itself rejects those indices with `HV_BAD_ARGUMENT` before the trap, so the guard is defensive for the calls that do reach the kext. |
 | P2 | Untranslated SVM exits | **Partly fixed** | SMI `0x62` now maps to VMX reason 6 (`OTHER_SMI`), no longer `AMDHV_EXIT_UNHANDLED`; `vmx_map_test` covers it. Other untranslated intercepts still fall back to UNHANDLED with RIP unchanged. NPF no longer reports `instrLen = 0`: APM §15.7.1 makes `nRIP` zero for NPF, so the length now comes from VMCB `0xD0` (APM §15.8.4); `vmx_map_test` and `vmcs_state_test` cover it. |
-| P2 | Software-exception injection type | **Loaded 0.3.3, path untested** | Per APM §15.20 Table 15-11, VMX type 5 (#BP/#OF) maps to SVM type 3 (INT3/INTO trap + DPL check) with a `nextRIP` skip; type 6 (ICEBP, no SVM equivalent) keeps the INTn skip. `vmcs_state_test` covers both encodings. |
+| P2 | Software-exception injection type | **Done** | Per APM §15.20 Table 15-11, Intel VMX type 6 (#BP/#OF) maps to SVM type 3 (INT3/INTO trap + DPL check) with a `nextRIP` skip; type 5 (ICEBP, no SVM equivalent) keeps the INTn skip. `vmcs_state_test` covers both encodings. |
 | P2 | NPT reach on Zen 4/5 | **Partial** | 48-bit GPA ceiling remains: a 4-level NPT cannot index a GPA above 2^48 (fixing it needs a 5-level NPT, not a constant change). Host `EFER.NXE` is now checked at VM creation (APM §15.25.8) and a VM is refused if execute permissions could not be enforced. |
 | P0 | Guest `WRMSR 10h` cannot move host TSC | **Done** | MSRPM intercept kept; access emulated against `tscOffset`. |
 | P1 | VMCB clean bits | **Done** | No full state reload after every VMRUN. |
@@ -319,15 +336,18 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | P1 | PAUSE filter threshold | **Done** | 3000 / 128, CPUID-gated. |
 | P1 | 2 MiB NPT leaves | **Deferred** | Needs physically contiguous 2 MiB windows; anonymous user memory rarely provides them. |
 | P2 | `hv_vm_space_*` family | **Done** | 64 spaces, real NPT roots, `HV_BUSY` while bound. |
+| P2 | Per-VM wired memory / NPT table cap | **Done** | A client could pin all of host memory or grow the NPT without bound. `mapDescriptorLocked()` now refuses a range once the live backing count, mapped bytes (75% of `max_mem`) or page-table pages would exceed the per-VM limit. `Table::nextMapped()`/`missingTables()` bound the sparse walks, and `npt_test::testSparseWalk` covers them. |
 | P2 | PIO notifier | **Done, verified 2026-11-26** | Each VM owns an xnu `hv_ion_grp_t` (freed with the VM); task traps 8/9 add/remove entries, and an `OUT` exit matching an entry fires `hv_io_notifier_grp_fire()` and steps over the instruction. `hvf-probe --pio-notifier` receives `addr=0x3f8 size=1 value=0x42` and ends at the following HLT. VZ still uses I/O exits; only an IN still goes to the client. |
 | P2 | Full APIC semantics | **Open** | `inject_extint` and most sub-ops still no-ops; opt-in only. |
 | P2 | `hv_vcpu_flush` | **Closed by design** | Apple deprecated it; use `hv_vcpu_invalidate_tlb`. |
 | P3 | AVIC, VGIF, LBRV, SVML, TSC scaling, large NPT leaves | **Open** | Would change the model; not reachable from current clients. |
 
-The current kext was installed and loaded after the 2026-11-26 reboots and is stamped 0.3.3
-(UUID `642B927D`); older recorded builds stamped 0.3.2 predate the `v0.3.3` tag. Rows marked
-"Loaded 0.3.3, path untested" contain fixes that are present in the running kext but whose specific
-code path has not been exercised on hardware.
+The 0.3.3 rows were recorded after the 2026-11-26 reboots (UUID `642B927D`); older recorded builds
+stamped 0.3.2 predate the `v0.3.3` tag. Rows marked "Loaded 0.3.3, path untested" contain fixes
+that were present in that kext but whose specific code path had not been exercised on hardware. The
+current tree is **v0.5.0**, re-validated on 2026-11-28 (see [§5](#5-verification-commands-and-recorded-evidence));
+that run re-ran the standard suite, not each individual path below, so read the 0.3.3 labels as the
+build the evidence belongs to rather than as the current version.
 
 Acceptance for any change: host test + `hvf-probe` (if API surface changes) + one client run +
 `amd-info stats` with `vmInvalidExits = 0` and `assertFailures = 0`.
@@ -394,3 +414,11 @@ history of this file and in `docs/CLIENTS.md`, `docs/QEMU.md`, `docs/APIC_PENDIN
 - This repository: `docs/CAPABILITIES.md`, `docs/CLIENTS.md`, `docs/APIC_PENDING.md`,
   `kext/Source/core/Frontend.cpp`, `kext/Source/svm/VMCB.hpp`, `kext/Source/memory/Npt.hpp`,
   `kext/Source/vmcs/VmcsState.hpp`, `kext/Source/vmcs/VmcsCaps.hpp`.
+
+## Related
+
+- [README](../README.md) — build, install and boot-args.
+- [CAPABILITIES.md](CAPABILITIES.md) — the shorter, probe-oriented API view.
+- [CLIENTS.md](CLIENTS.md) — client index and verification method.
+- [SHIPPING.md](SHIPPING.md) — release gates and rollback.
+- [docs index](README.md) — the full documentation map.

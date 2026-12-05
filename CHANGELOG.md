@@ -5,6 +5,42 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.5.1] — 2026-12-05
+
+### Fixed
+- SVM/VMCB audit fixes against the Linux/KVM/QEMU SVM reference: intercept DB/AC/MC, decode the
+  NPF GPA, sync CPL into the guest, and keep the guest TSC monotonic across sleep; apply a pending
+  TSC sync before every VMRUN and virtualize SPEC_CTRL/PRED_CMD; use the selective CR0 write
+  intercept so CLTS no longer exits; add `guestBytesLocked()` for the VMRUN APIC decode path.
+- Software-exception types were swapped in both directions: `#BP` is now reported as VMX type 6
+  (software exception, not privileged type 5) in `translateExit()`, and VMX type 6 is injected as
+  SVM type 3 (INT3/INTO trap) instead of type 5 in `eventInjFromVmx()`.
+- `hv_vm_protect()` refuses to add `PERM_W` (`HV_DENIED`) to a read-only wired backing, instead of
+  handing the guest write access to memory the client itself cannot write.
+- Per-VM limits now cap live backings (256K), mapped bytes (75% of `max_mem`) and NPT table pages,
+  so one client cannot pin all host memory or grow the nested page tables without bound. Sparse
+  ranges are walked via `nextMapped()`/`missingTables()` instead of probing every page, and the
+  unused registry `find()` (a latent use-after-free with no callers) is removed. Verified on
+  hardware 2026-12-05: refusal exactly at the predicted table-page cap, and budget credited back
+  after `hv_vm_unmap`.
+- Declared the `com.apple.kpi.private` dependency (14 `hv_*` trap symbols) in `OSBundleLibraries`;
+  without it `kmutil` reports the symbols unresolved and rejects the kext at load time.
+- The EFI installer writes bundle-relative kext paths (`Contents/...`); the previous absolute-style
+  paths made OpenCore silently leave the entry disabled, booting without the kext.
+- Kernel log length arithmetic is unsigned, so the remaining-buffer bound is unambiguous.
+
+### Changed
+- Atomic counter loads are cast to the declared counter type, and `tIntCtl` no longer shadows its
+  target variable. No behaviour change.
+
+### Documentation
+- Developer index added and docs made consistent; notes that DecodeAssists enables the in-kernel
+  APIC path with guest paging on, and clarifies the `eventInjFromVmx` DPL-check comment.
+
+### Maintenance
+- Binaries are rebuilt when the C/C++ compiler changes, so a toolchain upgrade cannot leave stale
+  test binaries linked against a removed runtime.
+
 ## [0.5.0] — 2026-11-27
 
 ### Added

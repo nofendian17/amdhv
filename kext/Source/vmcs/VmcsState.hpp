@@ -55,7 +55,10 @@ enum : uint32_t {
     F_GUEST_INTERRUPTIBILITY = 0x4824,
     F_GUEST_ACTIVITY     = 0x4826,
     F_GUEST_EFER         = 0x2806,
-    F_GUEST_RIP          = 0x681e
+    F_GUEST_SS_AR        = 0x4818,
+    F_GUEST_DR7          = 0x681a,
+    F_GUEST_RIP          = 0x681e,
+    F_GUEST_RFLAGS       = 0x6820
 };
 
 /* CPU_BASED (primary processor-based) execution controls, Intel SDM Vol. 3, table 24-6. */
@@ -104,8 +107,26 @@ constexpr uint64_t EFER_LME = 1ull << 8;
 constexpr uint64_t EFER_LMA = 1ull << 10;
 constexpr uint32_t INT_CTL_V_IRQ = 1u << 8;
 constexpr uint32_t INT_CTL_V_IGN_TPR = 1u << 20;
+constexpr uint64_t CR0_PE = 1ull << 0;
+constexpr uint64_t CR0_MP = 1ull << 1;
+constexpr uint64_t CR0_TS = 1ull << 3;
+constexpr uint64_t RFLAGS_VM = 1ull << 17;
+constexpr uint64_t DR7_GD = 1ull << 13;
+constexpr uint32_t SEG_DPL_MASK = 3u << 5;
+
+enum : unsigned { EXC_DB = 1, EXC_AC = 17, EXC_MC = 18 };
+constexpr uint32_t kHostInterceptedExceptions = (1u << EXC_DB) | (1u << EXC_AC) | (1u << EXC_MC);
 
 enum Result { R_OK = 0, R_INVALID_FIELD, R_READ_ONLY };
+
+static inline uint8_t intelCpl(uint64_t cr0, uint64_t rflags, unsigned ssDpl)
+{
+    if (!(cr0 & CR0_PE))
+        return 0;
+    if (rflags & RFLAGS_VM)
+        return 3;
+    return (uint8_t)(ssDpl & 3);
+}
 
 /**
  * @brief Translate a VMX event-injection word into the VMCB format.
@@ -123,17 +144,18 @@ static inline uint32_t eventInjFromVmx(uint32_t info, bool *isSoftware)
     uint32_t vector = info & 0xFF;
     uint32_t type   = (info >> 8) & 7;
     uint32_t svm;
-    /* AMD APM 15.20 Table 15-11 allows only SVM types 0/2/3/4. Intel VMX type 5 is a software
-     * exception (#BP/#OF): SVM type 3 with vectors 3/4 gives INT3/INTO trap semantics and the DPL
-     * check. Type 6 (ICEBP) has no SVM equivalent; keep the INTn skip so the instruction is not
-     * re-executed. */
+    /* AMD APM 15.20 Table 15-11 allows only SVM types 0/2/3/4. Intel VMX type 6 is a software
+     * exception (#BP/#OF): SVM type 3 delivers it as an exception (INT3/INTO trap) with no DPL check,
+     * matching the fact that #BP/#OF succeed at any CPL. Type 5 (ICEBP/INT1) has no SVM equivalent;
+     * SVM type 4 (software interrupt) is used so the privileged-software-exception DPL check applies,
+     * and the INTn skip keeps the instruction from being re-executed. */
     switch (type) {
     case 0: svm = 0; break;
     case 2: svm = 2; break;
     case 3: svm = 3; break;
     case 4: svm = 4; *isSoftware = true; break;
-    case 5: svm = 3; *isSoftware = true; break;
-    case 6: svm = 4; *isSoftware = true; break;
+    case 5: svm = 4; *isSoftware = true; break;
+    case 6: svm = 3; *isSoftware = true; break;
     default: return 0;
     }
     return (1u << 31) | ((info & (1u << 11)) ? (1u << 11) : 0) | (svm << 8) | vector;
@@ -192,12 +214,18 @@ public:
                 v |= fShadow[idx] & CR4_VMXE;
             else if (enc == F_GUEST_CR0)
                 v |= fShadow[idx] & CR0_NW;
+            else if (enc == F_EXC_BITMAP)
+                v = fShadow[idx];
             *out = v & mask(fieldBytes(enc));
             return R_OK;
         }
-        case KIND_SEG_AR:
-            *out = arFromAttrib((uint16_t)loadBytes(m.vmcbOff, 2));
+        case KIND_SEG_AR: {
+            uint32_t ar = arFromAttrib((uint16_t)loadBytes(m.vmcbOff, 2));
+            if (enc == F_GUEST_SS_AR)
+                ar = (ar & ~SEG_DPL_MASK) | ((uint32_t)fVmcb->save.cpl << 5);
+            *out = ar;
             return R_OK;
+        }
         case KIND_EFER:
             *out = loadBytes(m.vmcbOff, 8) & ~amdhv::vmcb::EFER_SVME;     /* SVME is ours, the guest never sees it */
             return R_OK;
@@ -218,6 +246,38 @@ public:
     }
 
     Result write(uint32_t enc, uint64_t value)
+    {
+        const uint64_t cplModeBefore = cplModeBits();
+        const Result r = store(enc, value);
+        if (r != R_OK)
+            return r;
+        if (enc == F_GUEST_SS_AR)
+            setCpl(intelCpl(fVmcb->save.cr0, fVmcb->save.rflags, ((uint32_t)value & SEG_DPL_MASK) >> 5));
+        else if ((enc == F_GUEST_CR0 || enc == F_GUEST_RFLAGS) && cplModeBits() != cplModeBefore)
+            setCpl(intelCpl(fVmcb->save.cr0, fVmcb->save.rflags, (fVmcb->save.ss.attrib & SEG_DPL_MASK) >> 5));
+        return r;
+    }
+
+    bool clientInterceptsException(unsigned vector) const { return vector < 32 && ((get(F_EXC_BITMAP) >> vector) & 1); }
+
+    void compensateHostTscLoss(uint64_t hostTscLoss)
+    {
+        if (hostTscLoss == fHostTscLoss)
+            return;
+        fVmcb->control.tscOffset += hostTscLoss - fHostTscLoss;
+        fHostTscLoss = hostTscLoss;
+        markDirty(amdhv::vmcb::CLEAN_INTERCEPTS);
+    }
+    void adoptHostTscLoss(uint64_t hostTscLoss) { fHostTscLoss = hostTscLoss; }
+    void loadTscOffset(uint64_t offset, uint64_t hostTscLoss)
+    {
+        fVmcb->control.tscOffset = offset;
+        fHostTscLoss = hostTscLoss;
+        markDirty(amdhv::vmcb::CLEAN_INTERCEPTS);
+    }
+
+private:
+    Result store(uint32_t enc, uint64_t value)
     {
         int idx = fieldIndex(enc);
         if (idx < 0 && !isExtField(enc))
@@ -241,6 +301,9 @@ public:
                 fShadow[idx] = value & CR0_NW;
                 if (!(value & CR0_CD))
                     value &= ~CR0_NW;
+            } else if (enc == F_EXC_BITMAP) {
+                fShadow[idx] = value;
+                value |= kHostInterceptedExceptions;
             }
             storeBytes(m.vmcbOff, m.vmcbSize, value);
             return R_OK;
@@ -265,6 +328,17 @@ public:
         }
     }
 
+    uint64_t cplModeBits() const { return (fVmcb->save.cr0 & CR0_PE) | (fVmcb->save.rflags & RFLAGS_VM); }
+
+    void setCpl(uint8_t cpl)
+    {
+        if (fVmcb->save.cpl == cpl)
+            return;
+        fVmcb->save.cpl = cpl;
+        markDirty(amdhv::vmcb::CLEAN_SEG);
+    }
+
+public:
     /* The client uses the TPR shadow and has left CR8 accesses to the hardware (CR8-load exiting off). */
     bool tprShadowActive() const
     {
@@ -321,7 +395,9 @@ public:
          */
         if (tprShadowActive() && tprThreshold())
             cr |= 1u << (16 + 8);
-        if (get(F_CR0_MASK)) cr |= 1u << (16 + 0);
+        const uint64_t cr0Mask = get(F_CR0_MASK);
+        if (cr0Mask & (CR0_TS | CR0_MP)) cr |= 1u << (16 + 0);
+        else if (cr0Mask)                v3 |= V3_CR0_SEL_WRITE;
         if (get(F_CR4_MASK)) cr |= 1u << (16 + 4);
 
         /* Interrupt window: ask the CPU for a virtual interrupt and exit when the guest can take it. */
@@ -334,7 +410,7 @@ public:
         c.intCtl |= INT_CTL_V_INTR_MASKING;
 
         const uint32_t oldV3 = c.interceptVec3, oldV4 = c.interceptVec4;
-        const uint32_t oldCr = c.interceptCr, oldDr = c.interceptDr;
+        const uint32_t oldCr = c.interceptCr, oldDr = c.interceptDr, oldExc = c.interceptExc;
         /*
          * Pause filtering: a guest that spins on PAUSE should not exit on every iteration. The count is
          * loaded into an internal counter on VMRUN and decremented per PAUSE; the threshold (when the CPU
@@ -348,9 +424,10 @@ public:
         c.interceptVec4 = v4;
         c.interceptCr   = cr;
         c.interceptDr   = (cpu & CPU_MOV_DR_EXIT) ? 0xFFFFFFFFu : 0;
-        /* interceptExc is the exception bitmap itself (F_EXC_BITMAP maps straight onto it). */
+        /* interceptExc is the client's exception bitmap (F_EXC_BITMAP maps onto it) plus the host's own vectors. */
+        c.interceptExc = (uint32_t)get(F_EXC_BITMAP) | kHostInterceptedExceptions;
         if (oldV3 != c.interceptVec3 || oldV4 != c.interceptVec4 ||
-            oldCr != c.interceptCr || oldDr != c.interceptDr ||
+            oldCr != c.interceptCr || oldDr != c.interceptDr || oldExc != c.interceptExc ||
             oldPfc != c.pauseFilterCount || oldPft != c.pauseFilterThresh)
             markDirty(CLEAN_INTERCEPTS);
 
@@ -506,6 +583,7 @@ private:
     uint64_t         fShadow[kNumFields];
     uint64_t         fDr[4];
     uint64_t         fTscAux = 0;
+    uint64_t         fHostTscLoss = 0;
     bool             fTprShadow;
     bool             fPauseFilter = false;
     bool             fPauseThresh = false;
