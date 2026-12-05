@@ -170,8 +170,9 @@ processes can each run a VM, but several at once are less tested than a single o
   2 MiB or 1 GiB leaves).
 - Hosts with more than 64 logical CPUs enable SVM on the first 64 only (`AMDHV_MAX_CPUS`). The kick IPI uses a 64-bit CPU mask, so raising this limit without changing that mechanism would silently drop `hv_vcpu_interrupt` on CPU 64+. A VM is capped at 64 vCPUs by Apple's API (`AMDHV_MAX_VCPUS_PER_VM`).
 - Sleep/wake with a running VM is untested — shut VMs down first.
-- No entitlement check in native mode: any local process can create a VM. Not for machines with
-  untrusted local users.
+- `hv_vm_create` enforces the `com.apple.security.hypervisor` (or legacy `com.apple.vm.hypervisor`)
+  entitlement and returns `HV_DENIED` without it, as AppleHV does. As with AppleHV, this is a
+  declaration, not a boundary against a local user who can sign their own binary.
 - Windows under QEMU boots to Setup but needs a prompt boot-key press; Windows 11 also needs the
   `LabConfig` requirements bypass because HVF does not support SMM. Neither QEMU nor VirtualBox is
   officially supported by this project.

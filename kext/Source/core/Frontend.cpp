@@ -115,6 +115,12 @@ constexpr kern_return_t kHvBusy = (kern_return_t)0xfae94002;
 constexpr kern_return_t kHvBadArg = (kern_return_t)0xfae94003;
 constexpr kern_return_t kHvNoRes = (kern_return_t)0xfae94005;
 constexpr kern_return_t kHvNoDev = (kern_return_t)0xfae94006;
+constexpr kern_return_t kHvDenied = (kern_return_t)0xfae94007;
+constexpr kern_return_t kHvFault = (kern_return_t)0xfae94008;
+
+/* Entitlement AppleHV requires before hv_vm_create(); the legacy name is accepted too. */
+constexpr const char *kHypervisorEntitlement = "com.apple.security.hypervisor";
+constexpr const char *kLegacyHypervisorEntitlement = "com.apple.vm.hypervisor";
 
 constexpr unsigned kMaxVcpus = 64;
 constexpr uint32_t kRwSlice = 0xe18, kRoSlice = 0x6d8;           /* per-vCPU slices, fixed in the framework */
@@ -142,6 +148,10 @@ volatile SInt32 gLiveVms = 0;
  * target under this lock instead of using that pointer. Allocated by start(), before any trap is
  * registered. */
 IOLock *gTargetLock = nullptr;
+
+/* Last pid that was refused hv_vm_create() for lacking the hypervisor entitlement, so the warning is
+ * logged once per process instead of on every call. */
+volatile SInt32 gLastDeniedPid = -1;
 
 /* The TPR shadow (VMX control bit 21) is offered to every VM: it lets Windows change its CR8 without a VM exit, which is most of the exits of
  * a Windows boot. On by default; the boot-arg amdhv_tpr_shadow=0 or `amd-info hv tpr 0` turns it off for the VMs created from then on. */
@@ -397,10 +407,27 @@ kern_return_t hvFromIo(IOReturn r);
  */
 inline kern_return_t hvFromIoEarly(IOReturn r) { return hvFromIo(r); }
 
+/**
+ * @brief Check that the calling process carries a hypervisor entitlement, as AppleHV requires.
+ *
+ * @return The bool result.
+ */
+bool callerIsEntitled()
+{
+    if (IOCurrentTaskHasEntitlement(kHypervisorEntitlement) || IOCurrentTaskHasEntitlement(kLegacyHypervisorEntitlement))
+        return true;
+    const int pid = proc_selfpid();
+    if (__atomic_exchange_n(&gLastDeniedPid, pid, __ATOMIC_ACQ_REL) != pid)
+        AMDHV_WARN("hv front end: pid %d has no hypervisor entitlement, vm_create refused", pid);
+    return false;
+}
+
 /** ---- task traps: VM and vCPU creation/destruction ---- */
 kern_return_t tVmCreate(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 0, arg);
+    if (!callerIsEntitled())
+        return kHvDenied;
     if (target)
         return kHvBusy;                              /* this task has a VM already */
     struct { uint64_t flags, info; } a = {0, 0};
@@ -1393,7 +1420,9 @@ kern_return_t hvFromIo(IOReturn r)
     case 0xe00002c0: case 0xe00002d8: case 0xe00002d9:                       /* NoDevice NotReady NotAttached */
         return kHvNoDev;
     case 0xe00002c1: case 0xe00002e2:                                         /* NotPrivileged NotPermitted */
-        return (kern_return_t)0xfae94007;
+        return kHvDenied;
+    case 0xe00002c9:                                                          /* InternalError: a host fault */
+        return kHvFault;
     case 0xe00002c2: case 0xe00002cf: case 0xe00002d0: case 0xe00002f0:      /* BadArgument NotWritable NotAligned NotFound */
     case 0xe00002f1: case 0xe00002c8:                                         /* Invalid VMError */
         return kHvBadArg;

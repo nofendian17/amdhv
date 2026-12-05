@@ -11,6 +11,7 @@
 
 #include "../include/AMDHVShared.h"
 #include "../kext/Source/core/HypervisorApi.hpp"
+#include "../kext/Source/memory/Npt.hpp"
 
 namespace {
 
@@ -52,6 +53,23 @@ void testApicSubOpTagDecoding()
     CHECK(amdhv::hv::apicTag(UINT64_C(0x8001)) == 0x01);
 }
 
+void testMemoryFlagBits()
+{
+    /* hv_memory_flags_t (hv_types.h). The kext accepts the whole SDK set; the UEXEC/MAXPROT bits
+     * are dropped by normalizePerm() because NPT has no separate setting for them. */
+    CHECK(amdhv::npt::PERM_R == (1u << 0));
+    CHECK(amdhv::npt::PERM_W == (1u << 1));
+    CHECK(amdhv::npt::PERM_X == (1u << 2));
+    CHECK(amdhv::npt::PERM_UEXEC == (1u << 3));
+    CHECK(amdhv::npt::PERM_MAXPROT == (1u << 4));
+    CHECK(amdhv::npt::PERM_MAXPROT_READ == (1u << 5));
+    CHECK(amdhv::npt::PERM_MAXPROT_WRITE == (1u << 6));
+    CHECK(amdhv::npt::PERM_MAXPROT_EXEC == (1u << 7));
+    CHECK(amdhv::npt::PERM_MAXPROT_UEXEC == (1u << 8));
+    CHECK(amdhv::npt::PERM_MASK == (1u << 3) - 1);
+    CHECK(amdhv::npt::PERM_SDK_ONLY == ((1u << 9) - (1u << 3)));
+}
+
 } // namespace
 
 int main()
@@ -59,6 +77,7 @@ int main()
     testCpuLimits();
     testApicAccelFlagIsTheSdkBit();
     testApicSubOpTagDecoding();
+    testMemoryFlagBits();
     if (fails) {
         printf("hv_api_constants_test: %d failure(s)\n", fails);
         return 1;

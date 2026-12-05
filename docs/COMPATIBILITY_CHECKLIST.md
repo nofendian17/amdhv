@@ -87,13 +87,13 @@ and answered `HV_UNSUPPORTED` (mode 2 answers success for debugging only).
 | API | Status | Answered by | What AMDHV does on Ryzen |
 | --- | --- | --- | --- |
 | `hv_capability` | **Yes** | Framework | Returns `VCPUMAX=64`; `HV_CAP_ADDRSPACEMAX` also verified as `64` (direct call: `ret=0`, `value=64`). |
-| `hv_vm_create` | **Yes** | Trap 0 | One VM per task; `HV_VM_ACCEL_APIC` (`1<<10`) refused unless `amdhv_apic=1`. |
+| `hv_vm_create` | **Yes** | Trap 0 | Requires the hypervisor entitlement (`HV_DENIED` otherwise); one VM per task; `HV_VM_ACCEL_APIC` (`1<<10`) refused unless `amdhv_apic=1`. |
 | `hv_vm_destroy` | **Yes** | Trap 1 | Refused while a vCPU/trap still holds the VM; client sees `HV_ERROR` with a live vCPU. |
 | `hv_vm_space_create` | **Yes** | Trap 2 | Up to 64 extra spaces, each with its own NPT root (`SpacePool.hpp`). |
 | `hv_vm_space_destroy` | **Yes** | Trap 3 | `HV_BUSY` while a vCPU is bound; unmaps/unpins pages. |
-| `hv_vm_map` | **Yes** | Trap 4 | Pins caller pages; 4 KiB aligned; single-map cap 16 GiB. |
+| `hv_vm_map` | **Yes** | Trap 4 | Pins caller pages; 4 KiB aligned; single-map cap 16 GiB. SDK `UEXEC`/`MAXPROT*` flag bits are accepted and ignored. |
 | `hv_vm_unmap` | **Yes** | Trap 5 | Accepts sub-page ranges and rounds to page boundaries (needed by QEMU TPM). |
-| `hv_vm_protect` | **Yes** | Trap 6 | 4 KiB aligned; W/X imply R. Adding W is refused (`HV_DENIED`) for a range the client mapped read-only: `mapDescriptorLocked()` falls back to a read-only wiring when the buffer cannot be pinned for writing, and re-adding W would let the guest write memory the client itself cannot. |
+| `hv_vm_protect` | **Yes** | Trap 6 | 4 KiB aligned; W/X imply R; SDK `UEXEC`/`MAXPROT*` flag bits are accepted and ignored. Adding W is refused (`HV_DENIED`) for a range the client mapped read-only: `mapDescriptorLocked()` falls back to a read-only wiring when the buffer cannot be pinned for writing, and re-adding W would let the guest write memory the client itself cannot. |
 | `hv_vm_map_space` | **Yes** | Framework → kext | Same as `hv_vm_map` into a named space. |
 | `hv_vm_unmap_space` | **Yes** | Framework → kext | Same as `hv_vm_unmap` from a named space. |
 | `hv_vm_protect_space` | **Yes** | Framework → kext | Same as `hv_vm_protect` in a named space. |
@@ -214,7 +214,7 @@ that `Npt::lookup()` strips.
 
 | Topic | Note |
 | --- | --- |
-| Entitlements | Apple requires `com.apple.security.hypervisor`. AMDHV native mode does **not** check it: an unsigned process as uid 501 created a VM and vCPU in the validation run. The repo tools are still signed with the entitlement for Apple's framework. |
+| Entitlements | Apple requires `com.apple.security.hypervisor`. AMDHV checks it (and the legacy `com.apple.vm.hypervisor`) in `hv_vm_create` and returns `HV_DENIED` otherwise. The repo tools are signed with the entitlement. |
 | `hv_vm_destroy` | Client-visible answer with a live vCPU is `HV_ERROR`, not `HV_BUSY`; call after the last `hv_vcpu_destroy`. |
 | Limits | 64 vCPUs (65th → `HV_ERROR`), 64 address spaces (65th → `HV_NO_RESOURCES`), 16 GiB per single map. |
 | `HV_CAP_ADDRSPACEMAX` | Verified directly on this host: success, value 64. It is framework-side, not a kext trap. |
