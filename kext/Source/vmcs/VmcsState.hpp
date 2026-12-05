@@ -145,9 +145,10 @@ static inline uint32_t eventInjFromVmx(uint32_t info, bool *isSoftware)
     uint32_t type   = (info >> 8) & 7;
     uint32_t svm;
     /* AMD APM 15.20 Table 15-11 allows only SVM types 0/2/3/4. Intel VMX type 6 is a software
-     * exception (#BP/#OF): SVM type 3 with vectors 3/4 gives INT3/INTO trap semantics and the DPL
-     * check. Type 5 (ICEBP/INT1) has no SVM equivalent; keep the INTn skip so the instruction is
-     * not re-executed. */
+     * exception (#BP/#OF): SVM type 3 delivers it as an exception (INT3/INTO trap) with no DPL check,
+     * matching the fact that #BP/#OF succeed at any CPL. Type 5 (ICEBP/INT1) has no SVM equivalent;
+     * SVM type 4 (software interrupt) is used so the privileged-software-exception DPL check applies,
+     * and the INTn skip keeps the instruction from being re-executed. */
     switch (type) {
     case 0: svm = 0; break;
     case 2: svm = 2; break;
