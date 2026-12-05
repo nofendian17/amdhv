@@ -31,6 +31,22 @@ static inline bool needsReload(uint64_t vcpuEpoch, uint64_t sleepEpoch)
     return vcpuEpoch != sleepEpoch;
 }
 
+/*
+ * What a vCPU thread inside run() should do about a sleep in progress. Returning an error is
+ * fatal to the client (the framework tears the VM down), so the thread waits inside
+ * hv_vcpu_run for the resume instead. A kick still ends the wait so hv_vcpu_interrupt and
+ * hv_vcpu_destroy stay responsive; a kick that lands while suspended is reported to the client
+ * as a timeslice exit, exactly like a kick that arrives at any other point in the run loop.
+ */
+enum class SuspendWait { NotSuspended, Wait, KickedOut };
+
+static inline SuspendWait suspendWait(bool suspended, bool kickRequested)
+{
+    if (!suspended)
+        return SuspendWait::NotSuspended;
+    return kickRequested ? SuspendWait::KickedOut : SuspendWait::Wait;
+}
+
 /** First step of a suspend: refuse new guest entries, then tear the CPUs down. Idempotent, because the
  * power-management notification and the kernel's hv_suspend() callback both report the same event. */
 static inline void beginSuspend(volatile bool &suspended, uint64_t &epoch)

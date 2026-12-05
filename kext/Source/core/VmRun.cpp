@@ -161,6 +161,29 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     bool needRescan = false;
 
     for (;;) {
+        /*
+         * A sleep is in progress. Returning an error here is fatal to the client: the framework
+         * tears the VM down when hv_vcpu_run fails, so a guest that was running when the host
+         * slept never came back. Wait for the resume instead -- that is the same stall the thread
+         * already sees while the system is powered down, just visible as a long run. Drop fLock
+         * so a teardown or the PM callback is not blocked on us, and still honour a kick so
+         * hv_vcpu_interrupt/hv_vcpu_destroy can end the wait.
+         */
+        if (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) !=
+            svm::SuspendWait::NotSuspended) {
+            IOLockUnlock(fLock);
+            while (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
+                   svm::SuspendWait::Wait)
+                IOSleep(20);
+            IOLockLock(fLock);
+            if (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
+                svm::SuspendWait::KickedOut) {    /* still asleep, but the client kicked this vCPU */
+                timeslice = true;
+                takePendingEvent();
+                break;
+            }
+            continue;                        /* the resume finished: re-check and run */
+        }
         if (needRescan) {             /* outside the page-table lock and with interrupts on: it runs a rendezvous and may allocate */
             needRescan = false;
             /* Deadlock guard: rescan() takes gRescanLock and does mp_rendezvous_no_intrs, which needs every
@@ -228,7 +251,9 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         if (!svm::activeOnAllUsable()) {
             __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
             ml_set_interrupts_enabled(ints);
-            AMDHV_ERR("VmRun: SVM was turned off under us (sleep?), not entering the guest");
+            if (svm::isSuspended())
+                continue;                     /* the top of the loop waits for the resume */
+            AMDHV_ERR("VmRun: SVM was turned off under us, not entering the guest");
             rc = kIOReturnNotReady;
             break;
         }
@@ -247,8 +272,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         if (svmFix == -3) {                   /* a suspend started between the check and here */
             __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
             ml_set_interrupts_enabled(ints);
-            rc = kIOReturnNotReady;
-            break;
+            continue;                         /* the top of the loop waits for the resume */
         }
         if (svmFix < 0) {
             __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);

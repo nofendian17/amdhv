@@ -479,11 +479,17 @@ void suspend()
 }
 
 /**
- * @brief Notify the SVM layer that the system has resumed.
+ * @brief Re-enable SVM after a sleep that took it down, and end the suspended state.
  *
- * @return The uint32_t result.
+ * Shared by resume() and cancelSuspend(): the sleep may have been cancelled after
+ * suspend() already turned SVM off, in which case nothing powered the CPUs down and
+ * the teardown has to be undone exactly the same way.
+ *
+ * @param why Log prefix ("wake" or "sleep cancelled").
+ *
+ * @return The uint32_t result: the number of CPUs active afterwards.
  */
-uint32_t resume()
+static uint32_t reenableAfterSuspend(const char *why)
 {
     recordWakeTsc();
     if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
@@ -495,7 +501,7 @@ uint32_t resume()
         return 0;
     }
 
-    AMDHV_SYNC("wake: turning SVM back on");
+    AMDHV_SYNC("%s: turning SVM back on", why);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
     mp_rendezvous_no_intrs(enableAction, nullptr);
@@ -506,10 +512,35 @@ uint32_t resume()
     amdhv::svm::endResume(gSuspended, gSleepEpoch);
 
     if (active != usableCount())
-        AMDHV_ERR("wake: only %u of %u CPUs re-enabled", active, usableCount());
+        AMDHV_ERR("%s: only %u of %u CPUs re-enabled", why, active, usableCount());
     else
-        AMDHV_INFO("wake: SVM re-enabled on %u CPUs", active);
+        AMDHV_INFO("%s: SVM re-enabled on %u CPUs", why, active);
     return active;
+}
+
+/**
+ * @brief Notify the SVM layer that the system has resumed.
+ *
+ * @return The uint32_t result.
+ */
+uint32_t resume()
+{
+    return reenableAfterSuspend("wake");
+}
+
+/**
+ * @brief The sleep was cancelled after suspend(): undo the teardown and let vCPUs run again.
+ *
+ * @return The uint32_t result.
+ */
+uint32_t cancelSuspend()
+{
+    return reenableAfterSuspend("sleep cancelled");
+}
+
+bool isSuspended()
+{
+    return __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE);
 }
 
 /**

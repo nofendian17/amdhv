@@ -59,6 +59,22 @@ int main()
     endResume(suspended, epoch);
     CHECK(epoch == before);
 
+    /* Inside hv_vcpu_run during a suspend the thread waits for the resume instead of returning
+     * an error (the framework treats that as fatal and tears the VM down). A kick ends the wait
+     * so destroy/interrupt stay responsive; unsuspended, a kick is the normal loop's business. */
+    CHECK(suspendWait(false, false) == SuspendWait::NotSuspended);
+    CHECK(suspendWait(false, true)  == SuspendWait::NotSuspended);
+    CHECK(suspendWait(true,  false) == SuspendWait::Wait);
+    CHECK(suspendWait(true,  true)  == SuspendWait::KickedOut);
+
+    /* The same states through the real transitions: suspended after beginSuspend, clear again
+     * after endResume. */
+    beginSuspend(suspended, epoch);
+    CHECK(suspendWait(suspended, false) == SuspendWait::Wait);
+    CHECK(suspendWait(suspended, true)  == SuspendWait::KickedOut);
+    endResume(suspended, epoch);
+    CHECK(suspendWait(suspended, false) == SuspendWait::NotSuspended);
+
     if (fails) { printf("sleep_policy_test: %d FAILED\n", fails); return 1; }
     printf("sleep_policy_test: OK\n");
     return 0;
