@@ -248,18 +248,19 @@ that `Npt::lookup()` strips.
 | VMCB layout (App.B) | **Yes** | `VMCB.hpp` static_asserts: intercept words `000/004/008/00C`, clean `0xC0`, nRIP `0xC8`, insn bytes `0xD0`. Verified against APM rev. 3.46 Table B-1/B-2 (`000/004/008/00C/010/03C/040/048/050/070/078/080/0A8/0B0/0C0/0C8/0D0/268`). |
 | VMCB clean bits | **Yes** | `CleanBits.hpp`; only enabled when CPUID reports `VMCB_CLEAN`. `INT_CTL` and `CR2` stay dirty. APM §15.15.3: bit 11 = AVIC, bit 12 = CET; `kAllCleanMask=0x0FFF` marks AVIC clean (unused here) and leaves CET untouched. |
 | Always-on intercepts | **Yes** | INTR, NMI, SMI, INIT, CPUID, INVD, SHUTDOWN, I/O, MSR, VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT. |
-| Client-driven intercepts | **Yes** | HLT, INVLPG, RDPMC, RDTSC(P), PAUSE, MWAIT, MONITOR, WBINVD, CR0/3/4/8, MOV-DR, exception bitmap, interrupt window. |
+| Client-driven intercepts | **Yes** | HLT, INVLPG, RDPMC, RDTSC(P), PAUSE, MWAIT, MONITOR, WBINVD, CR0/3/4/8, MOV-DR, exception bitmap (the host keeps #DB/#AC/#MC), interrupt window. |
 | PAUSE filter | **Yes** | Count 3000, threshold 128, only when CPUID `PauseFilter`/`PauseThresh` are present. |
 | I/O / MSR permission maps | **Yes** | 12 KiB / 8 KiB all-ones; every port/MSR exits to the client; native MSRs clear their bits. |
 | `V_INTR_MASKING`, `V_TPR`, `V_IRQ` | **Yes** | TPR shadow with CR8 exit path; interrupt-window injection. |
-| Event injection / re-injection | **Yes** | `eventInj` + `eventInjErr`; external interrupt and NMI exits re-injected. VMX type 5 (#BP/#OF) now maps to SVM type 3 (INT3/INTO trap, APM §15.20), type 6 (ICEBP) keeps the INTn skip; `nextRip` is set for software-generated events. |
+| Event injection / re-injection | **Yes** | `eventInj` + `eventInjErr`; external interrupt and NMI exits re-injected. VMX type 6 (#BP/#OF) maps to SVM type 3 (INT3/INTO trap, APM §15.20); type 5 (ICEBP) keeps the INTn skip because AMD has no privileged-software-exception type. `nextRip` is set for software-generated events. |
 | ASID + TLB | **Yes** | One ASID per vCPU; `TLB_FLUSH_BY_ASID` only when translations can be stale; `TLB_FLUSH_ALL` fallback. |
 | Nested paging | **Yes (4 KiB only)** | 4-level walk, `US`/`NX`, permissions AND across levels. |
-| NPF exit info | **Yes** | GPA only used when DecodeAssists `EXITINFO1[32]` says `EXITINFO2` is valid. APM §15.25.7: bit 32 = final GPA translation, bit 33 = guest page-table walk; `VmxMap.hpp` sets VMX qual bits 7/8 accordingly. Instruction length comes from VMCB `0xD0` (APM §15.8.4) because `nRIP` is zero for NPF (§15.7.1). APM Table 15-3 confirms MOV DRx has no bit-63 validity flag — reading GPR from bits 3:0 without checking it is correct. |
+| NPF exit info | **Yes** | `EXITINFO2` always holds the faulting GPA. APM §15.25.7 defines `EXITINFO1[32]` as a fault on the final translation and `[33]` as a guest page-table walk; `VmxMap.hpp` uses those for VMX qualification bits 7/8 while always reporting the GPA. Instruction length comes from VMCB `0xD0` (APM §15.8.4) because `nRIP` is zero for NPF (§15.7.1). APM Table 15-3 confirms MOV DRx has no bit-63 validity flag — reading GPR from bits 3:0 without checking it is correct. |
 | Guest state save/restore | **Yes** | `VMSAVE host → VMLOAD guest → VMRUN → VMSAVE guest → VMLOAD host`. |
 | Guest EFER, PAT, DR6/DR7, DR0–DR3, `TSC_AUX` | **Yes** | DR0–DR3 manually saved/restored around VMRUN (`VmRun.cpp`); `TSC_AUX` swapped because VMRUN does not. |
 | x87/SSE/AVX + XCR0 | **Yes** | XSAVE areas swapped by hand; PKU bits masked on CPUID leaf 7 because macOS never enables PKRU. |
-| Guest TSC offset / `WRMSR 10h` | **Yes** | `VMCB.tscOffset`; `WRMSR 10h` emulated so the guest cannot write the host TSC. |
+| Guest TSC offset / `WRMSR 10h` | **Yes** | `VMCB.tscOffset`; `WRMSR 10h` emulated so the guest cannot write the host TSC. `hv_vm_sync_tsc` is applied immediately before VMRUN through a seqlock, and host TSC loss across sleep is folded into the offset so guest TSC stays monotonic. |
+| `SPEC_CTRL` / `PRED_CMD` | **Yes** | `SPEC_CTRL` (0x48) uses VMCB save `0x2E0` when the host swaps it in hardware, otherwise a manual swap around VMRUN; `PRED_CMD` (0x49) runs IBPB on the host and predictors are flushed on a VM switch. |
 | NRIPS / `VMEXIT_INVALID` diagnostics | **Yes** | NRIPS required at creation; `dumpVmcb()` prints the rejected state. |
 | Run deadline / kick | **Yes** | 10 ms slice + client deadline; `hv_vcpu_interrupt` sends an IPI into VMRUN. |
 
@@ -281,7 +282,6 @@ reachable through the calls VZ/QEMU/VirtualBox/Android make on this host.
 | 15.30 | `TscRateMsr` / TSC scaling | **No** | Guest TSC uses offset only. The CPUID bit is still passed through, so a guest that writes `0xC0000104` gets an emulated no-op instead of scaled TSC. |
 | 15.33 | Nested virtualization (VGIF, vVMSAVE/VMLOAD) | **No** | Host keeps CLGI/STGI; no nested VMRUN path. |
 | 15.34–15.36 | SEV / SEV-ES / SEV-SNP | **No** | No CPUID `8000_001F`, key management, GHCB or RMP handling; Apple exposes no API. |
-| 15.37 | `SPEC_CTRL` virtualization | **No** | Intel MSRs emulated as unsupported; AMD VMCB save field at `0x2E0` reserved. |
 | NPT | 2 MiB / 1 GiB leaves, execute-only, A/D bits | **No** | `encodeLeaf()` never sets PS; not advertised in capability words. |
 | 2.2 | `TSCRATE`, `LBRV`, `SVML`, `VGIF`, `vVMSAVE/VMLOAD` | **No** | Probed in `AMDHVInfo.svmFeatures`, no enabling code path. |
 
@@ -327,7 +327,7 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | P2 | Latent `find()` UAF | **Open (no callers)** | The VM registry does not own a reference, so `find()` can retain an object whose refcount already reached zero. No current caller; fix by giving the registry its own reference. |
 | P1 | Intel-only MSRs enabled native | **Verified on 0.3.3** | `mustIntercept()` keeps every MSR the AMD core does not model intercepted (`K_UNKNOWN`), covering `0xDA0`, `0xDC0..0xDDF`, `0x680..0x6DF`, so a forwarded request cannot clear the MSRPM bits and make a Zen guest #GP. `msr_map_test` covers the rule. On this macOS 15.8.3 SDK the framework itself rejects those indices with `HV_BAD_ARGUMENT` before the trap, so the guard is defensive for the calls that do reach the kext. |
 | P2 | Untranslated SVM exits | **Partly fixed** | SMI `0x62` now maps to VMX reason 6 (`OTHER_SMI`), no longer `AMDHV_EXIT_UNHANDLED`; `vmx_map_test` covers it. Other untranslated intercepts still fall back to UNHANDLED with RIP unchanged. NPF no longer reports `instrLen = 0`: APM §15.7.1 makes `nRIP` zero for NPF, so the length now comes from VMCB `0xD0` (APM §15.8.4); `vmx_map_test` and `vmcs_state_test` cover it. |
-| P2 | Software-exception injection type | **Loaded 0.3.3, path untested** | Per APM §15.20 Table 15-11, VMX type 5 (#BP/#OF) maps to SVM type 3 (INT3/INTO trap + DPL check) with a `nextRIP` skip; type 6 (ICEBP, no SVM equivalent) keeps the INTn skip. `vmcs_state_test` covers both encodings. |
+| P2 | Software-exception injection type | **Done** | Per APM §15.20 Table 15-11, Intel VMX type 6 (#BP/#OF) maps to SVM type 3 (INT3/INTO trap + DPL check) with a `nextRIP` skip; type 5 (ICEBP, no SVM equivalent) keeps the INTn skip. `vmcs_state_test` covers both encodings. |
 | P2 | NPT reach on Zen 4/5 | **Partial** | 48-bit GPA ceiling remains: a 4-level NPT cannot index a GPA above 2^48 (fixing it needs a 5-level NPT, not a constant change). Host `EFER.NXE` is now checked at VM creation (APM §15.25.8) and a VM is refused if execute permissions could not be enforced. |
 | P0 | Guest `WRMSR 10h` cannot move host TSC | **Done** | MSRPM intercept kept; access emulated against `tscOffset`. |
 | P1 | VMCB clean bits | **Done** | No full state reload after every VMRUN. |
