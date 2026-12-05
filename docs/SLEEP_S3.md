@@ -1,7 +1,9 @@
 # S3 sleep and wake on this host
 
 Status: S3 works and was verified end to end on 2026-12-06 with the installed
-0.5.1 kext. The host spent 7 s in **Normal Sleep**, the kext saw both transitions
+0.5.1 kext, then re-validated on 0.6.0 after the release reboot (UUID
+`56DCF586`): a live-guest S3 cycle passed cleanly (see Acceptance run). The host
+spent 7 s in **Normal Sleep** in the 0.5.1 run, the kext saw both transitions
 (`sleepEvents` and `wakeEvents` +1), `vmInvalidExits` and `assertFailures` stayed
 0, and `hvf-smoke` passed after the resume.
 
@@ -216,7 +218,9 @@ The verified 2026-12-06 run: `sleep_abs_time` `1961930535431` -> `2299251229562`
 `hvf-smoke` PASS. A second run at 02:13 (suspend-wait fix, kext UUID
 `5B9823A3-3435-38F6-A7AD-8E7BEF13B34B`, `--settle 45`) with a live guest:
 `sleep_abs_time` 0 -> `334199907883`, `sleepEvents` 0 -> 1, `wakeEvents` 0 -> 1,
-counters clean, guest pid unchanged across S3.
+counters clean, guest pid unchanged across S3. A third run at 02:58 on the
+0.6.0 build (UUID `56DCF586`, after install + reboot) passed the same way
+(`sleep_abs_time` 0 -> `142228118877`, guest pid 1174 unchanged across the cycle).
 
 If `sleepEvents` does not move while `kern.sleep_abs_time` does, that is a kext
 bug: the suspend callback did not run. If the host never sleeps at all, check the

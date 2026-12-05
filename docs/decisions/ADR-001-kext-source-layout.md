@@ -71,7 +71,7 @@ split itself removed 1,083 lines from the original `Vm.cpp`.
   section banners and this ADR are the accepted mitigation.
 
 > The counts above (393 symbols, 18 host tests) are from the 2026-11-23 change. The current tree
-> imports 398 symbols and runs 22 host tests; the decision itself is unchanged.
+> imports 404 symbols and runs 23 host tests; the decision itself is unchanged.
 
 ## Related
 

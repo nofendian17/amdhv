@@ -10,7 +10,7 @@ It is a simplified rewrite of the RyzenHV project: native mode only, no shim, no
 > **Experimental.** Test on a USB stick with its own OpenCore EFI first. Keep a working EFI **without**
 > this kext. A kernel bug is a panic.
 
-Current tree: **v0.5.1** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
+Current tree: **v0.6.0** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
 
 ## Documentation
 
@@ -169,7 +169,9 @@ processes can each run a VM, but several at once are less tested than a single o
 - A single `hv_vm_map` range is capped at 16 GiB, and nested page tables use 4 KiB leaves only (no
   2 MiB or 1 GiB leaves).
 - Hosts with more than 64 logical CPUs enable SVM on the first 64 only (`AMDHV_MAX_CPUS`). The kick IPI uses a 64-bit CPU mask, so raising this limit without changing that mechanism would silently drop `hv_vcpu_interrupt` on CPU 64+. A VM is capped at 64 vCPUs by Apple's API (`AMDHV_MAX_VCPUS_PER_VM`).
-- Sleep/wake with a running VM is untested — shut VMs down first.
+- Sleep/wake with a running VM works on the validation host (v0.6.0: a live
+  Virtualization.framework guest survives S3 — see [docs/SLEEP_S3.md](docs/SLEEP_S3.md)).
+  S4/hibernate is untested.
 - `hv_vm_create` enforces the `com.apple.security.hypervisor` (or legacy `com.apple.vm.hypervisor`)
   entitlement and returns `HV_DENIED` without it, as AppleHV does. As with AppleHV, this is a
   declaration, not a boundary against a local user who can sign their own binary.
@@ -180,9 +182,9 @@ processes can each run a VM, but several at once are less tested than a single o
   `amd-info`, VZ/Docker (Kiri, Docker Desktop), VirtualBox and the Android emulator all work. The
   ported core was additionally tested on a Ryzen 7 5800H by the original RyzenHV project. Re-test
   on yours with `hvf-smoke` and `./build/hvf-probe`. Also verified on **macOS 26.7.3 (Tahoe, SDK
-  26.5)**: `make test` 22/22, `hvf-smoke` PASS, `hvf-probe --matrix` 79/79 and `amd-info
-  selftest` 12/12 with the 0.5.0 kext loaded; the x86 Hypervisor.framework surface is unchanged
-  from the 15.x SDK.
+  26.5)** with 0.6.0 loaded (2026-12-06): `make test` 23/23, `hvf-smoke` PASS, `amd-info
+  selftest` 12/12, and a live guest across a real S3 cycle; the x86
+  Hypervisor.framework surface is unchanged from the 15.x SDK.
 
 ## Sources
 
@@ -198,8 +200,8 @@ kext/Source/   the kext, grouped by responsibility:
 include/       kext ⇄ tools ABI, log ring, VMCS field rules
 tools/         amd-info (the CLI above), hvf-smoke (public-API acceptance test),
                hvf-probe (which API calls this build answers, see docs/CAPABILITIES.md)
-tests/         the 22 host tests
-scripts/       EFI install, symbol check, legacy QEMU boot test
+tests/         the 23 host tests
+scripts/       EFI install, symbol check, S3 sleep acceptance, legacy QEMU boot test
 docs/          README.md (documentation index), INSTALL_TO_EFI.md (manual install),
                CLIENTS.md (client index),
                CAPABILITIES.md (API matrix),

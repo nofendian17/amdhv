@@ -31,10 +31,10 @@ VM effect; "No" is an unsupported stub. The full status vocabulary is in the
 - [A framework quirk worth knowing](#a-framework-quirk-worth-knowing)
 
 Version caveat: the probe records below were measured on the 2026-11-23 validation build (AMDHV
-0.2.0). The current tree is **v0.5.0** (`CHANGELOG.md`, tag `v0.5.0`; `kext/Makefile` stamps that
+0.2.0). The current tree is **v0.6.0** (`CHANGELOG.md`, tag `v0.6.0`; `kext/Makefile` stamps that
 tag into the built `Info.plist`, whose committed fallback is 0.3.0) and was re-validated on
-2026-11-28 on macOS 26.7.3 (SDK 26.5). The current tree's `make test` runs 22 host tests and the
-kext imports 398 symbols; the older counts in the records below are from the 2026-11-23 validation
+2026-12-06 on macOS 26.7.3 (SDK 26.5). The current tree's `make test` runs 23 host tests and the
+kext imports 404 symbols; the older counts in the records below are from the 2026-11-23 validation
 build.
 
 ## What VZ actually calls

@@ -79,7 +79,9 @@ from the table above instead.
 
 - Two hypervisor providers cannot coexist: remove a RyzenHV kext from `EFI/OC/Kexts` and its
   Kernel → Add entry before installing AMDHV.
-- Sleep/wake with a running VM is untested — shut the VM down first.
+- Sleep/wake with a running VM works on the validation host (v0.6.0: a live
+  Virtualization.framework guest survives S3 — see [SLEEP_S3.md](SLEEP_S3.md)).
+  S4/hibernate is untested.
 - A custom or Homebrew QEMU build may lack `com.apple.security.hypervisor`; MacPorts QEMU already
   has it and needs no signing step. VZ clients instead need `com.apple.security.virtualization`.
 - The `docker` in PATH may point at Kiri's CLI; use `~/.docker/bin/docker` or an explicit

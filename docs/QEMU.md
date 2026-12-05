@@ -4,7 +4,7 @@
 
 - **QEMU works.** Both Windows 10 and Windows 11 reach Windows Setup through
   HVF/AMDHV on this host (Ryzen 5 3600, macOS, AMDHV kext 0.3.3 at the time; the
-  current tree is v0.5.0).
+  current tree is v0.6.0).
 - The one real trap: OVMF shows **"Press any key to boot from CD or DVD"** when
   booting from the ISO. If you miss it, the VM continues to the (still empty) disk
   and then to **PXE**. That is firmware/ISO behaviour, **not** an AMDHV failure.

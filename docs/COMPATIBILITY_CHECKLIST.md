@@ -49,11 +49,11 @@ for the commands that reproduce each claim. The shorter, client-facing view is
 | Item | Value |
 | --- | --- |
 | Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241); re-validated on macOS 26.7.3 (Tahoe, SDK 26.5) |
-| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28 |
-| Current tree | **v0.5.0** (`CHANGELOG.md`, tag `v0.5.0`; `Info.plist` fallback 0.3.0, stamped from tag at build time) |
-| Host tests | `make test` → **22/22** (the API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`) |
-| Kext build | `make kext tools` → **398** imported symbols resolve (was 393; +5 xnu `hv_io_notifier_grp_*`); no ABI change |
-| Historical figures | `18 tests` / `18/18` (0.2.0), `20/20` and `21/21` in the records below belong to earlier builds |
+| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`) |
+| Current tree | **v0.6.0** (`CHANGELOG.md`, tag `v0.6.0`; `Info.plist` fallback 0.3.0, stamped from tag at build time) |
+| Host tests | `make test` → **23/23** (lifetime fix added `vm_target_policy_test`; API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`) |
+| Kext build | `make kext tools` → **404** imported symbols resolve (was 398); no ABI change |
+| Historical figures | `18 tests` / `18/18` (0.2.0), `20/20` and `21/21` (0.3.x), `22/22` (0.5.x) in the records below belong to earlier builds |
 
 `79 of 79` in `hvf-probe --matrix` means **all 79 calls were probed and answered**, not that all 79
 are fully implemented. The tables below make that distinction.
@@ -323,7 +323,7 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | P1 | `rescan` during suspend | **Loaded 0.3.3, path untested** | Host-save pages are allocated for CPUs that come online while suspended; only the enable rendezvous is gated on `!gSuspended`. |
 | P1 | `enableAll` after partial enable | **Loaded 0.3.3, path untested** | A partial enable is retried for CPUs still off; the stats counter records the delta instead of recounting. |
 | P2 | TSC sync vs. concurrent run | **Verified on 0.3.3** | A dedicated `vm->tscLock`, a VM-wide sync generation and a per-vCPU applied generation serialise `tVmSyncTsc` with `vcpuRun`'s flags snapshot and VMCB offset write. A sync wins whether it lands before, during or between runs; lock order stays `vm->lock → tscLock → fLock` with no inverse path. `tsc_offset_test` covers the decision; a post-reboot probe with a pre-existing vCPU confirmed the VMCB offset changes from 0 to the sync value. |
-| P2 | In-kernel APIC MMIO decode | **Loaded 0.5.0, paging path untested** | With DecodeAssists the faulting instruction bytes come from VMCB `0xD1` and are independent of guest paging, so the APIC shortcut also runs when CR0.PG is set. Without DecodeAssists and with paging on, the NPF goes to the userspace VMM because guest linear RIP is not a guest physical address (`guestBytesLocked()` needs the physical one). |
+| P2 | In-kernel APIC MMIO decode | **Loaded 0.6.0, paging path untested** | With DecodeAssists the faulting instruction bytes come from VMCB `0xD1` and are independent of guest paging, so the APIC shortcut also runs when CR0.PG is set. Without DecodeAssists and with paging on, the NPF goes to the userspace VMM because guest linear RIP is not a guest physical address (`guestBytesLocked()` needs the physical one). |
 | P2 | Latent `find()` UAF | **Closed** | The VM registry lookup was never called and did not own a reference, so it could retain a VM whose refcount had already reached zero. Removed instead of giving the registry another owner. |
 | P1 | Intel-only MSRs enabled native | **Verified on 0.3.3** | `mustIntercept()` keeps every MSR the AMD core does not model intercepted (`K_UNKNOWN`), covering `0xDA0`, `0xDC0..0xDDF`, `0x680..0x6DF`, so a forwarded request cannot clear the MSRPM bits and make a Zen guest #GP. `msr_map_test` covers the rule. On this macOS 15.8.3 SDK the framework itself rejects those indices with `HV_BAD_ARGUMENT` before the trap, so the guard is defensive for the calls that do reach the kext. |
 | P2 | Untranslated SVM exits | **Partly fixed** | SMI `0x62` now maps to VMX reason 6 (`OTHER_SMI`), no longer `AMDHV_EXIT_UNHANDLED`; `vmx_map_test` covers it. Other untranslated intercepts still fall back to UNHANDLED with RIP unchanged. NPF no longer reports `instrLen = 0`: APM §15.7.1 makes `nRIP` zero for NPF, so the length now comes from VMCB `0xD0` (APM §15.8.4); `vmx_map_test` and `vmcs_state_test` cover it. |
@@ -345,7 +345,7 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 The 0.3.3 rows were recorded after the 2026-11-26 reboots (UUID `642B927D`); older recorded builds
 stamped 0.3.2 predate the `v0.3.3` tag. Rows marked "Loaded 0.3.3, path untested" contain fixes
 that were present in that kext but whose specific code path had not been exercised on hardware. The
-current tree is **v0.5.0**, re-validated on 2026-11-28 (see [§5](#5-verification-commands-and-recorded-evidence));
+current tree is **v0.6.0**, re-validated on 2026-12-06 (see [§5](#5-verification-commands-and-recorded-evidence));
 that run re-ran the standard suite, not each individual path below, so read the 0.3.3 labels as the
 build the evidence belongs to rather than as the current version.
 
@@ -388,6 +388,7 @@ A kext change needs a reboot; the running kext cannot be replaced in place.
 | S3 cycle 2026-12-06 01:51:55 (kext 0.5.1) | **PASS** — 7 s in Normal Sleep, `sleepEvents` 1 -> 2, `wakeEvents` 1 -> 2, `assertFailures` 0, `vmInvalidExits` 0, `hvf-smoke` PASS | `sleep_abs_time` 1961930535431 -> 2299251229562. Woken by `GPP0 PT21 PT23` (RTL8125), promoted to full wake by `caffeinate -u`. Two earlier attempts the same night never reached S3 (`DarkWake from Invalid`) because HID activity during `darkwakelinger`'s ~15 s hold called `requestFullWake`; `scripts/sleep-test.sh` now settles before reading. A VZ guest that was running died with SIGILL at the suspend. See `docs/SLEEP_S3.md`. |
 | S3 cycle 2026-12-06 02:13 (kext 0.5.1, suspend-wait fix, UUID `5B9823A3`) | **PASS with live guest** — Normal Sleep, `sleepEvents` 0 -> 1, `wakeEvents` 0 -> 1, `assertFailures` 0, `vmInvalidExits` 0, `hvf-smoke` PASS | `sleep_abs_time` 0 -> 334199907883 (`--settle 45`). Virtualization.framework guest (pid 1191) kept running across S3: same pid after wake, no new crash reports, `vmRuns` still increasing seconds after wake. An attempt at 02:10 with `--settle 25` aborted during `darkwakelinger` (`DarkWake from Invalid`, counters untouched, `WillSleep` never delivered); 45 s passes reliably. See `docs/SLEEP_S3.md`. |
 | S3 cancel attempts 2026-12-06 02:29-02:32 (kext 0.5.1, suspend-wait fix) | **No cancel-after-WillSleep reachable via demand sleep; guest unharmed in all attempts** | `PreventSystemSleep` assertion on the `sleepEvents` flip and at +33 s arrived too late (real S3 cycles, `sleepEvents`/`wakeEvents` +1 each, 4 total for the boot); at +30 s it vetoed before `WillSleep` (counters untouched). Per XNU, post-`WillSleep` cancel balances via `SystemHasPoweredOn` to root-domain priority clients (`tellChangeUp`), and `WillNotSleep` only fires when nothing was torn down (`cancelSuspend()` no-ops). `vmInvalidExits`/`assertFailures` stayed 0; no new crash reports (latest still 01:52, pre-reboot); boot time unchanged. See `docs/SLEEP_S3.md`. |
+| Post-reboot 2026-12-06 02:58 (v0.6.0, UUID `56DCF586`) | `make test` 23/23, `make kext` clean (404 symbols), `amd-info selftest` 12/12, `hvf-smoke` PASS, `kern.hv_support=1` | First run of the `suspendWait()`-extraction build: one full S3 cycle with a live guest (pid 1174) PASS — Normal Sleep, `sleepEvents`/`wakeEvents` 0 -> 1, same pid after wake, no new crash reports. See `docs/SLEEP_S3.md`. |
 
 Open issues and their root-cause notes (thread-trap labels, `waitForSystemMapper`, QEMU boot key,
 host RTC, TSC write hazard, ASID/clean-bit/space ABI checks, S3 procedure) are kept in the git

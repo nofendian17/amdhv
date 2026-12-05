@@ -19,8 +19,8 @@ action by itself** — each stage needs a human decision.
 
 | Gate | Evidence | Status |
 | --- | --- | --- |
-| Host tests | `make test`: 22/22 (`host_test` … `exitinfo_test`) | Green |
-| Kext build | `make kext`, `check-kext-symbols`: 398/398 symbols resolve | Green |
+| Host tests | `make test`: 23/23 | Green |
+| Kext build | `make kext`, `check-kext-symbols`: 404/404 symbols resolve | Green |
 | Public API probe | `hvf-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
 | APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, 5 `HV_ERROR`; `--apic-inject` reaches all three handlers | Green (last recorded 2026-11-26) |
 | PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (last recorded 2026-11-26) |
@@ -29,8 +29,8 @@ action by itself** — each stage needs a human decision.
 | Smoke | `hvf-smoke`: `PASS` | Green |
 | Host sanity | `amd-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green |
 | Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 | Green |
-| Repository state | `v0.5.0` tag at `c90e6c6`; `HEAD` carries the macOS 26 validation and compiler-stamp commits after it. GitHub release assets are not verifiable from the repo. | **Check before publishing** |
-| Client re-test | Recorded 2026-11-23 on the 0.3.0 kext (§7); the 2026-11-28 0.5.0 run covered tests, probe and selftest, not clients | **Partial** |
+| Repository state | `v0.6.0` tag at `c6a4b73` (2026-12-06); GitHub release `AMDHV v0.6.0` published with three assets | **Published** |
+| Client re-test | Recorded 2026-11-23 on the 0.3.0 kext (§7); the 2026-11-28 0.5.0 run covered tests, probe and selftest, not clients; the 2026-12-06 0.6.0 run added a live VZ guest across S3 | **Partial** |
 
 The `v*` tag is the source of truth for the version. `kext/Makefile` writes it into the built
 `Info.plist`; the value committed in `kext/Info.plist` is only a fallback for source archives
@@ -57,7 +57,7 @@ both states in CI terms: the full probe runs with the default VM, `--apic*` runs
 ## 3. Staged rollout
 
 The steps are version-agnostic. Let `<tag>` be the release tag you are shipping; the current tree is
-`v0.5.0`.
+`v0.6.0`.
 
 1. **Merge and tag.** Merge the release PR into `main`, confirm `git describe --tags --abbrev=0`
    shows the intended `v*` tag, and check that `CHANGELOG.md` has a matching section. The kext
