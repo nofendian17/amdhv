@@ -92,7 +92,7 @@ void vwrite(uint32_t level, bool sync, const char *fmt, va_list ap)
     if (n < 0 || n >= (int)sizeof(line) - 2)
         return;
 
-    int m = vsnprintf(line + n, sizeof(line) - n - 1, fmt, ap);
+    int m = vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
     if (m < 0)
         m = 0;
     int len = n + m;
