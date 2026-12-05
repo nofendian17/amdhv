@@ -330,7 +330,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
     out->numAsids          = p.numAsids;
     out->svmFeatures       = p.features;
     out->nCpusSvmUsable    = usableCount();
-    out->nCpusSvmActive    = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    out->nCpusSvmActive    = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
 
     for (uint32_t i = 0; i < gNCpus; i++) {
         const CpuProbe &c = gProbe[i];
@@ -350,7 +350,7 @@ uint32_t enableAll()
 {
     AMDHV_STAT_INC(enableCalls);
 
-    const uint32_t before = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    const uint32_t before = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     if (before && before == usableCount())
         return before;                 /* fully enabled, nothing to retry */
 
@@ -368,7 +368,7 @@ uint32_t enableAll()
 
     mp_rendezvous_no_intrs(enableAction, nullptr);
 
-    uint32_t active = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     AMDHV_STAT_ADD(enableCpusOk, active - before);   /* CPUs added by this call, not a recount */
     if (active != usableCount()) {
         AMDHV_ERR("enableAll: only %u of %u CPUs took the enable path", active, usableCount());
@@ -473,7 +473,7 @@ uint32_t resume()
     bzero(gOn, sizeof(gOn));
     mp_rendezvous_no_intrs(enableAction, nullptr);
 
-    uint32_t active = __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     /* Clear "suspended" even when the re-enable was partial: rescan() can finish it, and
      * activeOnAllUsable() still refuses to run a guest until every usable CPU is back. */
     amdhv::svm::endResume(gSuspended, gSleepEpoch);
@@ -537,7 +537,7 @@ bool verifyAll(uint32_t *ok, uint32_t *total)
  */
 uint32_t activeCpuCount()
 {
-    return __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    return (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
 }
 
 /**
@@ -548,7 +548,7 @@ uint32_t activeCpuCount()
 bool activeOnAllUsable()
 {
     return canEnterGuest(__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) ||
-                         __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), __atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
+                         __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
 }
 
 /**
