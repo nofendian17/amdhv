@@ -5,6 +5,32 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.6.1] — 2026-12-06
+
+### Fixed
+
+- **Managed MSR read failure:** `managedOn()` now checks the `MSR_READ` result after
+  `NATIVE_ENABLE`. On read failure it rolls back with `NATIVE_DISABLE` and returns the error;
+  the managed-list entry is published only after both operations succeed. A rollback failure is
+  logged.
+- **Managed MSR trap argument width:** `tEnableManaged()` / `tDisableManaged()` reject a 64-bit
+  trap index above `UINT32_MAX` via `amdhv::hv::managedMsrIndex()` (no truncation to a valid
+  index). `tSetMsrAccess()` extracts the low-word index explicitly to match its
+  `(access << 32) | index` packing.
+- **Debug-register sync:** `tSyncSpecial()` propagates `vmcsRead()` errors (same pattern as
+  `tReadSlot()`), stages DR0-DR3/DR6/DR7 values locally, and sets `kRoSynced` / commits the
+  shared page only after all reads succeed.
+
+### Hardening
+
+- **NPT `mapRange()` argument validation:** validates `mapped`/`segment`/`owner` before
+  dereference, validates `perm` with `normalizePerm()`, rejects out-of-limit or wrapped GPA
+  ranges up front (`size > kGpaLimit - gpa`), and rejects segment physical addresses outside the
+  NPT address mask as `BAD_SEGMENT`. The public `VmShared::map()` path already validates ranges;
+  this is internal defensive hardening.
+- Host regression/boundary tests added in `tests/msr_map_test.cpp` and `tests/npt_test.cpp`
+  (`make test`: 23/23).
+
 ## [0.6.0] — 2026-12-06
 
 ### Added
