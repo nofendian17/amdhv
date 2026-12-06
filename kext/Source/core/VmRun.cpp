@@ -541,6 +541,8 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                                         if (d.isSipi)
                                             xi.rip = d.rip;
                                     }
+                                    /* Unresolved INIT/SIPI (e.g. logical destination) falls back to a normal
+                                     * APIC_ACCESS_WRITE exit below: visible to the client, no wrong target. */
                                 } else if (offL == 0xB0) {    /* EOI: vector of the interrupt retired */
                                     xi.code = AMDHV_EXITINFO_IOAPIC_EOI;
                                     xi.value = amdhv::apic::highestIsrVector(*fApicLapic);

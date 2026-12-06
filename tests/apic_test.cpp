@@ -159,18 +159,18 @@ void testIcrDeliveryDecode()
 {
     /* INIT (DM=5) to physical destination APIC ID 1. */
     amdhv::apic::IcrDelivery d = amdhv::apic::decodeIcrDelivery((5u << 8), (1u << 24), 0);
-    CHECK(d.valid && !d.isSipi);
+    CHECK(d.isInitSipi && d.valid && !d.isSipi);
     CHECK(d.bitmap == (1ull << 1));
 
     /* SIPI (DM=6) uses vector as startup RIP, not as bitmap. */
     d = amdhv::apic::decodeIcrDelivery((6u << 8) | 0x08u, (2u << 24), 0);
-    CHECK(d.valid && d.isSipi);
+    CHECK(d.isInitSipi && d.valid && d.isSipi);
     CHECK(d.bitmap == (1ull << 2));
     CHECK(d.rip == (0x08ull << 12));
 
     /* Reserved DM=3 must not be treated as INIT. */
     d = amdhv::apic::decodeIcrDelivery((3u << 8), (1u << 24), 0);
-    CHECK(!d.valid);
+    CHECK(!d.isInitSipi && !d.valid);
 
     /* Physical broadcast destination 0xFF. */
     d = amdhv::apic::decodeIcrDelivery((5u << 8), (0xFFu << 24), 0);
@@ -184,9 +184,10 @@ void testIcrDeliveryDecode()
     d = amdhv::apic::decodeIcrDelivery((5u << 8) | (3u << 18), (9u << 24), 3);
     CHECK(d.valid && d.bitmap == (~0ull ^ (1ull << 3)));
 
-    /* Logical destination mode (shorthand 0, bit 11 set) is not resolved: no wrong target. */
+    /* Logical destination mode (shorthand 0, bit 11 set): unresolved INIT/SIPI, no wrong target.
+     * Caller must not silently deliver; it should surface as a normal APIC write. */
     d = amdhv::apic::decodeIcrDelivery((5u << 8) | (1u << 11), (1u << 24), 0);
-    CHECK(!d.valid);
+    CHECK(d.isInitSipi && !d.valid);
 
     /* Out-of-range APIC ID is safely ignored (no UB/shift). */
     d = amdhv::apic::decodeIcrDelivery((5u << 8), (80u << 24), 0);
@@ -254,6 +255,16 @@ void testLapicReadOnlyRegs()
     CHECK(s.isr[1] == 0x22);
     CHECK(s.tmr[2] == 0x33);
     CHECK(s.irr[3] == 0x44);
+
+    /* ESR write: value is ignored; ESR is updated from esr_pending and pending is cleared. */
+    s.esr = 0x5;
+    s.esr_pending = 0x2;
+    amdhv::apic::writeReg(s, 0x280, 0xdeadbeefu);        /* written value must not become ESR */
+    CHECK(amdhv::apic::readReg(s, 0x280) == 0x2);
+    CHECK(s.esr_pending == 0);
+    /* A second write with no new pending errors clears ESR. */
+    amdhv::apic::writeReg(s, 0x280, 0xffffffffu);
+    CHECK(amdhv::apic::readReg(s, 0x280) == 0);
 }
 
 void testLayouts()
