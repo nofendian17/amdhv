@@ -911,7 +911,12 @@ kern_return_t tEnableManaged(void *target, uint64_t idx)
 {
     note(HV_THREAD_TRAP, 3, idx);
     HvVcpu *v = static_cast<HvVcpu *>(target);
-    return v ? managedOn(v, (unsigned)idx) : kHvNoDev;
+    if (!v)
+        return kHvNoDev;
+    unsigned msrIdx = 0;
+    if (!amdhv::hv::managedMsrIndex(idx, &msrIdx))
+        return kHvBadArg;
+    return managedOn(v, msrIdx);
 }
 
 /**
@@ -926,17 +931,24 @@ kern_return_t tDisableManaged(void *target, uint64_t idx)
 {
     note(HV_THREAD_TRAP, 4, idx);
     HvVcpu *v = static_cast<HvVcpu *>(target);
-    return v ? managedOff(v, (unsigned)idx) : kHvNoDev;
+    if (!v)
+        return kHvNoDev;
+    unsigned msrIdx = 0;
+    if (!amdhv::hv::managedMsrIndex(idx, &msrIdx))
+        return kHvBadArg;
+    return managedOff(v, msrIdx);
 }
 
-/** arg = (access << 32) | cache index; any access means "the guest uses it without exits". */
+/** arg = (access << 32) | cache index; any access means "the guest uses it without exits". The
+ * index is the low word by design: take it explicitly instead of truncating the whole argument. */
 kern_return_t tSetMsrAccess(void *target, uint64_t arg)
 {
     note(HV_THREAD_TRAP, 10, arg);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
-    return (arg >> 32) ? managedOn(v, (unsigned)arg) : managedOff(v, (unsigned)arg);
+    const unsigned idx = (unsigned)(arg & 0xFFFFFFFFull);
+    return (arg >> 32) ? managedOn(v, idx) : managedOff(v, idx);
 }
 
 void foldHostTscLossIntoClockLocked(HvVm *vm)

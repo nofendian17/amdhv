@@ -32,6 +32,18 @@ static const uint32_t kMsrOfIdx[kMsrCacheMax + 1] = {
     0xdd9, 0xdda, 0xddb, 0xddc, 0xddd, 0xdde, 0xddf, 0xda0,
 };
 
+/* The framework hands the managed-MSR cache index to the front end as a 64-bit trap argument, but
+ * the index itself is 32-bit. Casting without checking aliases distinct arguments onto valid ones
+ * (0x100000001 would become index 1), so reject anything that does not fit instead of truncating.
+ * Returns false (and writes nothing) for a null out-pointer or an out-of-width argument. */
+static inline bool managedMsrIndex(uint64_t arg, unsigned *idx)
+{
+    if (!idx || arg > 0xFFFFFFFFull)
+        return false;
+    *idx = (unsigned)arg;
+    return true;
+}
+
 } // namespace hv
 } // namespace amdhv
 
