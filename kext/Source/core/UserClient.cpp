@@ -176,8 +176,8 @@ IOReturn com_amdhv_AMDHVUserClient::sSelfTest(OSObject *target, void *,
     AMDHV_ME();
     AMDHV_ADMIN();
     uint32_t ok = 0, total = 0;
-    me->fOwner->runSelfTest(&ok, &total);
+    const bool passed = me->fOwner->runSelfTest(&ok, &total);
     args->scalarOutput[0] = ok;
     args->scalarOutput[1] = total;
-    return kIOReturnSuccess;
+    return passed ? kIOReturnSuccess : kIOReturnNotReady;
 }
