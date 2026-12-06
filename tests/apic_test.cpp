@@ -141,6 +141,56 @@ void testAtpicPriorityAndMaskLatch()
     s.request = (1u << 4);
     s.service = (1u << 4);
     CHECK(amdhv::apic::atpicPending(s) == 0);
+
+    /* Higher-priority IRQ can preempt; lower-priority cannot. */
+    s = {};
+    amdhv::apic::reset(s);
+    s.mask = 0;
+    s.irq_base = 0x20;
+    s.service = (1u << 5);
+    s.request = (1u << 2) | (1u << 5);
+    CHECK(amdhv::apic::atpicPending(s) == 0x22);          /* IRQ2 preempts IRQ5 */
+
+    s.request = (1u << 7) | (1u << 5);
+    CHECK(amdhv::apic::atpicPending(s) == 0);             /* IRQ7 blocked by IRQ5 */
+}
+
+void testIcrDeliveryDecode()
+{
+    /* INIT (DM=5) to physical destination APIC ID 1. */
+    amdhv::apic::IcrDelivery d = amdhv::apic::decodeIcrDelivery((5u << 8), (1u << 24), 0);
+    CHECK(d.valid && !d.isSipi);
+    CHECK(d.bitmap == (1ull << 1));
+
+    /* SIPI (DM=6) uses vector as startup RIP, not as bitmap. */
+    d = amdhv::apic::decodeIcrDelivery((6u << 8) | 0x08u, (2u << 24), 0);
+    CHECK(d.valid && d.isSipi);
+    CHECK(d.bitmap == (1ull << 2));
+    CHECK(d.rip == (0x08ull << 12));
+
+    /* Reserved DM=3 must not be treated as INIT. */
+    d = amdhv::apic::decodeIcrDelivery((3u << 8), (1u << 24), 0);
+    CHECK(!d.valid);
+
+    /* Physical broadcast destination 0xFF. */
+    d = amdhv::apic::decodeIcrDelivery((5u << 8), (0xFFu << 24), 0);
+    CHECK(d.valid && d.bitmap == ~0ull);
+
+    /* Shorthand: self / all / all-excluding-self (destination field ignored). */
+    d = amdhv::apic::decodeIcrDelivery((5u << 8) | (1u << 18), (9u << 24), 3);
+    CHECK(d.valid && d.bitmap == (1ull << 3));
+    d = amdhv::apic::decodeIcrDelivery((5u << 8) | (2u << 18), (9u << 24), 3);
+    CHECK(d.valid && d.bitmap == ~0ull);
+    d = amdhv::apic::decodeIcrDelivery((5u << 8) | (3u << 18), (9u << 24), 3);
+    CHECK(d.valid && d.bitmap == (~0ull ^ (1ull << 3)));
+
+    /* Logical destination mode (shorthand 0, bit 11 set) is not resolved: no wrong target. */
+    d = amdhv::apic::decodeIcrDelivery((5u << 8) | (1u << 11), (1u << 24), 0);
+    CHECK(!d.valid);
+
+    /* Out-of-range APIC ID is safely ignored (no UB/shift). */
+    d = amdhv::apic::decodeIcrDelivery((5u << 8), (80u << 24), 0);
+    CHECK(d.valid && d.bitmap == 0);
 }
 
 void testLapicRegisters()
@@ -304,6 +354,7 @@ int main()
     testLayouts();
     testApicWireDecode();
     testApicMsiDecode();
+    testIcrDeliveryDecode();
     if (fails) {
         printf("apic_test: %d failure(s)\n", fails);
         return 1;

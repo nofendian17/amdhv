@@ -224,7 +224,7 @@ inline void writeReg(LapicState &s, uint32_t off, uint32_t value)
     else if (off >= 0x100 && off < 0x180) { /* ISR is read-only */ }
     else if (off >= 0x180 && off < 0x200) { /* TMR is read-only */ }
     else if (off >= 0x200 && off < 0x280) { /* IRR is read-only */ }
-    else if (off == 0x280) s.esr = value;                    /* software write used to update ESR */
+    else if (off == 0x280) { /* ESR write triggers update; value is not stored as ESR */ }
     else if (off == 0x300) s.icr[0] = value;
     else if (off == 0x310) s.icr[1] = value;
     else if (off >= 0x320 && off <= 0x370 && ((off - 0x320) & 0xF) == 0) s.lvt[(off - 0x320) >> 4] = value;
@@ -257,6 +257,42 @@ inline bool decodeState(LapicState &s, const void *kernelExt)
     return true;
 }
 
+struct IcrDelivery {
+    bool     valid;    /* INIT or SIPI decoded */
+    bool     isSipi;
+    uint64_t bitmap;   /* target vCPU bitmap */
+    uint64_t rip;      /* SIPI startup RIP (vector << 12) */
+};
+
+/* Decode INIT/SIPI delivery from xAPIC ICR write. Only physical destination mode is resolved for
+ * shorthand==0; logical destination mode is left undecoded to avoid wrong targeting. */
+static inline IcrDelivery decodeIcrDelivery(uint32_t icrLow, uint32_t icrHigh, uint8_t selfApicId)
+{
+    IcrDelivery d = { false, false, 0, 0 };
+    const unsigned dm = (icrLow >> 8) & 7u;         /* 101b=INIT, 110b=SIPI */
+    if (dm != 5 && dm != 6)
+        return d;
+    const unsigned shorthand = (icrLow >> 18) & 3u; /* 0=none 1=self 2=all 3=all-excl-self */
+    const bool logical = (icrLow & (1u << 11)) != 0;
+    if (shorthand == 0 && logical)
+        return d; /* logical destination not resolved */
+    const unsigned dest = (unsigned)((icrHigh >> 24) & 0xFFu);
+    const unsigned self = (unsigned)(selfApicId & 0x3Fu);
+    uint64_t bitmap = 0;
+    switch (shorthand) {
+    case 0: bitmap = (dest == 0xFFu) ? ~0ull : ((dest < 64) ? (1ull << dest) : 0); break;
+    case 1: bitmap = (self < 64) ? (1ull << self) : 0; break;
+    case 2: bitmap = ~0ull; break;
+    case 3: bitmap = ~(1ull << self); break;
+    }
+    d.valid = true;
+    d.isSipi = (dm == 6);
+    d.bitmap = bitmap;
+    if (d.isSipi)
+        d.rip = (uint64_t)(icrLow & 0xFFu) << 12;
+    return d;
+}
+
 inline unsigned lowestBit8(uint8_t v)
 {
     for (unsigned i = 0; i < 8; i++)
@@ -266,13 +302,22 @@ inline unsigned lowestBit8(uint8_t v)
 }
 
 /** Highest-priority (lowest-numbered) unmasked 8259A request, translated to an interrupt vector
- * via ICW2's base. IRR bits stay latched in s.request even while masked; IMR only gates delivery. */
+ * via ICW2's base. IRR bits stay latched in s.request even while masked; IMR only gates delivery.
+ * Fixed priority: an in-service IRQ blocks lower/equal-priority requests but allows higher-priority
+ * (lower-numbered) preemption. */
 inline unsigned atpicPending(const AtpicState &s)
 {
-    const uint8_t pending = s.request & ~s.mask & ~s.service;
+    const uint8_t pending = s.request & ~s.mask;
     if (!pending)
         return 0;
-    return (unsigned)s.irq_base + lowestBit8(pending);
+    uint8_t allowed = pending;
+    if (s.service) {
+        const unsigned inService = lowestBit8(s.service); /* highest-priority in-service IRQ */
+        allowed = (uint8_t)(pending & ((1u << inService) - 1u));
+    }
+    if (!allowed)
+        return 0;
+    return (unsigned)s.irq_base + lowestBit8(allowed);
 }
 
 /** I/O APIC redirect-table access through the IOREGSEL/IOWIN pair. */

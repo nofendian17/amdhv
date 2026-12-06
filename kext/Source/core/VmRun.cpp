@@ -533,23 +533,13 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                             if (op.isWrite) {
                                 const uint32_t val = (uint32_t)*reg;
                                 if (offL == 0x300) {          /* ICR: INIT/SIPI are published to the client */
-                                    const uint32_t icrLow = (uint32_t)val;
-                                    const unsigned dm = (icrLow >> 8) & 7u;         /* 101b=INIT, 110b=SIPI */
-                                    if (dm == 5 || dm == 6) {
-                                        const unsigned shorthand = (icrLow >> 18) & 3u; /* 0=none 1=self 2=all 3=all-excl-self */
-                                        const unsigned dest = (unsigned)((fApicLapic->icr[1] >> 24) & 0xFFu);
-                                        const unsigned self = (unsigned)(fApicLapic->apic_id & 0x3Fu);
-                                        uint64_t bitmap = 0;
-                                        switch (shorthand) {
-                                        case 0: bitmap = (dest == 0xFFu) ? ~0ull : ((dest < 64) ? (1ull << dest) : 0); break; /* physical dest / broadcast */
-                                        case 1: bitmap = (self < 64) ? (1ull << self) : 0; break;
-                                        case 2: bitmap = ~0ull; break;
-                                        case 3: bitmap = ~(1ull << self); break;
-                                        }
-                                        xi.code = dm == 5 ? AMDHV_EXITINFO_INIT_AP : AMDHV_EXITINFO_STARTUP_AP;
-                                        xi.bitmap = bitmap;
-                                        if (dm == 6)
-                                            xi.rip = (uint64_t)(icrLow & 0xFFu) << 12; /* SIPI vector -> startup RIP */
+                                    const amdhv::apic::IcrDelivery d = amdhv::apic::decodeIcrDelivery(
+                                        (uint32_t)val, fApicLapic->icr[1], (uint8_t)fApicLapic->apic_id);
+                                    if (d.valid) {
+                                        xi.code = d.isSipi ? AMDHV_EXITINFO_STARTUP_AP : AMDHV_EXITINFO_INIT_AP;
+                                        xi.bitmap = d.bitmap;
+                                        if (d.isSipi)
+                                            xi.rip = d.rip;
                                     }
                                 } else if (offL == 0xB0) {    /* EOI: vector of the interrupt retired */
                                     xi.code = AMDHV_EXITINFO_IOAPIC_EOI;
