@@ -57,7 +57,7 @@ both states in CI terms: the full probe runs with the default VM, `--apic*` runs
 ## 3. Staged rollout
 
 The steps are version-agnostic. Let `<tag>` be the release tag you are shipping; the current tree is
-`v0.6.0`.
+`v0.6.2`.
 
 1. **Merge and tag.** Merge the release PR into `main`, confirm `git describe --tags --abbrev=0`
    shows the intended `v*` tag, and check that `CHANGELOG.md` has a matching section. The kext

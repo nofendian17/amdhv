@@ -5,6 +5,20 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.6.2] — 2026-12-06
+
+### Fixed
+
+- **APIC MMIO INIT/SIPI ICR decode:** delivery mode 5 is treated as INIT and 6 as SIPI (not 3 as INIT). Destination is derived from ICR high/shorthand/self/broadcast instead of the ICR low vector byte; SIPI vector is used only for startup RIP.
+- **LAPIC register semantics:** EOI (0x0B0) no longer reads back as ESR; ESR is mapped at 0x280. Writes to read-only APR/ISR/TMR/IRR are ignored while EOI write behavior is preserved.
+- **8259A PIC priority/latch:** pending IRQ selection uses the lowest-numbered IRQ (fixed priority). A masked IRQ assert latches IRR; IMR continues to gate delivery.
+- **INIT/SIPI logical-destination handling:** unresolved logical-destination INIT/SIPI is surfaced and not consumed as a normal MMIO write (falls through instead of publishing a wrong target). ESR write-update behavior is modeled.
+- **Self-test status:** `sSelfTest()` returns `kIOReturnNotReady` when `runSelfTest()` fails while still returning ok/total counts.
+
+### Tests
+
+- Extended `tests/apic_test.cpp` with regressions for PIC priority/masked-latch state and LAPIC EOI/ESR offset + read-only register writes (`make test`: 23/23).
+
 ## [0.6.1] — 2026-12-06
 
 ### Fixed
