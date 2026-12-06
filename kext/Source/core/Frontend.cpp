@@ -855,7 +855,17 @@ kern_return_t managedOn(HvVcpu *v, unsigned idx)
     IOReturn rc = v->cpu->msrOp(AMDHV_MSR_NATIVE_ENABLE, msr, 0, &val);
     if (rc != kIOReturnSuccess)
         return hvFromIo(rc);
-    v->cpu->msrOp(AMDHV_MSR_READ, msr, 0, &val);
+    rc = v->cpu->msrOp(AMDHV_MSR_READ, msr, 0, &val);
+    if (rc != kIOReturnSuccess) {
+        /* The MSR is native now but its value was not captured: undo the enable instead of
+         * publishing a managed entry built on an unread (zeroed) value. */
+        uint64_t unused = 0;
+        IOReturn rb = v->cpu->msrOp(AMDHV_MSR_NATIVE_DISABLE, msr, 0, &unused);
+        if (rb != kIOReturnSuccess)
+            AMDHV_WARN("hv front end: managed MSR index %u (0x%x): read failed (0x%x) and native disable rollback failed (0x%x)",
+                       idx, msr, (unsigned)rc, (unsigned)rb);
+        return hvFromIo(rc);
+    }
     unsigned pos = v->nManaged++;
     v->managedIdx[pos] = (uint8_t)idx;
     __builtin_memcpy(v->msrPage + pos * 16, &msr, 4);
