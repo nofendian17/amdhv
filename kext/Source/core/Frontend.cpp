@@ -750,18 +750,27 @@ kern_return_t tSyncSpecial(void *target, uint64_t arg)
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
-    uint64_t val = 0;
+    /* Stage the reads and commit only after all of them succeed: reporting synced with a failed
+     * read (and a zero in the page) would keep the client from ever retrying the sync. */
+    uint64_t dr[4] = { 0, 0, 0, 0 };
     for (unsigned n = 0; n < 4; n++) {
-        val = 0;
-        v->cpu->vmcsRead(0xF010 + 2 * n, &val);
-        *gprWord(v, R_DR0 + n) = val;
+        IOReturn rc = v->cpu->vmcsRead(0xF010 + 2 * n, &dr[n]);
+        if (rc != kIOReturnSuccess)
+            return hvFromIo(rc);
     }
+    uint64_t val = 0;
+    IOReturn rc = v->cpu->vmcsRead(0xF002, &val);
+    if (rc != kIOReturnSuccess)
+        return hvFromIo(rc);
+    const uint64_t dr6 = val;
     val = 0;
-    v->cpu->vmcsRead(0xF002, &val);
-    *gprWord(v, R_DR6) = val;
-    *gprWord(v, R_DR4) = val;
-    val = 0;
-    v->cpu->vmcsRead(0x681a, &val);
+    rc = v->cpu->vmcsRead(0x681a, &val);
+    if (rc != kIOReturnSuccess)
+        return hvFromIo(rc);
+    for (unsigned n = 0; n < 4; n++)
+        *gprWord(v, R_DR0 + n) = dr[n];
+    *gprWord(v, R_DR6) = dr6;
+    *gprWord(v, R_DR4) = dr6;
     *gprWord(v, R_DR5) = val;
     v->ro[kRoSynced] |= 1;
     return kHvOk;
