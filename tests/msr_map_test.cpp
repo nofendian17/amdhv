@@ -1,7 +1,9 @@
 /* msr_map_test.cpp - host tests for kext/Source/svm/MsrMap.hpp. */
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "../kext/Source/svm/HvMsrs.hpp"
 #include "../kext/Source/svm/MsrMap.hpp"
 
 using namespace amdhv::msr;
@@ -116,6 +118,21 @@ int main()
             if (!((map[b] >> k) & 1))
                 cleared++;
     CHECK(cleared == 2 * (sizeof(all) / sizeof(all[0])));
+
+    /* Width check for the 64-bit managed-MSR trap argument (HvMsrs.hpp). managedOn() rejects
+     * out-of-range indices afterwards; this only stops a wide argument from being truncated
+     * onto a valid one (0x100000001 -> index 1). */
+    unsigned idx = 999;
+    CHECK(amdhv::hv::managedMsrIndex(0, &idx) && idx == 0);
+    CHECK(amdhv::hv::managedMsrIndex(1, &idx) && idx == 1);
+    CHECK(amdhv::hv::managedMsrIndex(143, &idx) && idx == 143);
+    CHECK(amdhv::hv::managedMsrIndex(150, &idx) && idx == 150);
+    CHECK(amdhv::hv::managedMsrIndex(0xFFFFFFFFull, &idx) && idx == 0xFFFFFFFFu);
+    idx = 77;
+    CHECK(!amdhv::hv::managedMsrIndex(0x100000000ull, &idx) && idx == 77);
+    CHECK(!amdhv::hv::managedMsrIndex(0x100000001ull, &idx) && idx == 77);
+    CHECK(!amdhv::hv::managedMsrIndex(~0ull, &idx) && idx == 77);
+    CHECK(!amdhv::hv::managedMsrIndex(1, nullptr));
 
     if (fails) { printf("msr_map_test: %d FAILED\n", fails); return 1; }
     printf("msr_map_test: OK\n");

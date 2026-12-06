@@ -533,6 +533,13 @@ bool longSegment(void *, uint64_t, uint64_t *pa, uint64_t *len)
     return true;
 }
 
+bool wideSegment(void *, uint64_t, uint64_t *pa, uint64_t *len)
+{
+    *pa  = 1ull << 52;                  /* outside the physical-address mask the leaves can express */
+    *len = 4096;
+    return true;
+}
+
 void testDefensivePaths()
 {
     Fake f;
@@ -552,6 +559,24 @@ void testDefensivePaths()
         CHECK(mapped == 4096);                  /* the 1 MiB segment was clamped to the 4 KiB range */
         CHECK(t.unmap(0x200000) == OWN1);
         CHECK(t.mappedPages() == 0);
+
+        /* mapRange validates its own arguments before touching *mapped or the tables: a null
+         * out-pointer or callback is BAD_ARG (used to dereference and crash), and a range that
+         * crosses kGpaLimit is refused whole instead of mapping page by page until map() balks. */
+        uint64_t m2 = 123;
+        CHECK(t.mapRange(0x300000, 4096, PERM_R, OWN1, longSegment, nullptr, nullptr) == BAD_ARG);
+        CHECK(t.mapRange(0x300000, 4096, PERM_R, OWN1, nullptr, nullptr, &m2) == BAD_ARG && m2 == 0);
+        CHECK(t.mapRange(0x300000, 4096, PERM_R, nullptr, longSegment, nullptr, &m2) == BAD_ARG && m2 == 0);
+        CHECK(t.mapRange(0x300000, 4096, 1u << 9, OWN1, longSegment, nullptr, &m2) == BAD_ARG && m2 == 0);
+        CHECK(!t.isMapped(0x300000));
+        CHECK(t.mapRange(kGpaLimit, 4096, PERM_R, OWN1, longSegment, nullptr, &m2) == BAD_ARG && m2 == 0);
+        CHECK(t.mapRange(kGpaLimit - 4096, 8192, PERM_R, OWN1, longSegment, nullptr, &m2) == BAD_ARG && m2 == 0);
+        CHECK(!t.isMapped(kGpaLimit - 4096));   /* nothing mapped on the way to the refusal */
+        CHECK(t.mapRange(0x100000, kGpaLimit, PERM_R, OWN1, longSegment, nullptr, &m2) == BAD_ARG && m2 == 0);
+        CHECK(t.mapRange(0x300000, 4096, PERM_R, OWN1, wideSegment, nullptr, &m2) == BAD_SEGMENT && m2 == 0);
+        /* A range ending exactly at the limit is in bounds. */
+        CHECK(t.mapRange(kGpaLimit - 4096, 4096, PERM_R, OWN1, longSegment, nullptr, &m2) == OK && m2 == 4096);
+        CHECK(t.unmap(kGpaLimit - 4096) == OWN1);
     }
     CHECK(f.pagesLive == 0 && f.memLive == 0);
 

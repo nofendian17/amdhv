@@ -219,14 +219,24 @@ public:
     Status mapRange(uint64_t gpa, uint64_t size, uint32_t perm, void *owner, SegmentFn segment, void *ctx,
                     uint64_t *mapped)
     {
+        /* Validate before dereferencing anything: a null `mapped` or `segment` used to crash here,
+         * and a range past kGpaLimit mapped pages until map() refused one, leaving a partial range
+         * the caller did not expect from a BAD_ARG return. `size > kGpaLimit - gpa` (after the
+         * gpa check) also keeps gpa + size from wrapping. */
+        if (!mapped)
+            return BAD_ARG;
         *mapped = 0;
-        if ((gpa & 0xFFF) || (size & 0xFFF) || size == 0)
+        if (!segment || !owner)
+            return BAD_ARG;
+        if (!normalizePerm(&perm))
+            return BAD_ARG;
+        if ((gpa & 0xFFF) || (size & 0xFFF) || size == 0 || gpa >= kGpaLimit || size > kGpaLimit - gpa)
             return BAD_ARG;
         if (nextMapped(gpa, gpa + size) != gpa + size)
             return BUSY;
         while (*mapped < size) {
             uint64_t pa = 0, len = 0;
-            if (!segment(ctx, *mapped, &pa, &len) || (pa & 0xFFF))
+            if (!segment(ctx, *mapped, &pa, &len) || (pa & 0xFFF) || (pa & ~E_ADDR_MASK))
                 return BAD_SEGMENT;
             if (len > size - *mapped)
                 len = size - *mapped;

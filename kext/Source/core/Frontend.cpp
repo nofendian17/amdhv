@@ -750,18 +750,27 @@ kern_return_t tSyncSpecial(void *target, uint64_t arg)
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
-    uint64_t val = 0;
+    /* Stage the reads and commit only after all of them succeed: reporting synced with a failed
+     * read (and a zero in the page) would keep the client from ever retrying the sync. */
+    uint64_t dr[4] = { 0, 0, 0, 0 };
     for (unsigned n = 0; n < 4; n++) {
-        val = 0;
-        v->cpu->vmcsRead(0xF010 + 2 * n, &val);
-        *gprWord(v, R_DR0 + n) = val;
+        IOReturn rc = v->cpu->vmcsRead(0xF010 + 2 * n, &dr[n]);
+        if (rc != kIOReturnSuccess)
+            return hvFromIo(rc);
     }
+    uint64_t val = 0;
+    IOReturn rc = v->cpu->vmcsRead(0xF002, &val);
+    if (rc != kIOReturnSuccess)
+        return hvFromIo(rc);
+    const uint64_t dr6 = val;
     val = 0;
-    v->cpu->vmcsRead(0xF002, &val);
-    *gprWord(v, R_DR6) = val;
-    *gprWord(v, R_DR4) = val;
-    val = 0;
-    v->cpu->vmcsRead(0x681a, &val);
+    rc = v->cpu->vmcsRead(0x681a, &val);
+    if (rc != kIOReturnSuccess)
+        return hvFromIo(rc);
+    for (unsigned n = 0; n < 4; n++)
+        *gprWord(v, R_DR0 + n) = dr[n];
+    *gprWord(v, R_DR6) = dr6;
+    *gprWord(v, R_DR4) = dr6;
     *gprWord(v, R_DR5) = val;
     v->ro[kRoSynced] |= 1;
     return kHvOk;
@@ -855,7 +864,17 @@ kern_return_t managedOn(HvVcpu *v, unsigned idx)
     IOReturn rc = v->cpu->msrOp(AMDHV_MSR_NATIVE_ENABLE, msr, 0, &val);
     if (rc != kIOReturnSuccess)
         return hvFromIo(rc);
-    v->cpu->msrOp(AMDHV_MSR_READ, msr, 0, &val);
+    rc = v->cpu->msrOp(AMDHV_MSR_READ, msr, 0, &val);
+    if (rc != kIOReturnSuccess) {
+        /* The MSR is native now but its value was not captured: undo the enable instead of
+         * publishing a managed entry built on an unread (zeroed) value. */
+        uint64_t unused = 0;
+        IOReturn rb = v->cpu->msrOp(AMDHV_MSR_NATIVE_DISABLE, msr, 0, &unused);
+        if (rb != kIOReturnSuccess)
+            AMDHV_WARN("hv front end: managed MSR index %u (0x%x): read failed (0x%x) and native disable rollback failed (0x%x)",
+                       idx, msr, (unsigned)rc, (unsigned)rb);
+        return hvFromIo(rc);
+    }
     unsigned pos = v->nManaged++;
     v->managedIdx[pos] = (uint8_t)idx;
     __builtin_memcpy(v->msrPage + pos * 16, &msr, 4);
@@ -911,7 +930,12 @@ kern_return_t tEnableManaged(void *target, uint64_t idx)
 {
     note(HV_THREAD_TRAP, 3, idx);
     HvVcpu *v = static_cast<HvVcpu *>(target);
-    return v ? managedOn(v, (unsigned)idx) : kHvNoDev;
+    if (!v)
+        return kHvNoDev;
+    unsigned msrIdx = 0;
+    if (!amdhv::hv::managedMsrIndex(idx, &msrIdx))
+        return kHvBadArg;
+    return managedOn(v, msrIdx);
 }
 
 /**
@@ -926,17 +950,24 @@ kern_return_t tDisableManaged(void *target, uint64_t idx)
 {
     note(HV_THREAD_TRAP, 4, idx);
     HvVcpu *v = static_cast<HvVcpu *>(target);
-    return v ? managedOff(v, (unsigned)idx) : kHvNoDev;
+    if (!v)
+        return kHvNoDev;
+    unsigned msrIdx = 0;
+    if (!amdhv::hv::managedMsrIndex(idx, &msrIdx))
+        return kHvBadArg;
+    return managedOff(v, msrIdx);
 }
 
-/** arg = (access << 32) | cache index; any access means "the guest uses it without exits". */
+/** arg = (access << 32) | cache index; any access means "the guest uses it without exits". The
+ * index is the low word by design: take it explicitly instead of truncating the whole argument. */
 kern_return_t tSetMsrAccess(void *target, uint64_t arg)
 {
     note(HV_THREAD_TRAP, 10, arg);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
-    return (arg >> 32) ? managedOn(v, (unsigned)arg) : managedOff(v, (unsigned)arg);
+    const unsigned idx = (unsigned)(arg & 0xFFFFFFFFull);
+    return (arg >> 32) ? managedOn(v, idx) : managedOff(v, idx);
 }
 
 void foldHostTscLossIntoClockLocked(HvVm *vm)
