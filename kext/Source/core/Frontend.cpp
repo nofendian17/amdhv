@@ -1659,7 +1659,7 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
     IOLockLock(vm->lock);
     auto fail = [&]() -> kern_return_t { IOLockUnlock(vm->lock); vmUnpin(vm); return kHvError; };
     switch (op) {
-    case 0x74: if (irq < 8 && !(pic.mask & (1u << irq))) pic.request |= 1u << irq; break;
+    case 0x74: if (irq < 8) pic.request |= 1u << irq; break; /* latch IRR even when masked; IMR gates delivery */
     case 0x75: if (irq < 8) pic.request &= ~(1u << irq); break;
     case 0x76: { uint8_t m = pic.mask; if (copyout(&m, (user_addr_t)x.b, 1)) return fail(); break; }
     case 0x77: pic.mask = (uint8_t)(x.a >> 32); break;

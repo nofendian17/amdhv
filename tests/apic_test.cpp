@@ -113,6 +113,36 @@ void testAtpic()
     CHECK(s.service == (1u << 4));
 }
 
+void testAtpicPriorityAndMaskLatch()
+{
+    /* Fixed priority: IRQ0 is highest, IRQ7 lowest (not the highest bit number). */
+    amdhv::apic::AtpicState s;
+    amdhv::apic::reset(s);
+    s.mask = 0;
+    s.irq_base = 0x20;
+    s.request = (1u << 0) | (1u << 7);
+    CHECK(amdhv::apic::atpicPending(s) == 0x20);          /* IRQ0 wins over IRQ7 */
+
+    s.request = (1u << 3) | (1u << 5);
+    CHECK(amdhv::apic::atpicPending(s) == 0x23);          /* IRQ3 wins over IRQ5 */
+
+    /* Mask blocks delivery but does not erase a latched request. */
+    s = {};
+    amdhv::apic::reset(s);
+    s.irq_base = 0x20;
+    s.mask = 0xFF;                                        /* all masked */
+    s.request |= (1u << 4);                               /* IRR latch stays set */
+    CHECK(s.request == (1u << 4));
+    CHECK(amdhv::apic::atpicPending(s) == 0);             /* masked -> not delivered */
+    s.mask &= ~(1u << 4);                                 /* unmask */
+    CHECK(amdhv::apic::atpicPending(s) == 0x24);          /* latched request now delivered */
+
+    /* A request already in service is not reported as pending again. */
+    s.request = (1u << 4);
+    s.service = (1u << 4);
+    CHECK(amdhv::apic::atpicPending(s) == 0);
+}
+
 void testLapicRegisters()
 {
     amdhv::apic::LapicState s;
@@ -142,6 +172,38 @@ void testLapicRegisters()
     CHECK(amdhv::apic::readReg(copy, 0x080) == 0x50);
     ext[0] = 0;                                   /* wrong version must be refused */
     CHECK(!amdhv::apic::decodeState(copy, ext));
+}
+
+void testLapicReadOnlyRegs()
+{
+    amdhv::apic::LapicState s;
+    amdhv::apic::reset(s);
+
+    /* ESR lives at 0x280. EOI is write-only at 0x0B0 (a read must not alias ESR). */
+    s.esr = 0x1234;
+    CHECK(amdhv::apic::readReg(s, 0x280) == 0x1234);
+    CHECK(amdhv::apic::readReg(s, 0x0B0) == 0);
+
+    /* EOI write still clears the highest in-service vector. */
+    amdhv::apic::setIrr(s, 0x61);
+    CHECK(amdhv::apic::takeInterrupt(s) == 0x61);
+    amdhv::apic::writeReg(s, 0x0B0, 0);
+    CHECK(amdhv::apic::highestIsrVector(s) == 0);
+    CHECK(amdhv::apic::readReg(s, 0x280) == 0x1234);     /* EOI did not clobber ESR */
+
+    /* APR/ISR/TMR/IRR are read-only. */
+    s.apr = 0x11;
+    s.isr[1] = 0x22;
+    s.tmr[2] = 0x33;
+    s.irr[3] = 0x44;
+    amdhv::apic::writeReg(s, 0x090, 0xdeadbeefu);
+    amdhv::apic::writeReg(s, 0x110, 0xdeadbeefu);
+    amdhv::apic::writeReg(s, 0x180 + 0x20, 0xdeadbeefu);
+    amdhv::apic::writeReg(s, 0x200 + 0x30, 0xdeadbeefu);
+    CHECK(s.apr == 0x11);
+    CHECK(s.isr[1] == 0x22);
+    CHECK(s.tmr[2] == 0x33);
+    CHECK(s.irr[3] == 0x44);
 }
 
 void testLayouts()
@@ -236,7 +298,9 @@ int main()
     testLapicBounds();
     testIoApic();
     testAtpic();
+    testAtpicPriorityAndMaskLatch();
     testLapicRegisters();
+    testLapicReadOnlyRegs();
     testLayouts();
     testApicWireDecode();
     testApicMsiDecode();
