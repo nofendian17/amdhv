@@ -113,6 +113,88 @@ void testAtpic()
     CHECK(s.service == (1u << 4));
 }
 
+void testAtpicPriorityAndMaskLatch()
+{
+    /* Fixed priority: IRQ0 is highest, IRQ7 lowest (not the highest bit number). */
+    amdhv::apic::AtpicState s;
+    amdhv::apic::reset(s);
+    s.mask = 0;
+    s.irq_base = 0x20;
+    s.request = (1u << 0) | (1u << 7);
+    CHECK(amdhv::apic::atpicPending(s) == 0x20);          /* IRQ0 wins over IRQ7 */
+
+    s.request = (1u << 3) | (1u << 5);
+    CHECK(amdhv::apic::atpicPending(s) == 0x23);          /* IRQ3 wins over IRQ5 */
+
+    /* Mask blocks delivery but does not erase a latched request. */
+    s = {};
+    amdhv::apic::reset(s);
+    s.irq_base = 0x20;
+    s.mask = 0xFF;                                        /* all masked */
+    s.request |= (1u << 4);                               /* IRR latch stays set */
+    CHECK(s.request == (1u << 4));
+    CHECK(amdhv::apic::atpicPending(s) == 0);             /* masked -> not delivered */
+    s.mask &= ~(1u << 4);                                 /* unmask */
+    CHECK(amdhv::apic::atpicPending(s) == 0x24);          /* latched request now delivered */
+
+    /* A request already in service is not reported as pending again. */
+    s.request = (1u << 4);
+    s.service = (1u << 4);
+    CHECK(amdhv::apic::atpicPending(s) == 0);
+
+    /* Higher-priority IRQ can preempt; lower-priority cannot. */
+    s = {};
+    amdhv::apic::reset(s);
+    s.mask = 0;
+    s.irq_base = 0x20;
+    s.service = (1u << 5);
+    s.request = (1u << 2) | (1u << 5);
+    CHECK(amdhv::apic::atpicPending(s) == 0x22);          /* IRQ2 preempts IRQ5 */
+
+    s.request = (1u << 7) | (1u << 5);
+    CHECK(amdhv::apic::atpicPending(s) == 0);             /* IRQ7 blocked by IRQ5 */
+}
+
+void testIcrDeliveryDecode()
+{
+    /* INIT (DM=5) to physical destination APIC ID 1. */
+    amdhv::apic::IcrDelivery d = amdhv::apic::decodeIcrDelivery((5u << 8), (1u << 24), 0);
+    CHECK(d.isInitSipi && d.valid && !d.isSipi);
+    CHECK(d.bitmap == (1ull << 1));
+
+    /* SIPI (DM=6) uses vector as startup RIP, not as bitmap. */
+    d = amdhv::apic::decodeIcrDelivery((6u << 8) | 0x08u, (2u << 24), 0);
+    CHECK(d.isInitSipi && d.valid && d.isSipi);
+    CHECK(d.bitmap == (1ull << 2));
+    CHECK(d.rip == (0x08ull << 12));
+
+    /* Reserved DM=3 must not be treated as INIT. */
+    d = amdhv::apic::decodeIcrDelivery((3u << 8), (1u << 24), 0);
+    CHECK(!d.isInitSipi && !d.valid);
+
+    /* Physical broadcast destination 0xFF. */
+    d = amdhv::apic::decodeIcrDelivery((5u << 8), (0xFFu << 24), 0);
+    CHECK(d.valid && d.bitmap == ~0ull);
+
+    /* Shorthand: self / all / all-excluding-self (destination field ignored). */
+    d = amdhv::apic::decodeIcrDelivery((5u << 8) | (1u << 18), (9u << 24), 3);
+    CHECK(d.valid && d.bitmap == (1ull << 3));
+    d = amdhv::apic::decodeIcrDelivery((5u << 8) | (2u << 18), (9u << 24), 3);
+    CHECK(d.valid && d.bitmap == ~0ull);
+    d = amdhv::apic::decodeIcrDelivery((5u << 8) | (3u << 18), (9u << 24), 3);
+    CHECK(d.valid && d.bitmap == (~0ull ^ (1ull << 3)));
+
+    /* Logical destination mode (shorthand 0, bit 11 set): unresolved INIT/SIPI, no wrong target.
+     * Caller must not silently deliver it; VmRun leaves the MMIO unserved so it surfaces as an
+     * NPF/MMIO exit (there is no APIC_ACCESS_WRITE ABI code). */
+    d = amdhv::apic::decodeIcrDelivery((5u << 8) | (1u << 11), (1u << 24), 0);
+    CHECK(d.isInitSipi && !d.valid);
+
+    /* Out-of-range APIC ID is safely ignored (no UB/shift). */
+    d = amdhv::apic::decodeIcrDelivery((5u << 8), (80u << 24), 0);
+    CHECK(d.valid && d.bitmap == 0);
+}
+
 void testLapicRegisters()
 {
     amdhv::apic::LapicState s;
@@ -142,6 +224,48 @@ void testLapicRegisters()
     CHECK(amdhv::apic::readReg(copy, 0x080) == 0x50);
     ext[0] = 0;                                   /* wrong version must be refused */
     CHECK(!amdhv::apic::decodeState(copy, ext));
+}
+
+void testLapicReadOnlyRegs()
+{
+    amdhv::apic::LapicState s;
+    amdhv::apic::reset(s);
+
+    /* ESR lives at 0x280. EOI is write-only at 0x0B0 (a read must not alias ESR). */
+    s.esr = 0x1234;
+    CHECK(amdhv::apic::readReg(s, 0x280) == 0x1234);
+    CHECK(amdhv::apic::readReg(s, 0x0B0) == 0);
+
+    /* EOI write still clears the highest in-service vector. */
+    amdhv::apic::setIrr(s, 0x61);
+    CHECK(amdhv::apic::takeInterrupt(s) == 0x61);
+    amdhv::apic::writeReg(s, 0x0B0, 0);
+    CHECK(amdhv::apic::highestIsrVector(s) == 0);
+    CHECK(amdhv::apic::readReg(s, 0x280) == 0x1234);     /* EOI did not clobber ESR */
+
+    /* APR/ISR/TMR/IRR are read-only. */
+    s.apr = 0x11;
+    s.isr[1] = 0x22;
+    s.tmr[2] = 0x33;
+    s.irr[3] = 0x44;
+    amdhv::apic::writeReg(s, 0x090, 0xdeadbeefu);
+    amdhv::apic::writeReg(s, 0x110, 0xdeadbeefu);
+    amdhv::apic::writeReg(s, 0x180 + 0x20, 0xdeadbeefu);
+    amdhv::apic::writeReg(s, 0x200 + 0x30, 0xdeadbeefu);
+    CHECK(s.apr == 0x11);
+    CHECK(s.isr[1] == 0x22);
+    CHECK(s.tmr[2] == 0x33);
+    CHECK(s.irr[3] == 0x44);
+
+    /* ESR write: value is ignored; ESR is updated from esr_pending and pending is cleared. */
+    s.esr = 0x5;
+    s.esr_pending = 0x2;
+    amdhv::apic::writeReg(s, 0x280, 0xdeadbeefu);        /* written value must not become ESR */
+    CHECK(amdhv::apic::readReg(s, 0x280) == 0x2);
+    CHECK(s.esr_pending == 0);
+    /* A second write with no new pending errors clears ESR. */
+    amdhv::apic::writeReg(s, 0x280, 0xffffffffu);
+    CHECK(amdhv::apic::readReg(s, 0x280) == 0);
 }
 
 void testLayouts()
@@ -236,10 +360,13 @@ int main()
     testLapicBounds();
     testIoApic();
     testAtpic();
+    testAtpicPriorityAndMaskLatch();
     testLapicRegisters();
+    testLapicReadOnlyRegs();
     testLayouts();
     testApicWireDecode();
     testApicMsiDecode();
+    testIcrDeliveryDecode();
     if (fails) {
         printf("apic_test: %d failure(s)\n", fails);
         return 1;

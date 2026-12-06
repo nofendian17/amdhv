@@ -533,24 +533,39 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                             if (op.isWrite) {
                                 const uint32_t val = (uint32_t)*reg;
                                 if (offL == 0x300) {          /* ICR: INIT/SIPI are published to the client */
-                                    const unsigned dm = (val >> 8) & 7;
-                                    if (dm == 3 || dm == 6) {
-                                        xi.code = dm == 3 ? AMDHV_EXITINFO_INIT_AP : AMDHV_EXITINFO_STARTUP_AP;
-                                        xi.bitmap = 1ull << (val & 0xFF);
-                                        if (dm == 6)
-                                            xi.rip = (uint64_t)(val & 0xFF) << 12;
+                                    const amdhv::apic::IcrDelivery d = amdhv::apic::decodeIcrDelivery(
+                                        (uint32_t)val, fApicLapic->icr[1], (uint8_t)fApicLapic->apic_id);
+                                    if (d.valid) {
+                                        xi.code = d.isSipi ? AMDHV_EXITINFO_STARTUP_AP : AMDHV_EXITINFO_INIT_AP;
+                                        xi.bitmap = d.bitmap;
+                                        if (d.isSipi)
+                                            xi.rip = d.rip;
+                                        amdhv::apic::writeReg(*fApicLapic, offL, val);
+                                        served = true;
+                                    } else if (d.isInitSipi) {
+                                        /* Unresolved logical-destination INIT/SIPI: do not publish a wrong
+                                         * target and do not silently consume the MMIO. Leave unserved so the
+                                         * access falls through as an NPF/MMIO exit (no APIC_ACCESS_WRITE ABI). */
+                                        served = false;
+                                    } else {
+                                        amdhv::apic::writeReg(*fApicLapic, offL, val);
+                                        served = true;
                                     }
                                 } else if (offL == 0xB0) {    /* EOI: vector of the interrupt retired */
                                     xi.code = AMDHV_EXITINFO_IOAPIC_EOI;
                                     xi.value = amdhv::apic::highestIsrVector(*fApicLapic);
+                                    amdhv::apic::writeReg(*fApicLapic, offL, val);
+                                    served = true;
+                                } else {
+                                    amdhv::apic::writeReg(*fApicLapic, offL, val);
+                                    served = true;
                                 }
-                                amdhv::apic::writeReg(*fApicLapic, offL, val);
                             } else {
                                 xi.code = AMDHV_EXITINFO_APIC_ACCESS_READ;
                                 xi.value = amdhv::apic::readReg(*fApicLapic, offL);
                                 *reg = xi.value;
+                                served = true;
                             }
-                            served = true;
                         } else if (offI == 0 || offI == 0x10) {
                             /* IOREGSEL at +0, IOWIN at +0x10. */
                             if (op.isWrite) {
@@ -574,7 +589,8 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                             served = true;
                         }
                     }
-                    setApicExitInfo(xi);
+                    if (served)
+                        setApicExitInfo(xi);
                     if (served) {
                         if (op.reg == 0)
                             v->save.rax = rax;
