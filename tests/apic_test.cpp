@@ -185,7 +185,8 @@ void testIcrDeliveryDecode()
     CHECK(d.valid && d.bitmap == (~0ull ^ (1ull << 3)));
 
     /* Logical destination mode (shorthand 0, bit 11 set): unresolved INIT/SIPI, no wrong target.
-     * Caller must not silently deliver; it should surface as a normal APIC write. */
+     * Caller must not silently deliver it; VmRun leaves the MMIO unserved so it surfaces as an
+     * NPF/MMIO exit (there is no APIC_ACCESS_WRITE ABI code). */
     d = amdhv::apic::decodeIcrDelivery((5u << 8) | (1u << 11), (1u << 24), 0);
     CHECK(d.isInitSipi && !d.valid);
 

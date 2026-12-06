@@ -545,7 +545,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                                     } else if (d.isInitSipi) {
                                         /* Unresolved logical-destination INIT/SIPI: do not publish a wrong
                                          * target and do not silently consume the MMIO. Leave unserved so the
-                                         * access is not reported as a handled INIT/SIPI delivery. */
+                                         * access falls through as an NPF/MMIO exit (no APIC_ACCESS_WRITE ABI). */
                                         served = false;
                                     } else {
                                         amdhv::apic::writeReg(*fApicLapic, offL, val);
