@@ -10,7 +10,7 @@ It is a simplified rewrite of the RyzenHV project: native mode only, no shim, no
 > **Experimental.** Test on a USB stick with its own OpenCore EFI first. Keep a working EFI **without**
 > this kext. A kernel bug is a panic.
 
-Current tree: **v0.6.2** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
+Current tree: **v0.7.0** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
 
 ## Documentation
 
@@ -30,7 +30,9 @@ The full map is in [docs/README.md](docs/README.md). Short version:
 1. OpenCore loads `AMDHV.kext`. `amdhv_enable_svm=1` enables AMD-V (SVM) on every usable CPU.
 2. `amdhv_hv=1` registers AMDHV's trap tables and callbacks with xnu in place of AppleHV.
 3. Unmodified clients call Hypervisor.framework; the kext maps the Intel-flavoured VMX API onto
-   VMCB/NPT and runs guests with `VMRUN`.
+   VMCB/NPT and runs guests with `VMRUN`. Guest memory registration is lazy, as in AppleHV:
+   `hv_vm_map` records the range without wiring it, and each chunk is pinned and installed on
+   first guest touch, so untouched guest RAM costs the host nothing.
 4. `kern.hv_support` is flipped to `1` so clients that probe it before creating a VM proceed.
 
 Start the client **after** boot. Registration and SVM state are runtime-only; changing the kext
@@ -161,13 +163,15 @@ the two kexts fight over SVM and only one can register as the hypervisor provide
 
 Up to 64 vCPUs per VM, matching Apple's API and the 64 slices the front end reserves (VZ reports 64
 as `maximumAllowedCPUCount` on macOS 15 x86). One VM per process, as in Apple's API; separate
-processes can each run a VM, but several at once are less tested than a single one.
+processes can each run a VM (up to 16 concurrently — the VM registry limit), but several at once
+are less tested than a single one.
 
 ## Limits
 
 - Up to 64 extra address spaces per VM (`hv_vm_space_create`); the 65th returns `HV_NO_RESOURCES`.
-- `hv_vm_map` has no single-map-size or total-memory cap, as in AppleHV; nested page tables use
-  4 KiB leaves only (no 2 MiB or 1 GiB leaves).
+- `hv_vm_map` has no single-map-size or total-memory cap, as in AppleHV, and registration is lazy
+  (chunks are wired on first guest fault, so a VM larger than free RAM can still boot); nested page
+  tables use 4 KiB leaves only (no 2 MiB or 1 GiB leaves).
 - Hosts with more than 64 logical CPUs enable SVM on the first 64 only (`AMDHV_MAX_CPUS`). The kick IPI uses a 64-bit CPU mask, so raising this limit without changing that mechanism would silently drop `hv_vcpu_interrupt` on CPU 64+. A VM is capped at 64 vCPUs by Apple's API (`AMDHV_MAX_VCPUS_PER_VM`).
 - Sleep/wake with a running VM works on the validation host (v0.6.0: a live
   Virtualization.framework guest survives S3 — see [docs/SLEEP_S3.md](docs/SLEEP_S3.md)).
@@ -184,7 +188,10 @@ processes can each run a VM, but several at once are less tested than a single o
   on yours with `hvf-smoke` and `./build/hvf-probe`. Also verified on **macOS 26.7.3 (Tahoe, SDK
   26.5)** with 0.6.0 loaded (2026-12-06): `make test` 23/23, `hvf-smoke` PASS, `amd-info
   selftest` 12/12, and a live guest across a real S3 cycle; the x86
-  Hypervisor.framework surface is unchanged from the 15.x SDK.
+  Hypervisor.framework surface is unchanged from the 15.x SDK. Re-validated again with **v0.7.0**
+  on 2026-12-09: `make test` 23/23, `hvf-smoke` PASS, `--matrix` 79/79, `--idle` PASS,
+  `--apic-inject` 3/3 handlers, a 17 GiB single `hv_vm_map` accepted, and a Kiri/VZ container run
+  end-to-end with all kernel failure counters at 0.
 
 ## Sources
 
