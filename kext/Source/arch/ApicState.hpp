@@ -96,7 +96,8 @@ inline void reset(LapicState &s)
         s.lvt[i] = 0;
     s.icr[0] = s.icr[1] = 0;
     s.apic_gpa = s.apic_controls = s.tsc_deadline = 0;
-    s.apic_id = s.ver = s.tpr = s.apr = s.ldr = s.dfr = s.svr = 0;
+    s.apic_id = s.tpr = s.apr = s.ldr = s.dfr = s.svr = 0;
+    s.ver     = 0x50014;   /* xAPIC version 0x14 (low byte), max LVT entry 5 (bits 23:16) */
     s.esr = s.icr_timer = s.dcr_timer = s.ccr_timer = s.esr_pending = 0;
     s.boot_state = 0;
 }
@@ -239,9 +240,9 @@ inline uint32_t readReg(const LapicState &s, uint32_t off)
     if (off == 0x300) return s.icr[0];
     if (off == 0x310) return s.icr[1];
     if (off >= 0x320 && off <= 0x370 && ((off - 0x320) & 0xF) == 0) return s.lvt[(off - 0x320) >> 4];
-    if (off == 0x380) return s.dcr_timer;                /* divide configuration */
-    if (off == 0x390) return s.icr_timer;                /* timer initial count */
-    if (off == 0x398) return s.ccr_timer;                /* timer current count (stored; no timer runs) */
+    if (off == 0x380) return s.icr_timer;                /* timer initial count */
+    if (off == 0x390) return s.ccr_timer;                /* timer current count (stored; no timer runs) */
+    if (off == 0x3E0) return s.dcr_timer;                /* divide configuration */
     return 0;
 }
 
@@ -282,8 +283,9 @@ inline bool writeReg(LapicState &s, uint32_t off, uint32_t value)
         s.lvt[(off - 0x320) >> 4] = value;
         return true;
     }
-    if (off == 0x380) { s.dcr_timer = value; return true; }
-    if (off == 0x390) { s.icr_timer = value; return true; }
+    if (off == 0x380) { s.icr_timer = value; return true; }
+    if (off == 0x390) return false;                      /* current count is read-only */
+    if (off == 0x3E0) { s.dcr_timer = value; return true; }
     return false;
 }
 
@@ -381,6 +383,13 @@ inline unsigned atpicPending(const AtpicState &s)
     if (!allowed)
         return 0;
     return (unsigned)s.irq_base + lowestBit8(allowed);
+}
+
+/** Consume a latched 8259A request (the line was acknowledged by delivering its vector). */
+inline void atpicClearRequest(AtpicState &s, unsigned irq)
+{
+    if (irq < 8)
+        s.request &= ~(1u << irq);
 }
 
 /** I/O APIC redirect-table access through the IOREGSEL/IOWIN pair. */

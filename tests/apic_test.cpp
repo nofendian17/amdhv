@@ -126,6 +126,12 @@ void testAtpicPriorityAndMaskLatch()
     s.request = (1u << 3) | (1u << 5);
     CHECK(amdhv::apic::atpicPending(s) == 0x23);          /* IRQ3 wins over IRQ5 */
 
+    /* Consuming a delivered request (inject_extint) clears only that line. */
+    amdhv::apic::atpicClearRequest(s, 3);
+    CHECK(amdhv::apic::atpicPending(s) == 0x25);
+    amdhv::apic::atpicClearRequest(s, 99);                /* out of range: ignored */
+    CHECK(amdhv::apic::atpicPending(s) == 0x25);
+
     /* Mask blocks delivery but does not erase a latched request. */
     s = {};
     amdhv::apic::reset(s);
@@ -215,7 +221,9 @@ void testLapicRegisters()
     CHECK(amdhv::apic::readReg(s, 0x777) == 0);
 
     /* ID/LDR/DFR/timer registers and writeReg's applied report (hv_vcpu_apic_write's
-     * no_side_effect output): xAPIC ID writes take bits 31:24 only while SVR bit 8 is clear. */
+     * no_side_effect output): xAPIC ID writes take bits 31:24 only while SVR bit 8 is clear.
+     * Timer offsets per SDM: 0x380 initial count, 0x390 current (read-only), 0x3E0 divide. */
+    CHECK(amdhv::apic::readReg(s, 0x030) == 0x50014u);   /* version 0x14, max LVT entry 5 */
     s.apic_id = 3;
     CHECK(amdhv::apic::readReg(s, 0x020) == (3u << 24));
     CHECK(amdhv::apic::writeReg(s, 0x020, 0x07000000u));
@@ -224,10 +232,11 @@ void testLapicRegisters()
     CHECK(amdhv::apic::readReg(s, 0x0D0) == 0x12345678u);
     CHECK(amdhv::apic::writeReg(s, 0x0E0, 0x80000000u));
     CHECK(amdhv::apic::readReg(s, 0x0E0) == 0x80000000u);
-    CHECK(amdhv::apic::writeReg(s, 0x380, 0xB));
-    CHECK(amdhv::apic::readReg(s, 0x380) == 0xB);
-    CHECK(amdhv::apic::writeReg(s, 0x390, 0x1000u));
-    CHECK(amdhv::apic::readReg(s, 0x390) == 0x1000u);
+    CHECK(amdhv::apic::writeReg(s, 0x380, 0x1000u));    /* timer initial count */
+    CHECK(amdhv::apic::readReg(s, 0x380) == 0x1000u);
+    CHECK(amdhv::apic::writeReg(s, 0x3E0, 0xB));        /* divide configuration */
+    CHECK(amdhv::apic::readReg(s, 0x3E0) == 0xB);
+    CHECK(!amdhv::apic::writeReg(s, 0x390, 1));         /* timer current count is read-only */
     CHECK(!amdhv::apic::writeReg(s, 0x090, 1));      /* APR read-only */
     CHECK(!amdhv::apic::writeReg(s, 0x210, 1));      /* IRR read-only */
     CHECK(!amdhv::apic::writeReg(s, 0x777, 1));      /* unknown offset */
