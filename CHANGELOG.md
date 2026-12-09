@@ -5,7 +5,7 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
-## [Unreleased]
+## [0.7.0] — 2026-12-09
 
 ### Added
 
@@ -36,6 +36,9 @@ made with `git archive`, which have no tag metadata.
   from `exitIntInfo` when delivery itself faulted) before the guest retries the access.
 - Logical-destination bitmap uses each LAPIC's APIC ID as the bit position, not the internal
   slot index (the two allocators can diverge under concurrent vCPU creation).
+- LAPIC version register resets to `0x50014` (was 0) and timer register offsets corrected per SDM
+  (0x380 initial count, 0x390 current read-only, 0x3E0 divide); `inject_extint` consumes the
+  delivered 8259A request line instead of redelivering it on every call.
 
 ## [0.6.2] — 2026-12-06
 
