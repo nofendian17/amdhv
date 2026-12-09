@@ -1823,11 +1823,15 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
         return kHvOk;
     case 0x00:                                       /* inject_extint: no vector in the encoding */
         if (v->vm->apicAccel) {
-            unsigned vector = amdhv::apic::atpicPending(v->vm->atpic[0]);
-            if (!vector)
-                vector = amdhv::apic::atpicPending(v->vm->atpic[1]);
-            if (vector)
+            for (unsigned p = 0; p < 2; p++) {
+                amdhv::apic::AtpicState &pic = v->vm->atpic[p];
+                const unsigned vector        = amdhv::apic::atpicPending(pic);
+                if (!vector)
+                    continue;
                 amdhv::apic::setIrr(v->lapic, vector);
+                amdhv::apic::atpicClearRequest(pic, vector - pic.irq_base);   /* consumed: do not redeliver */
+                break;
+            }
         }
         return kHvOk;
     default: {

@@ -622,6 +622,16 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                          * (payload via hv_vcpu_exit_ioapic_eoi) instead of handling it silently. */
                         if (xi.code == AMDHV_EXITINFO_IOAPIC_EOI && (fApicLapic->apic_controls & 8u))
                             break;
+                        /* Same preservation as the lazy fault-in path: a transparent MMIO serve
+                         * must not eat an event queued for this entry. */
+                        if (!v->control.eventInj) {
+                            if (savedEventInj) {
+                                v->control.eventInj    = savedEventInj;
+                                v->control.eventInjErr = savedEventInjErr;
+                            } else {
+                                reinjectInterruptedEvent();
+                            }
+                        }
                         continue;
                     }
                 }
