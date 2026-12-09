@@ -980,6 +980,16 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
         return kHvNoDev;
     com_amdhv_AMDHVVm *cpu = v->cpu;
 
+    /* A halt that ended by this re-entry counts as idle time (hv_vcpu_get_idle_time: the time the
+     * kernel spends on instructions that idle the vCPU, e.g. HLT). The halt interval runs from the
+     * HLT exit below until the client runs the vCPU again, which is when an interrupt woke it. */
+    if (v->haltSince) {
+        uint64_t haltNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - v->haltSince, &haltNs);
+        v->idleNs += haltNs;
+        v->haltSince = 0;
+    }
+
     /* 1. What the client changed since the last run: registers from the page, VMCS fields from the dirty slots. */
     /* No PKU/OSPKE for every client: macOS never enables PKRU in XCR0, so the guest cannot get it in its XSAVE state; a Linux guest that sees
      * PKU sets CR4.PKE anyway and then fails every signal frame (get_xsave_addr_user(PKRU) is NULL) - the host's leaf 7 passes the bits through. */
@@ -1200,12 +1210,14 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     }
     /*
      * hv_vcpu_get_exec_time reads the first word of the read-only page and never traps, so it has to be
-     * current. hv_vcpu_get_idle_time reads the second word; the core does not emulate HLT in the kernel
-     * (the client handles that exit), so it stays 0.
+     * current. hv_vcpu_get_idle_time reads the second word: the cumulative HLT idle time accumulated
+     * at the top of this function (halt exits return to the client, so the halt interval is the time
+     * from the HLT exit until the client runs this vCPU again).
      */
     {
         const uint64_t execNs = cpu->execTimeNs();
         __builtin_memcpy(v->ro, &execNs, sizeof(execNs));
+        __builtin_memcpy(v->ro + sizeof(execNs), &v->idleNs, sizeof(v->idleNs));
     }
 
     /* What a client that is new to the native path does: the first exits, then one in 5000. Lets a stalled guest be read from amd-info log. */
@@ -1242,6 +1254,8 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
             v->cpuidLeaf = (uint32_t)v->out.regs.rax;
             v->cpuidSub = (uint32_t)v->out.regs.rcx;
         }
+        if ((exitReason & 0xFFFF) == 12)        /* VMX_HLT: the halt interval starts now */
+            v->haltSince = mach_absolute_time();
     }
     fpuToPage(v);                                       /* the core's FP state and XCR0 after the run */
     /* The framework's hv_vcpu_exit_info() reads this payload straight out of the ro page. Clear

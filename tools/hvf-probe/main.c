@@ -710,6 +710,56 @@ static void probe_apic_family(void)
 /** Functional check for APIC delivery: a real-mode guest with an IVT entry for vector 0x30 and an
  * IOAPIC redirect for IRQ0 to that vector. If the provider injected the interrupt, the HLT exit
  * comes from the handler at 0x1200 rather than the guest entry at 0x1000. */
+/** hv_vcpu_get_idle_time: the guest halt-loops (HLT; JMP back). Run once to the HLT exit, wait,
+ * run again: the second read must include the halt interval in between. On Apple the idle time is
+ * kernel-emulated HLT time; AMDHV stamps the HLT exit in the front end and accumulates until the
+ * client runs the vCPU again, so the measured delta covers the wait below. */
+static void probe_idle_time(void)
+{
+    uint8_t *ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (ram == MAP_FAILED) { perror("mmap"); return; }
+    memset(ram, 0, RAM_SIZE);
+    ram[0x1000] = 0xF4;                       /* entry: HLT */
+    ram[0x1001] = 0xEB; ram[0x1002] = 0xFD;   /* JMP 0x1000 (halt loop) */
+
+    hv_return_t r = hv_vm_create(HV_VM_DEFAULT);
+    print_call("hv_vm_create", r);
+    if (r != HV_SUCCESS) { munmap(ram, RAM_SIZE); return; }
+    print_call("hv_vm_map", hv_vm_map(ram, 0, RAM_SIZE, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    hv_vcpuid_t v = 0;
+    r = hv_vcpu_create(&v, HV_VCPU_DEFAULT);
+    print_call("hv_vcpu_create", r);
+    if (r != HV_SUCCESS) { hv_vm_destroy(); munmap(ram, RAM_SIZE); return; }
+    setup_controls(v);
+    setup_real_mode(v, 0x1000);
+
+    r = hv_vcpu_run(v);
+    printf("  %-52s %s, exit %" PRIu64 "\n", "run to first HLT", hv_name(r),
+           rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF);
+    uint64_t idle1 = 0, idle2 = 0, exec1 = 0, exec2 = 0;
+    print_call("hv_vcpu_get_idle_time (after first HLT)", hv_vcpu_get_idle_time(v, &idle1));
+    print_call("hv_vcpu_get_exec_time (after first HLT)", hv_vcpu_get_exec_time(v, &exec1));
+
+    const struct timespec wait250ms = { 0, 250 * 1000 * 1000 };
+    nanosleep(&wait250ms, NULL);
+
+    r = hv_vcpu_run(v);
+    printf("  %-52s %s, exit %" PRIu64 "\n", "run after 250 ms halt", hv_name(r),
+           rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF);
+    print_call("hv_vcpu_get_idle_time (after re-entry)", hv_vcpu_get_idle_time(v, &idle2));
+    print_call("hv_vcpu_get_exec_time (after re-entry)", hv_vcpu_get_exec_time(v, &exec2));
+
+    const uint64_t grew = idle2 > idle1 ? idle2 - idle1 : 0;
+    printf("  %-52s idle %" PRIu64 " -> %" PRIu64 " ns (+%" PRIu64 "), exec %" PRIu64 " -> %" PRIu64 " ns\n",
+           "(exec / idle growth)", idle1, idle2, grew, exec1, exec2);
+    printf("  %-52s %s\n", "idle_time counts the halt interval",
+           (grew >= 100ull * 1000 * 1000 && exec2 >= exec1) ? "PASS" : "FAIL");
+
+    hv_vcpu_destroy(v);
+    hv_vm_destroy();
+    munmap(ram, RAM_SIZE);
+}
+
 static void probe_apic_run(void)
 {
     uint8_t *ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -1095,6 +1145,10 @@ static bool handle_internal_mode(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "--apic-mmio") == 0) {
         probe_apic_mmio();
+        return true;
+    }
+    if (argc > 1 && strcmp(argv[1], "--idle") == 0) {
+        probe_idle_time();
         return true;
     }
     return false;
