@@ -5,6 +5,38 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [Unreleased]
+
+### Added
+
+- **Lazy guest-memory registration** like AppleHV: `hv_vm_map` records 2 MiB chunks without wiring;
+  a chunk is prepared and installed on first guest touch. Untouched guest RAM costs the host nothing.
+- **Real `hv_vcpu_get_idle_time`** (cumulative HLT time), `hvf-probe --idle` live check.
+- **Thread-trap-13 wire decode**: `hv_vcpu_apic_read`/`write` are real LAPIC register accesses on
+  opt-in VMs (round-trip verified), `apic_ctrl` flags stored (`IOAPIC_EOI` becomes a run exit),
+  `trigger_lvt(TIMER)` raises the timer interrupt, logical destinations match LDR/DFR in flat and
+  cluster modes (MSI, IOAPIC RTE, guest ICR INIT/SIPI).
+- **`HV_VCPU_ACCEL_RDPMC`** honoured at creation (default: RDPMC exiting on).
+- `hv_vm_set_apic_bus_freq` value recorded on the VM.
+
+### Changed (breaking on the 0.x line)
+
+- Artificial memory caps removed: no 16 GiB single-map limit, no per-VM or host-wide wired-memory
+  percentage cap. Maps fail only from actual wiring/allocation failure, as in AppleHV.
+- `hv_vm_create` with `HV_VM_SPECIFY_MITIGATIONS` plus any enable bit now returns
+  `HV_UNSUPPORTED` instead of silently dropping the request (specifying no mitigations is accepted;
+  reserved bits are ignored).
+- On default (non-accel) VMs, `hv_vcpu_apic_read`/`write`, `hv_vcpu_apic_ctrl` and
+  `hv_vcpu_apic_trigger_lvt` now return `HV_UNSUPPORTED` instead of success no-ops, matching the
+  documented opt-in (HV_VM_ACCEL_APIC) gating.
+
+### Fixed
+
+- Lazy fault-in no longer eats a pending event injection: the event is restored (or re-injected
+  from `exitIntInfo` when delivery itself faulted) before the guest retries the access.
+- Logical-destination bitmap uses each LAPIC's APIC ID as the bit position, not the internal
+  slot index (the two allocators can diverge under concurrent vCPU creation).
+
 ## [0.6.2] — 2026-12-06
 
 ### Fixed

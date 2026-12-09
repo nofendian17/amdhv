@@ -7,6 +7,7 @@
 
 #include "KernelDecls.hpp"
 #include "Frontend.hpp"
+#include "HvRuntimeControl.hpp"
 #include "Asid.hpp"
 #include "MsrMap.hpp"
 #include "RunDeadline.hpp"
@@ -72,6 +73,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     IOLockLock(fLock);
     AMDHV_STAT_INC(vmRuns);
 
+    /* --- Phase 1: pre-run bookkeeping (skip instruction / first-run trace) --- */
     if (skipInstruction) {
         if (fHaveNextRip && v->control.nextRip)
             v->save.rip = v->control.nextRip;
@@ -89,6 +91,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     }
 
     /*
+     * --- Phase 2: power/sleep epoch reload ---
      * Power was removed since this VMCB was last used: the processor's cached copy of every clean
      * group is gone, and so are its TLB entries. Reload the VMCB in full and flush the ASID. The
      * epoch is checked on every run() entry; a resume that happens while this call is already in
@@ -102,6 +105,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         __atomic_store_n(&fForceTlbFlush, 1, __ATOMIC_RELEASE);
     }
 
+    /* --- Phase 3: apply VMCS controls/event injection before entering the run loop --- */
     fVmcs.applyControls();      /* controls and event injection the client set through the VMCS */
 
     uint64_t sliceAbs = 0;
@@ -217,7 +221,18 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         struct NptReadGuard {
             IORWLock *l;
             explicit NptReadGuard(IORWLock *x) : l(x) { IORWLockRead(l); }
-            ~NptReadGuard() { IORWLockUnlock(l); }
+            ~NptReadGuard()
+            {
+                if (l)
+                    IORWLockUnlock(l);
+            }
+            void release()
+            {
+                if (l) {
+                    IORWLockUnlock(l);
+                    l = nullptr;
+                }
+            }
         } nptGuard(fShared->rw());
         if (__atomic_load_n(&fKick, __ATOMIC_ACQUIRE) && !injectionWaiting()) {     /* a kick that came in while we waited for the page tables */
             __atomic_store_n(&fKick, 0, __ATOMIC_RELAXED);
@@ -449,7 +464,11 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 }
             }
         }
-        /* The injection was either delivered or is reported in exitIntInfo; do not let it fire a second time. */
+        /* The injection was either delivered or is reported in exitIntInfo; do not let it fire a second time.
+         * The lazy fault-in below restores it: a transparent NPF must not eat an event the front end
+         * queued for this entry, or the interrupt would vanish with the fetch fault. */
+        const uint32_t savedEventInj    = v->control.eventInj;
+        const uint32_t savedEventInjErr = v->control.eventInjErr;
         v->control.eventInj    = 0;
         v->control.eventInjErr = 0;
 
@@ -533,8 +552,16 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                             if (op.isWrite) {
                                 const uint32_t val = (uint32_t)*reg;
                                 if (offL == 0x300) {          /* ICR: INIT/SIPI are published to the client */
-                                    const amdhv::apic::IcrDelivery d = amdhv::apic::decodeIcrDelivery(
-                                        (uint32_t)val, fApicLapic->icr[1], (uint8_t)fApicLapic->apic_id);
+                                    const uint32_t icrHigh = fApicLapic->icr[1];
+                                    const amdhv::apic::IcrDelivery d0 = amdhv::apic::decodeIcrDelivery(
+                                        (uint32_t)val, icrHigh, (uint8_t)fApicLapic->apic_id);
+                                    amdhv::apic::IcrDelivery d = d0;
+                                    if (d.isInitSipi && !d.valid) {
+                                        /* Logical-destination INIT/SIPI: resolve the target bitmap from
+                                         * every LAPIC's LDR/DFR instead of leaving the write unserved. */
+                                        d.bitmap = fShared->logicalDestBitmap((icrHigh >> 24) & 0xFFu);
+                                        d.valid = true;
+                                    }
                                     if (d.valid) {
                                         xi.code = d.isSipi ? AMDHV_EXITINFO_STARTUP_AP : AMDHV_EXITINFO_INIT_AP;
                                         xi.bitmap = d.bitmap;
@@ -542,11 +569,6 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                                             xi.rip = d.rip;
                                         amdhv::apic::writeReg(*fApicLapic, offL, val);
                                         served = true;
-                                    } else if (d.isInitSipi) {
-                                        /* Unresolved logical-destination INIT/SIPI: do not publish a wrong
-                                         * target and do not silently consume the MMIO. Leave unserved so the
-                                         * access falls through as an NPF/MMIO exit (no APIC_ACCESS_WRITE ABI). */
-                                        served = false;
                                     } else {
                                         amdhv::apic::writeReg(*fApicLapic, offL, val);
                                         served = true;
@@ -596,6 +618,20 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                             v->save.rax = rax;
                         v->save.rip += op.length;
                         fHaveNextRip = false;
+                        /* HV_APIC_CTRL_IOAPIC_EOI: hand this EOI to the client as a run exit
+                         * (payload via hv_vcpu_exit_ioapic_eoi) instead of handling it silently. */
+                        if (xi.code == AMDHV_EXITINFO_IOAPIC_EOI && (fApicLapic->apic_controls & 8u))
+                            break;
+                        /* Same preservation as the lazy fault-in path: a transparent MMIO serve
+                         * must not eat an event queued for this entry. */
+                        if (!v->control.eventInj) {
+                            if (savedEventInj) {
+                                v->control.eventInj    = savedEventInj;
+                                v->control.eventInjErr = savedEventInjErr;
+                            } else {
+                                reinjectInterruptedEvent();
+                            }
+                        }
                         continue;
                     }
                 }
@@ -741,6 +777,34 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                     break;
                 }
                 continue;
+            }
+        }
+
+        /*
+         * Lazy fault-in (AppleHV parity): a not-present NPF inside a lazily registered range
+         * wires and installs the chunk here, transparently, and the guest retries the access.
+         * The read guard cannot be upgraded, so release it and let faultInLazyGpa take the write
+         * lock (kicking the other vCPUs out first). Anything it does not handle — no registration,
+         * access outside the registered rights, a present-page permission fault — falls through
+         * to the client exit below, as an EPT violation does on AppleHV.
+         */
+        if (code == EXIT_NPF && !amdhv_npf_present(v->control.exitInfo1)) {
+            const uint64_t fault = v->control.exitInfo2 & ~(uint64_t)0xFFF;
+            const uint32_t need  = amdhv_npf_is_fetch(v->control.exitInfo1) ? amdhv::npt::PERM_X
+                                   : amdhv_npf_is_write(v->control.exitInfo1) ? amdhv::npt::PERM_W
+                                                                              : amdhv::npt::PERM_R;
+            nptGuard.release();
+            if (fShared->faultInLazyGpa(this, fSpace, fault, need) == kIOReturnSuccess) {
+                AMDHV_STAT_INC(vmNptFaults);
+                /* Still owed to the guest on re-entry: either the VMCB still holds it, or the
+                 * hardware moved it to exitIntInfo when delivery itself faulted (IDT read). */
+                if (savedEventInj) {
+                    v->control.eventInj    = savedEventInj;
+                    v->control.eventInjErr = savedEventInjErr;
+                } else {
+                    reinjectInterruptedEvent();
+                }
+                continue;    /* the faulting instruction did not advance: it re-executes installed */
             }
         }
         break;

@@ -10,6 +10,7 @@
 #include <libkern/OSAtomic.h>
 
 #include "Frontend.hpp"
+#include "HvRuntimeControl.hpp"
 #include "SVM.hpp"
 #include "HvSupportDecode.hpp"
 #include "HvMsrs.hpp"
@@ -24,6 +25,9 @@
 #include "TscOffset.hpp"
 #include "ApicState.hpp"
 #include "Log.hpp"
+#include "HvReturnCodes.hpp"
+#include "SharedPageLayout.hpp"
+#include "HvVmObjects.hpp"
 
 /*
  * Native mode: the kext registers itself with xnu as the hypervisor provider, in the place of Apple's AppleHV, so that
@@ -32,6 +36,16 @@
  *
  * The kernel side of the interface below is public (xnu osfmk/kern/hv_support_kext.h), the declarations are repeated
  * here so that the build does not depend on which private headers the SDK ships.
+ *
+ * How to read this file (high level):
+ *   1. xnu hv_support bindings      - the kernel trap/callback interface we register with.
+ *   2. VM / vCPU lifecycle           - create, destroy, refcount/pin helpers.
+ *   3. Shared-page sync              - copy guest state between VMCB/VMCS and framework pages.
+ *   4. Trap handlers (task/thread)   - hv_vm_*, hv_vcpu_* entry points called by xnu.
+ *   5. Registration                  - install/uninstall traps and callbacks on load/unload.
+ *
+ * The shared-page layout constants and the HvVm/HvVcpu data model live in
+ * SharedPageLayout.hpp / HvVmObjects.hpp (return codes in HvReturnCodes.hpp).
  */
 extern "C" {
 typedef kern_return_t (*hv_trap_t)(void *target, uint64_t arg);
@@ -52,11 +66,10 @@ extern void *hv_get_thread_target(void);
 
 namespace {
 
+using namespace amdhv::hv::detail;  /* codes/layout/objects from HvReturnCodes/SharedPageLayout/HvVmObjects */
 
 enum { HV_TASK_TRAP = 0, HV_THREAD_TRAP = 1 };
 constexpr unsigned kTraps = 16;                       /* the framework uses indices 0..13 */
-constexpr kern_return_t kHvUnsupported = (kern_return_t)0xfae9400f;
-constexpr kern_return_t kHvUnsupportedCode = kHvUnsupported;
 
 bool gRegistered = false;
 uint32_t gMode = 1;          /* 1: answer HV_UNSUPPORTED, 2: answer success so the client goes on and more traps show up */
@@ -109,31 +122,6 @@ void logTrap(unsigned type, unsigned index, uint64_t arg, SInt32 n)
  * the kext applies it, runs the guest on the SVM core and writes the exit state back.
  * ---------------------------------------------------------------------------------------------------------------------- */
 
-constexpr kern_return_t kHvOk = 0;
-constexpr kern_return_t kHvError = (kern_return_t)0xfae94001;
-constexpr kern_return_t kHvBusy = (kern_return_t)0xfae94002;
-constexpr kern_return_t kHvBadArg = (kern_return_t)0xfae94003;
-constexpr kern_return_t kHvNoRes = (kern_return_t)0xfae94005;
-constexpr kern_return_t kHvNoDev = (kern_return_t)0xfae94006;
-constexpr kern_return_t kHvDenied = (kern_return_t)0xfae94007;
-constexpr kern_return_t kHvFault = (kern_return_t)0xfae94008;
-
-/* Entitlement AppleHV requires before hv_vm_create(); the legacy name is accepted too. */
-constexpr const char *kHypervisorEntitlement = "com.apple.security.hypervisor";
-constexpr const char *kLegacyHypervisorEntitlement = "com.apple.vm.hypervisor";
-
-constexpr unsigned kMaxVcpus = 64;
-constexpr uint32_t kRwSlice = 0xe18, kRoSlice = 0x6d8;           /* per-vCPU slices, fixed in the framework */
-constexpr uint32_t kRwFpOff = kMaxVcpus * kRwSlice;              /* 0x38600 */
-constexpr uint32_t kRoFpOff = kMaxVcpus * kRoSlice;              /* 0x1b600 */
-constexpr uint32_t kCacheSlots = 93;                             /* slots 0..92 live in the rw slice; the rest belongs to the kernel */
-constexpr uint32_t kRwMsrVal = 0x7d0, kRwMsrValid = 0xc50;      /* cache of MSR values by index, and its valid bitmap (3 words) */
-constexpr uint32_t kRoMsrPos = 0x58;                              /* ro: one byte per MSR index, position in the managed list, 0xff = not managed */
-constexpr uint32_t kRwValid = 0x2f0, kRwDirty = 0x300, kRwRegs = 0xc80;   /* valid and dirty bitmaps (2 words each), the register array */
-constexpr uint32_t kRwTscRelative = 0xc78;                       /* hv_vcpu_set_tsc_relative value, applied when flag 0x100 is set */
-constexpr uint32_t kRoSynced = 0xe8, kRoCapMin = 0xf1, kRoCapMax = 0x3d9, kRoCapValid = 0x6c1;   /* ro slice (the arrays are unaligned) */
-constexpr uint32_t kInfoBytes = 0x118;
-
 /* VMX capability words offered to the client, indexed by HV_VMX_CAP_*: low 32 bits are the "must be 1" settings,
  * high 32 bits the "may be 1" settings, the same numbers hv_vmx_read_capability returns. */
 /* The VMX capability words come from VmcsCaps.hpp, derived from the controls this kext implements. A word is built per VM
@@ -167,49 +155,8 @@ bool gSupportSet = false;
 
 com_amdhv_AMDHV *gSvc = nullptr;     /* for the CPU info a vCPU object needs; set by start(), lives as long as the kext */
 
-/* ---- the framework-shaped VM and vCPU objects (mirrored shared-page layout) ---- */
-struct HvVm;
-struct HvVcpu {
-    HvVm *vm;
-    uint32_t id;
-    uint8_t *rw;       /* kernel address of this vCPU's rw slice */
-    uint8_t *ro;
-    com_amdhv_AMDHVVm *cpu;   /* the vCPU object of the SVM core, joined to vm->shared */
-    AMDHVRunIn  in;      /* the run call's buffers live here, not on the kernel stack */
-    AMDHVRunOut out;
-    AMDHVFpuState fpu;
-    uint8_t *msrPage;          /* this vCPU's 4 KiB page in the ro area: the managed MSR list, entries of 16 bytes {msr, value} */
-    uint32_t nManaged;
-    bool     cpuidPending;     /* the last exit was a CPUID leaf 7 subleaf 0: its answer loses PKU/OSPKE on the way back in */
-    uint32_t cpuidLeaf;
-    uint32_t cpuidSub;
-    uint64_t cr2Page;          /* the CR2 word of the page as this driver last left it: a different value is the client's write (an injected #PF needs it) and is applied */
-    uint64_t tprPage;          /* the TPR word of the page as this driver last left it: the client's write is applied when it differs */
-    bool     tprLogged;        /* the client's first TPR-shadow use is logged once */
-    uint8_t  managedIdx[256];  /* position in the list -> MSR cache index, 0 = a hole */
-    amdhv::apic::LapicState lapic;  /* in-kernel APIC state of this vCPU */
-    uint64_t applied[144];     /* the last value handed to the core for each MSR cache index */
-    uint8_t  appliedKnown[144];
-};
-struct HvVm {
-    IOLock *lock;
-    volatile int inFlight;             /* traps currently holding this VM (guarded by gTargetLock) */
-    bool     dying;                    /* teardown has claimed it; new traps must fail (guarded by gTargetLock) */
-    IOBufferMemoryDescriptor *md[3];   /* rw, ro, commpage */
-    IOMemoryMap *map[3];
-    uint8_t *kva[3];
-    com_amdhv_AMDHVVmShared *shared;   /* the nested page tables and the guest memory pinned from the client */
-    uint32_t fpStride;                         /* bytes per vCPU in the two FP-state arrays */
-    uint32_t roArrOff;                         /* offset of the per-vCPU 4 KiB pages (managed MSR lists) in the ro area */
-    IOLock  *tscLock;                          /* serialises vm_sync_tsc with a run's TSC decision */
-    uint64_t clockHostTscLoss;
-    bool     apicAccel;                        /* created with HV_VM_ACCEL_APIC (opt-in, see gApicAccel) */
-    uint64_t caps[amdhv::vmx::CAP_COUNT];      /* the VMX capability words this VM's client was shown (HV_VMX_CAP_*), also what thread trap 12 answers from */
-    amdhv::apic::IoApicState ioapic;           /* in-kernel APIC state (opt-in VMs) */
-    amdhv::apic::AtpicState atpic[2];          /* primary and secondary 8259A */
-    HvVcpu *vcpu[kMaxVcpus];
-    uint32_t nVcpus;
-};
+/* VM/vCPU data model (HvVm/HvVcpu) and shared-page layout constants are defined in
+ * HvVmObjects.hpp / SharedPageLayout.hpp, separate from trap behavior. */
 
 /** ---- VM/vCPU lifetime and shared-page setup ---- */
 inline uint32_t roundPage(uint32_t v) { return (v + 0xfffu) & ~0xfffu; }
@@ -433,8 +380,16 @@ kern_return_t tVmCreate(void *target, uint64_t arg)
     struct { uint64_t flags, info; } a = {0, 0};
     if (copyin((user_addr_t)arg, &a, sizeof(a)))
         return kHvError;
-    if ((a.flags & amdhv::hv::kVmAccelApic) && !gApicAccel)
-        return kHvUnsupportedCode;              /* the in-kernel APIC variant is opt-in while its handlers are built */
+    switch (amdhv::hv::vmCreateFlagError(a.flags, gApicAccel != 0)) {
+    case amdhv::hv::VmCreateFlagError::UnsupportedMitigations:
+        AMDHV_WARN("hv front end: vm_create flags %#llx ask for a speculation mitigation AMD SVM cannot enable",
+                   (unsigned long long)a.flags);
+        return kHvUnsupported;
+    case amdhv::hv::VmCreateFlagError::UnsupportedApic:
+        return kHvUnsupported;              /* the in-kernel APIC variant is opt-in while its handlers are built */
+    case amdhv::hv::VmCreateFlagError::None:
+        break;
+    }
     uint64_t info[kInfoBytes / 8];
     IOReturn err = kIOReturnSuccess;
     HvVm *vm = vmCreate(info, &err);
@@ -462,12 +417,10 @@ kern_return_t tVmCreate(void *target, uint64_t arg)
 }
 
 /**
- * @brief Vm Destroy.
+ * @brief Destroy the current task's VM (hv_vm_destroy trap).
  *
- * @param target Trap target supplied by the framework.
- * @param arg Trap argument supplied by the framework.
- *
- * @return The kern_return_t result.
+ * Releases the VM object bound to the calling task. Fails if the task has no VM
+ * or if vCPUs are still attached.
  */
 kern_return_t tVmDestroy(void *, uint64_t arg)
 {
@@ -552,6 +505,8 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
             return hvFromIoEarly(err);
         }
         v->cpu->setApicModel(vm->apicAccel, &v->lapic, &vm->ioapic);
+        /* HV_VCPU_ACCEL_RDPMC (hv_vcpu_options_t bit 0): default is RDPMC exiting on. */
+        v->cpu->setRdpmcAccel((a.flags & 1) != 0);
     }
     IOLockLock(vm->lock);
     unsigned id = 0;
@@ -596,12 +551,9 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
 }
 
 /**
- * @brief Vcpu Destroy.
+ * @brief Destroy a vCPU owned by the current task's VM (hv_vcpu_destroy trap).
  *
- * @param target Trap target supplied by the framework.
- * @param arg Trap argument supplied by the framework.
- *
- * @return The kern_return_t result.
+ * Unbinds the vCPU from the framework, tears down its SVM state, and frees it.
  */
 kern_return_t tVcpuDestroy(void *target, uint64_t arg)
 {
@@ -1033,6 +985,16 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
         return kHvNoDev;
     com_amdhv_AMDHVVm *cpu = v->cpu;
 
+    /* A halt that ended by this re-entry counts as idle time (hv_vcpu_get_idle_time: the time the
+     * kernel spends on instructions that idle the vCPU, e.g. HLT). The halt interval runs from the
+     * HLT exit below until the client runs the vCPU again, which is when an interrupt woke it. */
+    if (v->haltSince) {
+        uint64_t haltNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - v->haltSince, &haltNs);
+        v->idleNs += haltNs;
+        v->haltSince = 0;
+    }
+
     /* 1. What the client changed since the last run: registers from the page, VMCS fields from the dirty slots. */
     /* No PKU/OSPKE for every client: macOS never enables PKRU in XCR0, so the guest cannot get it in its XSAVE state; a Linux guest that sees
      * PKU sets CR4.PKE anyway and then fails every signal frame (get_xsave_addr_user(PKRU) is NULL) - the host's leaf 7 passes the bits through. */
@@ -1253,12 +1215,14 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     }
     /*
      * hv_vcpu_get_exec_time reads the first word of the read-only page and never traps, so it has to be
-     * current. hv_vcpu_get_idle_time reads the second word; the core does not emulate HLT in the kernel
-     * (the client handles that exit), so it stays 0.
+     * current. hv_vcpu_get_idle_time reads the second word: the cumulative HLT idle time accumulated
+     * at the top of this function (halt exits return to the client, so the halt interval is the time
+     * from the HLT exit until the client runs this vCPU again).
      */
     {
         const uint64_t execNs = cpu->execTimeNs();
         __builtin_memcpy(v->ro, &execNs, sizeof(execNs));
+        __builtin_memcpy(v->ro + sizeof(execNs), &v->idleNs, sizeof(v->idleNs));
     }
 
     /* What a client that is new to the native path does: the first exits, then one in 5000. Lets a stalled guest be read from amd-info log. */
@@ -1295,6 +1259,8 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
             v->cpuidLeaf = (uint32_t)v->out.regs.rax;
             v->cpuidSub = (uint32_t)v->out.regs.rcx;
         }
+        if ((exitReason & 0xFFFF) == 12)        /* VMX_HLT: the halt interval starts now */
+            v->haltSince = mach_absolute_time();
     }
     fpuToPage(v);                                       /* the core's FP state and XCR0 after the run */
     /* The framework's hv_vcpu_exit_info() reads this payload straight out of the ro page. Clear
@@ -1460,7 +1426,7 @@ kern_return_t hvFromIo(IOReturn r)
     case 0xe00002c5: case 0xe00002d5:                                         /* ExclusiveAccess Busy */
         return kHvBusy;
     case 0xe00002c7:                                                          /* Unsupported */
-        return kHvUnsupportedCode;
+        return kHvUnsupported;
     default:
         return kHvError;
     }
@@ -1686,9 +1652,11 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
             HvVcpu *vcpu = vm->vcpu[id];
             if (!vcpu || !vcpu->cpu)
                 continue;
-            if (w.destination != 0xFF && vcpu->lapic.apic_id != w.destination)
-                continue;
-            amdhv::apic::setIrr(vcpu->lapic, w.vector);
+            const bool selected = w.destination == 0xFF ||
+                                  (w.logical ? amdhv::apic::logicalDestMatches(vcpu->lapic.ldr, vcpu->lapic.dfr, w.destination)
+                                             : vcpu->lapic.apic_id == w.destination);
+            if (selected)
+                amdhv::apic::setIrr(vcpu->lapic, w.vector);
         }
         break;
     }
@@ -1704,8 +1672,14 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
             amdhv::apic::setIrr(vcpu->lapic, w.vector);
         break;
     }
-    case 0x7a: break;                       /* APIC bus frequency: no timer emulation yet */
-    default: IOLockUnlock(vm->lock); vmUnpin(vm); return kHvUnsupportedCode;
+    case 0x7a: {                        /* hv_vm_set_apic_bus_freq(freq): recorded for the APIC timer model */
+        const uint64_t lo = 16000000ull, hi = 2000000000ull;
+        const uint64_t freq = (x.a >= lo && x.a <= hi) ? x.a : (x.b >= lo && x.b <= hi) ? x.b : 0;
+        if (freq)
+            vm->apicBusFreq = freq;
+        break;
+    }
+    default: IOLockUnlock(vm->lock); vmUnpin(vm); return kHvUnsupported;
     }
     IOLockUnlock(vm->lock);
     vmUnpin(vm);
@@ -1713,8 +1687,8 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
 }
 
 /** hv_vm_lapic_msi packs (data << 32) | addr. Route the message's vector to the addressed LAPIC(s).
- * A redirection hint or destination 0xff reaches every vCPU; logical destinations use the flat
- * LDR bitmap (the DFR cluster model is not emulated). */
+ * A redirection hint or destination 0xff reaches every vCPU; logical destinations match the
+ * target's LDR/DFR (flat or cluster mode, see logicalDestMatches). */
 kern_return_t tLapicMsi(void *target, uint64_t arg)
 {
     note(HV_TASK_TRAP, 11, arg);
@@ -1730,8 +1704,7 @@ kern_return_t tLapicMsi(void *target, uint64_t arg)
                 continue;
             bool selected = w.redirect || w.destination == 0xFF;
             if (!selected) {
-                /* Flat logical destination mode: LDR's low byte is the bitmap of accepted IDs. */
-                selected = w.logical ? ((vcpu->lapic.ldr & 0xFFu) & w.destination) != 0
+                selected = w.logical ? amdhv::apic::logicalDestMatches(vcpu->lapic.ldr, vcpu->lapic.dfr, w.destination)
                                      : vcpu->lapic.apic_id == w.destination;
             }
             if (selected)
@@ -1792,21 +1765,30 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
     uint64_t w[4] = {0, 0, 0, 0};
     if (copyin((user_addr_t)arg, w, sizeof(w)) != 0)
         return kHvError;
-    const unsigned code = (unsigned)w[0] & 0xFFFF;   /* 16-bit tags: apic_read / apic_write */
-    const unsigned tag = amdhv::hv::apicTag(w[0]);   /* byte tags: all pointer-encoded sub-ops */
-    /* hv_vcpu_apic_read/write use a private, multiply indirect argument encoding: scanning client
-     * memory never shows the offset/value as plain words, so decoding it would be guesswork that
-     * costs a reboot per attempt. Accept the calls as compatibility no-ops (read returns zero). */
-    if (code == 0x8001) {                            /* apic_read */
+    /* Wire format (decoded live on the validation host, 2026-12-09): the four argument words are
+     * one little-endian bit stream — byte 0 = sub-op, bytes 1..2 = arg16 (APIC offset / ctrls /
+     * LVT flavor), bytes 5..8 = the 32-bit value (apic_write only, crossing w[0]/w[1]), and the
+     * result pointer follows at bit 72 (w[1] >> 8). Earlier decoders matched a 16-bit tag, which
+     * conflated the offset's low byte with the tag and broke every offset except 0x80. */
+    const unsigned subop = (unsigned)w[0] & 0xFF;
+    const uint32_t arg16 = (uint32_t)((w[0] >> 8) & 0xFFFF);
+    if (subop == 1) {                                /* hv_vcpu_apic_read */
+        if (!v->vm->apicAccel)
+            return kHvUnsupported;                   /* the APIC family is opt-in (HV_VM_ACCEL_APIC) */
         const user_addr_t out = (user_addr_t)(w[1] >> 8);
-        const uint32_t zero = 0;
-        return (out && copyout(&zero, out, 4)) ? kHvError : kHvOk;
+        const uint32_t value  = amdhv::apic::readReg(v->lapic, arg16);
+        return (out && copyout(&value, out, 4)) ? kHvError : kHvOk;
     }
-    if (code == 0x8002) {                            /* apic_write */
-        const user_addr_t out = (user_addr_t)(w[1] >> 8);
-        const uint8_t noSideEffect = 1;
+    if (subop == 2) {                                /* hv_vcpu_apic_write */
+        if (!v->vm->apicAccel)
+            return kHvUnsupported;
+        const uint32_t value          = (uint32_t)(((w[0] >> 40) & 0xFFFFFFull) | ((w[1] & 0xFFull) << 24));
+        const bool     applied        = amdhv::apic::writeReg(v->lapic, arg16, value);
+        const user_addr_t out         = (user_addr_t)(w[1] >> 8);
+        const uint8_t noSideEffect    = applied ? 0 : 1;
         return (out && copyout(&noSideEffect, out, 1)) ? kHvError : kHvOk;
     }
+    const unsigned tag                = subop;
     const user_addr_t state = (user_addr_t)amdhv::hv::apicPointer(w[0]);
     switch (tag) {
     case 0x03: {                                     /* put_state */
@@ -1820,16 +1802,43 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
         amdhv::apic::encodeState(v->lapic, buf);
         return copyout(buf, state, sizeof(buf)) ? kHvError : kHvOk;
     }
-    case 0x06:                                       /* apic_ctrl */
-    case 0x07:                                       /* trigger_lvt */
-    case 0x05:                                       /* LSC enter / invalidate */
-    case 0x00:                                       /* inject_extint */
+    case 0x06:                                       /* apic_ctrl: ctrls in arg16 */
+        if (!v->vm->apicAccel)
+            return kHvUnsupported;
+        v->lapic.apic_controls = arg16;
+        return kHvOk;
+    case 0x07:                                       /* trigger_lvt: flavor in arg16, only TIMER (1) exists */
+        if (!v->vm->apicAccel)
+            return kHvUnsupported;
+        if (arg16 != 1)
+            return kHvBadArg;
+        {
+            const uint32_t lvtEntry = amdhv::apic::readReg(v->lapic, 0x320);
+            const unsigned vector   = lvtEntry & 0xFF;
+            if (!(lvtEntry & (1u << 16)) && ((lvtEntry >> 8) & 7) == 0 && vector >= 16)
+                amdhv::apic::setIrr(v->lapic, vector);
+        }
+        return kHvOk;
+    case 0x05:                                       /* LSC enter/invalidate: no AMD equivalent, accepted */
+        return kHvOk;
+    case 0x00:                                       /* inject_extint: no vector in the encoding */
+        if (v->vm->apicAccel) {
+            for (unsigned p = 0; p < 2; p++) {
+                amdhv::apic::AtpicState &pic = v->vm->atpic[p];
+                const unsigned vector        = amdhv::apic::atpicPending(pic);
+                if (!vector)
+                    continue;
+                amdhv::apic::setIrr(v->lapic, vector);
+                amdhv::apic::atpicClearRequest(pic, vector - pic.irq_base);   /* consumed: do not redeliver */
+                break;
+            }
+        }
         return kHvOk;
     default: {
         static volatile SInt32 logged;
         if (OSIncrementAtomic(&logged) < 8)
             AMDHV_INFO("hv front end: APIC subop %#llx unknown tag %#x", (unsigned long long)arg, tag);
-        return kHvUnsupportedCode;
+        return kHvUnsupported;
     }
     }
 }

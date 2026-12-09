@@ -126,6 +126,12 @@ void testAtpicPriorityAndMaskLatch()
     s.request = (1u << 3) | (1u << 5);
     CHECK(amdhv::apic::atpicPending(s) == 0x23);          /* IRQ3 wins over IRQ5 */
 
+    /* Consuming a delivered request (inject_extint) clears only that line. */
+    amdhv::apic::atpicClearRequest(s, 3);
+    CHECK(amdhv::apic::atpicPending(s) == 0x25);
+    amdhv::apic::atpicClearRequest(s, 99);                /* out of range: ignored */
+    CHECK(amdhv::apic::atpicPending(s) == 0x25);
+
     /* Mask blocks delivery but does not erase a latched request. */
     s = {};
     amdhv::apic::reset(s);
@@ -213,6 +219,28 @@ void testLapicRegisters()
     amdhv::apic::writeReg(s, 0x350, 0xE0);
     CHECK(amdhv::apic::readReg(s, 0x350) == 0xE0);
     CHECK(amdhv::apic::readReg(s, 0x777) == 0);
+
+    /* ID/LDR/DFR/timer registers and writeReg's applied report (hv_vcpu_apic_write's
+     * no_side_effect output): xAPIC ID writes take bits 31:24 only while SVR bit 8 is clear.
+     * Timer offsets per SDM: 0x380 initial count, 0x390 current (read-only), 0x3E0 divide. */
+    CHECK(amdhv::apic::readReg(s, 0x030) == 0x50014u);   /* version 0x14, max LVT entry 5 */
+    s.apic_id = 3;
+    CHECK(amdhv::apic::readReg(s, 0x020) == (3u << 24));
+    CHECK(amdhv::apic::writeReg(s, 0x020, 0x07000000u));
+    CHECK(s.apic_id == 7);
+    CHECK(amdhv::apic::writeReg(s, 0x0D0, 0x12345678u));
+    CHECK(amdhv::apic::readReg(s, 0x0D0) == 0x12345678u);
+    CHECK(amdhv::apic::writeReg(s, 0x0E0, 0x80000000u));
+    CHECK(amdhv::apic::readReg(s, 0x0E0) == 0x80000000u);
+    CHECK(amdhv::apic::writeReg(s, 0x380, 0x1000u));    /* timer initial count */
+    CHECK(amdhv::apic::readReg(s, 0x380) == 0x1000u);
+    CHECK(amdhv::apic::writeReg(s, 0x3E0, 0xB));        /* divide configuration */
+    CHECK(amdhv::apic::readReg(s, 0x3E0) == 0xB);
+    CHECK(!amdhv::apic::writeReg(s, 0x390, 1));         /* timer current count is read-only */
+    CHECK(!amdhv::apic::writeReg(s, 0x090, 1));      /* APR read-only */
+    CHECK(!amdhv::apic::writeReg(s, 0x210, 1));      /* IRR read-only */
+    CHECK(!amdhv::apic::writeReg(s, 0x777, 1));      /* unknown offset */
+    CHECK(amdhv::apic::writeReg(s, 0x0B0, 0));       /* EOI has its side effect */
     uint8_t ext[8 + sizeof(amdhv::apic::LapicState)] = {0};
     amdhv::apic::encodeState(s, ext);
     uint32_t ver = 0;
@@ -315,6 +343,59 @@ void testApicWireDecode()
     io = amdhv::apic::decodeIoapicIntr(0x0full);                 /* vector below the APIC's valid range */
     CHECK(io.vector == 0x0f);
     CHECK(!io.valid);
+    CHECK(!io.logical);
+
+    io = amdhv::apic::decodeIoapicIntr(0x2100000000000840ull);  /* logical mode (RTE bit 11), dest 0x21, vector 0x40 */
+    CHECK(io.logical);
+    CHECK(io.destination == 0x21);
+    CHECK(io.valid);
+}
+
+/* xAPIC logical destination matching: flat mode (DFR bit 31 clear) matches any
+ * shared bit between LDR's low byte and the destination; cluster mode (bit 31
+ * set) needs the cluster nibble (dest 7:4 vs LDR 31:28) and a shared logical
+ * bit (dest 3:0 vs LDR 27:24). */
+void testLogicalDestMatches()
+{
+    const uint32_t flatDfr = 0;
+    CHECK(amdhv::apic::logicalDestMatches(0x01u, flatDfr, 0x01));
+    CHECK(amdhv::apic::logicalDestMatches(0x81u, flatDfr, 0x01));
+    CHECK(amdhv::apic::logicalDestMatches(0xFFu, flatDfr, 0x40));
+    CHECK(!amdhv::apic::logicalDestMatches(0x02u, flatDfr, 0x01));
+    CHECK(!amdhv::apic::logicalDestMatches(0x00u, flatDfr, 0xFF));
+
+    const uint32_t clusterDfr = 0x80000000u;
+    const uint32_t ldrCluster2Bit1 = (2u << 28) | (1u << 24);
+    CHECK(amdhv::apic::logicalDestMatches(ldrCluster2Bit1, clusterDfr, 0x21));   /* cluster 2, logical bit 0 */
+    CHECK(!amdhv::apic::logicalDestMatches(ldrCluster2Bit1, clusterDfr, 0x22));  /* wrong logical bit */
+    CHECK(!amdhv::apic::logicalDestMatches(ldrCluster2Bit1, clusterDfr, 0x31));  /* wrong cluster */
+    CHECK(!amdhv::apic::logicalDestMatches(ldrCluster2Bit1, clusterDfr, 0x01));  /* cluster 0 */
+    const uint32_t ldrClusterFMulti = (0xFu << 28) | 0x0Fu << 24;
+    CHECK(amdhv::apic::logicalDestMatches(ldrClusterFMulti, clusterDfr, 0xF8));
+    /* The same LDR/destination pair must not match across modes by accident:
+     * flat reads only the low byte, cluster reads only the top nibble. */
+    CHECK(!amdhv::apic::logicalDestMatches(ldrCluster2Bit1, flatDfr, 0x21));
+    CHECK(!amdhv::apic::logicalDestMatches(0x21u, clusterDfr, 0x21));
+
+    /* Bitmap form over a VM's LAPICs: index i is vCPU i's LDR/DFR pair, bit position is its APIC ID. */
+    const uint32_t ldrs[4] = { 0x80u, (2u << 28) | (1u << 24), (2u << 28) | (2u << 24), 0x00u };
+    const uint32_t dfrs[4] = { 0u, clusterDfr, clusterDfr, 0u };
+    const uint32_t ids[4]  = { 0u, 1u, 2u, 3u };
+    CHECK(amdhv::apic::logicalDestBitmap(ldrs, dfrs, ids, 4, 0x80) == 0x1ull);   /* flat: only vCPU0's LDR bit 7 */
+    CHECK(amdhv::apic::logicalDestBitmap(ldrs, dfrs, ids, 4, 0x21) == 0x2ull);   /* cluster 2, logical bit 0: only vCPU1 */
+    CHECK(amdhv::apic::logicalDestBitmap(ldrs, dfrs, ids, 4, 0x22) == 0x4ull);   /* cluster 2, logical bit 1: only vCPU2 */
+    CHECK(amdhv::apic::logicalDestBitmap(ldrs, dfrs, ids, 4, 0x23) == 0x6ull);   /* cluster 2, logical bits 0+1: vCPU1+vCPU2 */
+    CHECK(amdhv::apic::logicalDestBitmap(ldrs, dfrs, ids, 4, 0xFF) == 0x1ull);  /* flat vCPU0 matches; cluster nibble F matches nobody */
+    CHECK(amdhv::apic::logicalDestBitmap(ldrs, dfrs, ids, 0, 0xFF) == 0ull);
+
+    /* Bit position follows APIC ID, not the array index (the two come from independent slot
+     * allocations). Index 3 carries a client-written ID of 99 and must never set a bit. */
+    const uint32_t remappedIds[4] = { 7u, 5u, 9u, 99u };
+    const uint32_t ldrsAll[4]     = { 0x80u, (2u << 28) | (1u << 24), (2u << 28) | (2u << 24), 0xFFu };
+    CHECK(amdhv::apic::logicalDestBitmap(ldrsAll, dfrs, remappedIds, 4, 0x80) == (1ull << 7));
+    CHECK(amdhv::apic::logicalDestBitmap(ldrsAll, dfrs, remappedIds, 4, 0x21) == (1ull << 5));
+    CHECK(amdhv::apic::logicalDestBitmap(ldrsAll, dfrs, remappedIds, 4, 0x23) == ((1ull << 5) | (1ull << 9)));
+    CHECK(amdhv::apic::logicalDestBitmap(ldrsAll, dfrs, remappedIds, 4, 0xFF) == (1ull << 7));
 }
 
 /* hv_vm_lapic_msi hands the trap (data << 32) | addr. Captured wire values:
@@ -366,6 +447,7 @@ int main()
     testLayouts();
     testApicWireDecode();
     testApicMsiDecode();
+    testLogicalDestMatches();
     testIcrDeliveryDecode();
     if (fails) {
         printf("apic_test: %d failure(s)\n", fails);

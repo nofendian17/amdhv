@@ -3,6 +3,7 @@
 
 #include "KernelDecls.hpp"
 #include "Frontend.hpp"
+#include "HvRuntimeControl.hpp"
 #include "Asid.hpp"
 #include "MsrMap.hpp"
 #include "RunDeadline.hpp"
@@ -546,6 +547,13 @@ uint64_t com_amdhv_AMDHVVm::execTimeNs()
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(fExecAbs, &ns);
     return ns;
+}
+
+void com_amdhv_AMDHVVm::setRdpmcAccel(bool accel)
+{
+    uint64_t cpu = fVmcs.get(amdhv::vmx::F_CPU_BASED);
+    cpu          = accel ? (cpu & ~(uint64_t)amdhv::vmx::CPU_RDPMC_EXIT) : (cpu | amdhv::vmx::CPU_RDPMC_EXIT);
+    fVmcs.write(amdhv::vmx::F_CPU_BASED, cpu);
 }
 
 IOReturn com_amdhv_AMDHVVm::msrOp(uint32_t op, uint32_t msrNum, uint64_t value, uint64_t *out)

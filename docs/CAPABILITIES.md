@@ -31,11 +31,10 @@ VM effect; "No" is an unsupported stub. The full status vocabulary is in the
 - [A framework quirk worth knowing](#a-framework-quirk-worth-knowing)
 
 Version caveat: the probe records below were measured on the 2026-11-23 validation build (AMDHV
-0.2.0). The current tree is **v0.6.0** (`CHANGELOG.md`, tag `v0.6.0`; `kext/Makefile` stamps that
-tag into the built `Info.plist`, whose committed fallback is 0.3.0) and was re-validated on
-2026-12-06 on macOS 26.7.3 (SDK 26.5). The current tree's `make test` runs 23 host tests and the
-kext imports 404 symbols; the older counts in the records below are from the 2026-11-23 validation
-build.
+0.2.0). The current tree is **v0.6.2** (`CHANGELOG.md`, tag `v0.6.2`; `kext/Makefile` stamps that
+tag into the built `Info.plist`) and was re-validated on 2026-12-09 on macOS 26 (SDK 26.5). The
+current tree's `make test` runs 23 host tests and the kext imports 403 symbols; the older counts
+in the records below are from the 2026-11-23 validation build.
 
 ## What VZ actually calls
 
@@ -118,9 +117,9 @@ Two answers in that baseline are the visible symptoms of the gaps fixed in this 
 
 | API | AMDHV | Notes |
 | --- | --- | --- |
-| `hv_vm_create` | yes | one VM per task; `HV_VM_ACCEL_APIC` needs boot-arg `amdhv_apic=1`, otherwise `HV_UNSUPPORTED` |
+| `hv_vm_create` | yes | one VM per task; `HV_VM_ACCEL_APIC` needs boot-arg `amdhv_apic=1`, otherwise `HV_UNSUPPORTED`; reserved option bits are ignored; `HV_VM_SPECIFY_MITIGATIONS` with any `HV_VM_MITIGATION_*_ENABLE` bit is `HV_UNSUPPORTED` (AMD SVM cannot enable Intel's per-VM mitigations; specifying none is accepted) |
 | `hv_vm_destroy` | yes | refused while a vCPU or a trap still holds the VM; a live vCPU makes the client answer `HV_ERROR`, and the call succeeds after the last `hv_vcpu_destroy` |
-| `hv_vm_map` / `unmap` / `protect` | yes | map/protect require 4 KiB-aligned ranges, and one map is capped at 16 GiB (`AMDHV_MAP_MAX_SIZE`); unmap accepts sub-page ranges and rounds them to page boundaries |
+| `hv_vm_map` / `unmap` / `protect` | yes | map/protect require 4 KiB-aligned ranges; no single-map-size or total-memory cap, as in AppleHV (`hv_capability` exposes only vCPU/address-space maxima, no memory capability). Registration is lazy: `hv_vm_map` wires nothing, each 2 MiB chunk is prepared and installed on the first guest fault inside it, so untouched guest RAM costs the host nothing. Unmap accepts sub-page ranges and rounds them to page boundaries |
 | `hv_vm_sync_tsc` | yes | handed to vCPUs created later too |
 | `hv_vm_space_create` / `map_space` / `protect_space` / `unmap_space` / `space_destroy` | yes | up to 64 extra address spaces, each with its own NPT root; `space_destroy` answers `HV_BUSY` while a vCPU is bound to it |
 | `hv_vm_add_pio_notifier` / `remove` | yes | xnu `hv_io_notifier_grp_*`; a matching guest `OUT` sends an `hv_ion_message_t` and suppresses the exit; the client needs a send right on the port |
@@ -136,10 +135,10 @@ Two answers in that baseline are the visible symptoms of the gaps fixed in this 
 | `hv_vcpu_run` | yes | blocks until a VM exit; 10 ms host slice |
 | `hv_vcpu_run_until` | yes | finite deadline folded into the slice, reported as exit 52 |
 | `hv_vcpu_interrupt` | yes | IPI to the CPU in the guest |
-| `hv_vcpu_inject_extint` | partial | thread trap 13 sub-op 0 is decoded but still a no-op; requires `amdhv_apic=1` |
-| `hv_vcpu_apic_*` | partial | thread trap 13 sub-ops 1/2/4/6/7 are decoded; get/put state are real, read/write are no-ops; requires `amdhv_apic=1` |
+| `hv_vcpu_inject_extint` | partial | thread trap 13 sub-op 0 carries no vector; with `amdhv_apic=1` it delivers the 8259A model's pending vector into the LAPIC IRR |
+| `hv_vcpu_apic_*` | yes (opt-in) | thread trap 13 wire format decoded live (sub-op byte, arg16 offset/ctrls/flavor, 32-bit value crossing w0/w1): get/put state, read and write are real LAPIC register accesses; `apic_ctrl` stores the flags (`IOAPIC_EOI` converts EOI to a run exit); `trigger_lvt(TIMER)` raises the LVT timer interrupt; LSC stays an accepted no-op (no AMD equivalent); requires `amdhv_apic=1` |
 | `hv_vcpu_get_exec_time` | yes | ro page offset 0, updated after every run |
-| `hv_vcpu_get_idle_time` | yes (0) | ro page offset 8; HLT is a client exit, not emulated in the kernel |
+| `hv_vcpu_get_idle_time` | yes | ro page offset 8; cumulative HLT idle time (halt exit until the client runs the vCPU again) |
 | `hv_vcpu_exit_info` | yes (opt-in APIC) | framework reads the ro page at `+0x20`; the front end publishes `HV_VM_EXITINFO_*` on matching in-kernel APIC events and clears it every run |
 | `hv_vcpu_vmx_status` | `HV_ERROR` | ro page `+0x30` stays 0, i.e. "no extra information", as on Apple |
 | `hv_vmx_read_capability` | yes | the VMX capability words VZ/QEMU build their controls from |
@@ -312,8 +311,9 @@ The rebuilt kext was installed to the EFI partition and loaded after a reboot on
   the `HV_DEADLINE_FOREVER` branch of this path on every run (see the trap table above). The probe
   now reports `run_until(past deadline)` in microseconds with exit 52.
 - `hv_vcpu_get_exec_time` is real: the core accumulates the time spent inside VMRUN and the front
-  end copies it to ro page offset 0 after every run. The probe now shows a non-zero exec time after
-  the HLT run (idle stays 0).
+  end copies it to ro page offset 0 after every run. `hv_vcpu_get_idle_time` (offset 8) accumulates
+  each halt interval from the HLT exit until the client runs the vCPU again; `hvf-probe --idle`
+  verifies it grows across a 250 ms halt.
 
 All three are built, installed and host-tested. Run `./build/hvf-probe` and compare with the
 baseline above: the vCPU count, the `run_until(past deadline)` line and the exec/idle line changed;
@@ -364,9 +364,10 @@ The first slice added a host-testable register model (`kext/Source/arch/ApicStat
 the call return `ok`, and `hvf-probe --apic` exercised all 32 APIC calls under such a VM.
 
 A trap-log capture decoded task trap 10's op codes (`0x6a`–`0x7a` for LAPIC/IOAPIC/AT-PIC and bus
-frequency) and task 11's `(data << 32) | addr` MSI argument. Task traps 10/11 are now wired to the
-register model, and thread trap 13 accepts the ten per-vCPU sub-ops as no-ops after decoding their
-block codes. On the installed kext, `--apic` shows **27 `ok`** answers out of 32 calls; the five
+frequency) and task 11's `(data << 32) | addr` MSI argument. Task traps 10/11 are wired to the
+register model, and thread trap 13's sub-ops are decoded from the live-captured bit-stream encoding
+(read/write are real register accesses, ctrl/trigger_lvt act on the model, LSC stays an accepted
+no-op). On the installed kext, `--apic` shows **27 `ok`** answers out of 32 calls; the five
 `hv_vcpu_exit_*` helpers answer `HV_ERROR` without an exit-info event. The front end now publishes
 `HV_VM_EXITINFO_*` in the ro page, and `--exitinfo-mmio` live-verifies `exit_info`,
 `apic_access_read` and `ioapic_eoi`; INIT/SIPI/#GP publication remains unprobed. IOAPIC get/put
@@ -381,15 +382,15 @@ mask bit appear set. `offsetof` on the macOS 15 SDK gives `ioapic=8`, `apic=8`, 
 The exit helpers never reach a trap: the framework decodes the `HV_VM_EXITINFO_*` payload written
 into the ro page. With no event all six answer `HV_ERROR`; `exit_info`, `apic_access_read` and
 `ioapic_eoi` are live-verified via `hvf-probe --exitinfo-mmio`. LAPIC `get_state`/`put_state` use the SDK layout (state at
-`+8`) and are real; `hv_vcpu_apic_read`/`write` are accepted as no-ops because their private
-argument encoding does not expose the offset/value as plain client-memory words. An earlier
+`+8`) and are real; `hv_vcpu_apic_read`/`write` decode the live-captured bit-stream encoding
+(sub-op byte, arg16 offset, 32-bit value crossing two words, result pointer at bit 72) and are
+real LAPIC register accesses on opt-in VMs. An earlier
 get_state version caused an SMAP panic by copying straight to a user pointer; the current code uses
 `copyout`/`copyin` through a kernel buffer. Guest-visible routing is exercised only for the
 8259A/IOAPIC → LAPIC IRR path above.
 
 Limited to the 8259A/IOAPIC → LAPIC IRR path. See [APIC_PENDING.md](APIC_PENDING.md) for the
-decoded wire format, the verified results, and the single remaining verification step; no further
-reboot is requested until that batch is ready.
+decoded wire format and the verified results.
 
 ## A framework quirk worth knowing
 

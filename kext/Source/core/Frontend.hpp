@@ -6,7 +6,8 @@
  *   amdhv_hv=2        debugging only: answer success to the traps that are not implemented
  *   amdhv_hv_sysctl   write 1 into the variable behind kern.hv_support once the traps are registered (default on)
  *
- * Without amdhv_hv nothing here runs.
+ * Without amdhv_hv nothing here runs. Run-time control (mode/sysctl/TPR shadow)
+ * lives in HvRuntimeControl.hpp.
  */
 #ifndef AMDHV_FRONTEND_HPP
 #define AMDHV_FRONTEND_HPP
@@ -20,16 +21,6 @@ namespace hv {
 void start(com_amdhv_AMDHV *service);
 /* Undoes everything (kext stop). */
 bool stop();   /* false when live VMs prevented the teardown */
-
-/* Run-time control, used by the user client (amd-info hv ...). Mode 0 unregisters, 1 and 2 register (or just change the mode). */
-bool setMode(uint32_t mode);
-bool setSysctl(bool on);
-bool setTprShadow(bool on);      /* offer the TPR shadow to VMs created afterwards */
-bool tprShadow();
-bool fpuCheck();          /* amdhv_fpu_check=1: keep the per-exit FPU round-trip self-check */
-uint32_t mode();
-bool registered();
-bool sysctlTaken();
 
 } // namespace hv
 } // namespace amdhv

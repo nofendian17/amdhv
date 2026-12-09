@@ -73,6 +73,23 @@ split itself removed 1,083 lines from the original `Vm.cpp`.
 > The counts above (393 symbols, 18 host tests) are from the 2026-11-23 change. The current tree
 > imports 404 symbols and runs 23 host tests; the decision itself is unchanged.
 
+## Update 2026-12-08: extract the front-end data model
+The rejected "export internals through a header" option was later taken *partially*: the shared-page
+layout constants and the `HvVm`/`HvVcpu` structures now live in dedicated headers by use case
+(`SharedPageLayout.hpp` for the ABI offsets, `HvVmObjects.hpp` for the objects, `HvReturnCodes.hpp`
+for return codes/entitlements) under `amdhv::hv::detail`, pulled back into `Frontend.cpp`'s
+anonymous namespace with a `using namespace`. Rationale: the offset tables and struct bodies are
+pure layout, and keeping them out of the trap logic makes the behaviour easier to read. The public
+front-end surface is likewise split: `Frontend.hpp` (start/stop lifecycle) vs `HvRuntimeControl.hpp`
+(mode/sysctl/TPR-shadow knobs used by the user client).
+
+What was *not* carried out is the part the rejection was really about: the mutable shared state
+(`gRegistered`, `gLiveVms`, `gSvc`, the trap tables, the callbacks) stays file-local, so no state has
+external linkage and `Frontend.cpp` is still one translation unit. The modified state model is
+`constexpr` constants and POD-like structs, which carry no init-order or linkage hazard. Imported
+symbols stayed at 404 for this change (403 in the current tree after the unrelated memory-cap
+removal) and all 23 host tests pass. `Frontend.cpp` stays whole; this ADR still governs.
+
 ## Related
 
 - [../COMPATIBILITY_CHECKLIST.md](../COMPATIBILITY_CHECKLIST.md) — API and SVM evidence.

@@ -324,19 +324,6 @@ public:
         return limit;
     }
 
-    /* Number of missing page-table pages that [gpa, gpa + size) would need (the root already exists). */
-    size_t missingTables(uint64_t gpa, uint64_t size) const
-    {
-        size_t missing = 0;
-        for (int lvl = 3; lvl >= 1; lvl--) {
-            const uint64_t tableSpan = entrySpan(lvl + 1);
-            for (uint64_t region = gpa & ~(tableSpan - 1); region < gpa + size; region += tableSpan)
-                if (!hasTable(region, lvl))
-                    missing++;
-        }
-        return missing;
-    }
-
     /*
      * Drops everything. `release` is called once per still-mapped page with its
      * owner, so the kext can unpin buffers. The root is kept (and emptied).
@@ -407,15 +394,6 @@ private:
         path[3] = n;
         idx[3]  = indexAt(gpa, 1);
         return n;
-    }
-
-    /* True when the table at `level` (1 = PT ... 3 = PD) along `gpa` exists. */
-    bool hasTable(uint64_t gpa, int level) const
-    {
-        const Node *n = fRoot;
-        for (int lvl = 4; n && lvl > level; lvl--)
-            n = static_cast<const Node *>(n->slot[indexAt(gpa, lvl)]);
-        return n != nullptr;
     }
 
     /* Frees empty tables from path[depth] upwards (never the root) and unhooks them from their parent. */

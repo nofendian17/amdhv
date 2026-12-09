@@ -53,6 +53,36 @@ struct IoApicState {
     uint32_t ioregsel;
 };
 
+/* xAPIC logical destination matching (Intel SDM, logical destination mode):
+ * DFR bit 31 clear is flat mode, where the low byte of LDR is the bitmap of
+ * APIC IDs this LAPIC accepts and any shared bit with the destination matches.
+ * DFR bit 31 set is cluster mode: destination bits 7:4 are the cluster ID and
+ * must equal LDR bits 31:28, and any shared bit between destination bits 3:0
+ * and LDR bits 27:24 matches. `dest` is the 8-bit destination field (MSI
+ * address bits 19:12, or the ICR destination byte). */
+inline bool logicalDestMatches(uint32_t ldr, uint32_t dfr, unsigned dest)
+{
+    dest &= 0xFFu;
+    if ((dfr & 0x80000000u) == 0)
+        return (ldr & dest) != 0;
+    const unsigned cluster = (dest >> 4) & 0xFu;
+    return ((ldr >> 28) & 0xFu) == cluster && (((ldr >> 24) & 0xFu) & (dest & 0xFu)) != 0;
+}
+
+/** Bitmap of the LAPICs whose LDR/DFR match a logical destination byte, bit `apicIds[i]` per LAPIC.
+ * The bit position is the LAPIC's own APIC ID (the vCPU id the client sees), not the array index:
+ * the two come from independent first-free allocations and can diverge under concurrent vCPU
+ * creation. IDs >= 64 (a client-written state can carry any value) never set a bit. */
+inline uint64_t logicalDestBitmap(const uint32_t *ldrs, const uint32_t *dfrs, const uint32_t *apicIds,
+                                  unsigned count, unsigned dest)
+{
+    uint64_t bitmap = 0;
+    for (unsigned i = 0; i < count && i < 64; i++)
+        if (apicIds[i] < 64 && logicalDestMatches(ldrs[i], dfrs[i], dest))
+            bitmap |= 1ull << apicIds[i];
+    return bitmap;
+}
+
 /**
  * @brief Reset the object to a clean state.
  *
@@ -66,7 +96,8 @@ inline void reset(LapicState &s)
         s.lvt[i] = 0;
     s.icr[0] = s.icr[1] = 0;
     s.apic_gpa = s.apic_controls = s.tsc_deadline = 0;
-    s.apic_id = s.ver = s.tpr = s.apr = s.ldr = s.dfr = s.svr = 0;
+    s.apic_id = s.tpr = s.apr = s.ldr = s.dfr = s.svr = 0;
+    s.ver     = 0x50014;   /* xAPIC version 0x14 (low byte), max LVT entry 5 (bits 23:16) */
     s.esr = s.icr_timer = s.dcr_timer = s.ccr_timer = s.esr_pending = 0;
     s.boot_state = 0;
 }
@@ -193,10 +224,14 @@ inline unsigned takeInterrupt(LapicState &s)
  * does not model are accepted but read as zero; the fields a guest actually uses are mapped. */
 inline uint32_t readReg(const LapicState &s, uint32_t off)
 {
+    if (off == 0x020) return s.apic_id << 24;             /* ID (xAPIC: bits 31:24) */
+    if (off == 0x030) return s.ver;                       /* version */
     if (off == 0x080) return s.tpr;
     if (off == 0x090) return s.apr;
     if (off == 0x0A0) return pprClass(s) << 4;
     if (off == 0x0B0) return 0;                          /* EOI is write-only */
+    if (off == 0x0D0) return s.ldr;
+    if (off == 0x0E0) return s.dfr;
     if (off == 0x0F0) return s.svr;
     if (off >= 0x100 && off < 0x180) return s.isr[(off - 0x100) >> 4];
     if (off >= 0x180 && off < 0x200) return s.tmr[(off - 0x180) >> 4];
@@ -205,35 +240,53 @@ inline uint32_t readReg(const LapicState &s, uint32_t off)
     if (off == 0x300) return s.icr[0];
     if (off == 0x310) return s.icr[1];
     if (off >= 0x320 && off <= 0x370 && ((off - 0x320) & 0xF) == 0) return s.lvt[(off - 0x320) >> 4];
+    if (off == 0x380) return s.icr_timer;                /* timer initial count */
+    if (off == 0x390) return s.ccr_timer;                /* timer current count (stored; no timer runs) */
+    if (off == 0x3E0) return s.dcr_timer;                /* divide configuration */
     return 0;
 }
 
 /**
- * @brief Write Reg.
+ * @brief Write Reg. Returns true when a writable register took the value (or the write had its
+ * side effect, EOI/ESR), false for read-only/unknown offsets — the front end reports that as
+ * hv_vcpu_apic_write's no_side_effect output.
  *
  * @param s State object to operate on.
  * @param off Byte offset.
  * @param value Value to apply.
  */
-inline void writeReg(LapicState &s, uint32_t off, uint32_t value)
+inline bool writeReg(LapicState &s, uint32_t off, uint32_t value)
 {
-    if (off == 0x080) s.tpr = value;
-    else if (off == 0x090) { /* APR is read-only */ }
-    else if (off == 0x0B0) setEoi(s, highestIsrVector(s));   /* EOI: clear the highest ISR bit */
-    else if (off == 0x0F0) s.svr = value;
-    else if (off >= 0x100 && off < 0x180) { /* ISR is read-only */ }
-    else if (off >= 0x180 && off < 0x200) { /* TMR is read-only */ }
-    else if (off >= 0x200 && off < 0x280) { /* IRR is read-only */ }
-    else if (off == 0x280) {
+    if (off == 0x020) {   /* ID: xAPIC mode takes bits 31:24, x2APIC (SVR bit 8) the full value */
+        s.apic_id = (s.svr & 0x100) ? value : ((value >> 24) & 0xFF);
+        return true;
+    }
+    if (off == 0x080) { s.tpr = value; return true; }
+    if (off == 0x090) return false;                      /* APR is read-only */
+    if (off == 0x0A0) return false;                      /* PPR is read-only */
+    if (off == 0x0B0) { setEoi(s, highestIsrVector(s)); return true; }   /* EOI */
+    if (off == 0x0D0) { s.ldr = value; return true; }
+    if (off == 0x0E0) { s.dfr = value; return true; }
+    if (off == 0x0F0) { s.svr = value; return true; }
+    if (off >= 0x100 && off < 0x280) return false;       /* ISR/TMR/IRR are read-only */
+    if (off == 0x280) {
         /* xAPIC ESR write: value is ignored; update ESR with errors recorded since the previous
          * write and clear the pending error set. (No error sources are modeled yet, so this clears
          * a stale ESR when no pending errors exist.) */
         s.esr = s.esr_pending;
         s.esr_pending = 0;
+        return true;
     }
-    else if (off == 0x300) s.icr[0] = value;
-    else if (off == 0x310) s.icr[1] = value;
-    else if (off >= 0x320 && off <= 0x370 && ((off - 0x320) & 0xF) == 0) s.lvt[(off - 0x320) >> 4] = value;
+    if (off == 0x300) { s.icr[0] = value; return true; }
+    if (off == 0x310) { s.icr[1] = value; return true; }
+    if (off >= 0x320 && off <= 0x370 && ((off - 0x320) & 0xF) == 0) {
+        s.lvt[(off - 0x320) >> 4] = value;
+        return true;
+    }
+    if (off == 0x380) { s.icr_timer = value; return true; }
+    if (off == 0x390) return false;                      /* current count is read-only */
+    if (off == 0x3E0) { s.dcr_timer = value; return true; }
+    return false;
 }
 
 /** Encode/decode into a KERNEL buffer. The caller then uses copyout/copyin for the user pointer:
@@ -271,9 +324,10 @@ struct IcrDelivery {
     uint64_t rip;        /* SIPI startup RIP (vector << 12) */
 };
 
-/* Decode INIT/SIPI delivery from xAPIC ICR write. Only physical destination mode is resolved for
- * shorthand==0; logical destination mode is left unresolved to avoid wrong targeting (caller must
- * not silently drop an unresolved INIT/SIPI). */
+/* Decode INIT/SIPI delivery from xAPIC ICR write. Physical destination mode is resolved here;
+ * logical destination mode (shorthand==0) is reported unresolved (valid=false, isInitSipi=true)
+ * because resolving it needs every LAPIC's LDR/DFR: the caller resolves it with
+ * logicalDestBitmap() over the VM's LAPIC states. */
 static inline IcrDelivery decodeIcrDelivery(uint32_t icrLow, uint32_t icrHigh, uint8_t selfApicId)
 {
     IcrDelivery d = { false, false, false, 0, 0 };
@@ -329,6 +383,13 @@ inline unsigned atpicPending(const AtpicState &s)
     if (!allowed)
         return 0;
     return (unsigned)s.irq_base + lowestBit8(allowed);
+}
+
+/** Consume a latched 8259A request (the line was acknowledged by delivering its vector). */
+inline void atpicClearRequest(AtpicState &s, unsigned irq)
+{
+    if (irq < 8)
+        s.request &= ~(1u << irq);
 }
 
 /** I/O APIC redirect-table access through the IOREGSEL/IOWIN pair. */
@@ -425,6 +486,7 @@ struct IoapicIntrWire {
     unsigned vector;
     unsigned destination;
     bool     masked;
+    bool     logical;  /* RTE destination-mode bit 11: 0 = physical, 1 = logical (LDR/DFR) */
     bool     valid;
 };
 
@@ -432,7 +494,9 @@ inline IoapicIntrWire decodeIoapicIntr(uint64_t data)
 {
     const unsigned vector = (unsigned)(data & 0xFFull);
     const bool     masked = (data & 0x10000ull) != 0;
-    return { vector, (unsigned)((data >> 56) & 0xFFull), masked, vector >= 16 && vector <= 255 && !masked };
+    const bool     logical = (data & 0x800ull) != 0;
+    return { vector, (unsigned)((data >> 56) & 0xFFull), masked, logical,
+             vector >= 16 && vector <= 255 && !masked };
 }
 
 /* hv_vm_lapic_msi receives an MSI message: address 31:20 = 0xfee, 19:12 = destination, bit 3 =

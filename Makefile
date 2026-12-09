@@ -54,7 +54,8 @@ TEST_BINS := $(addprefix $(BUILD)/,$(TESTS))
 # Sanitizers cover the allocator/rollback and layout tests; fpu_state_test also
 # needs AVX2. These flags are part of each test's contract, not global defaults.
 $(BUILD)/npt_test $(BUILD)/vmx_map_test $(BUILD)/vmcs_state_test \
-$(BUILD)/msr_map_test $(BUILD)/slots_test: TEST_FLAGS := $(SANITIZE)
+$(BUILD)/msr_map_test $(BUILD)/slots_test $(BUILD)/apic_test \
+$(BUILD)/hv_api_constants_test: TEST_FLAGS := $(SANITIZE)
 $(BUILD)/fpu_state_test: TEST_FLAGS := -mavx2 $(SANITIZE)
 
 test: $(TEST_BINS)
