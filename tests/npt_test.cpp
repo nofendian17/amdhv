@@ -72,6 +72,8 @@ bool hwWalk(uint64_t rootPa, uint64_t gpa, uint64_t *hpa, uint32_t *perm)
 {
     uint64_t table = rootPa;
     for (int lvl = 4; lvl >= 1; lvl--) {
+        if (!table)
+            return false;   /* no root / dangling level: the walk faults */
         uint64_t e = ((const uint64_t *)(uintptr_t)table)[indexAt(gpa, lvl)];
         if (lvl > 1) {
             if (!(e & E_P) || !(e & E_RW) || !(e & E_US) || (e & E_NX))
