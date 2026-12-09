@@ -66,7 +66,6 @@ using namespace amdhv::hv::detail;  /* layout/types/constants from FrontendInter
 
 enum { HV_TASK_TRAP = 0, HV_THREAD_TRAP = 1 };
 constexpr unsigned kTraps = 16;                       /* the framework uses indices 0..13 */
-constexpr kern_return_t kHvUnsupportedCode = kHvUnsupported;
 
 bool gRegistered = false;
 uint32_t gMode = 1;          /* 1: answer HV_UNSUPPORTED, 2: answer success so the client goes on and more traps show up */
