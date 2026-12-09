@@ -220,13 +220,18 @@ public:
         fApicLapic = lapic;
         fApicIoApic = ioapic;
     }
+    const amdhv::apic::LapicState *lapicState() const { return fApicLapic; }
+    /* HV_VCPU_ACCEL_RDPMC: clear/set the RDPMC-exit primary control in the VMCS shadow so the
+     * next applyControls() intercepts (or not) guest RDPMC exactly as the create flag asked. */
+    void     setRdpmcAccel(bool accel);
 
     IOReturn getFpu(AMDHVFpuState *out);
     IOReturn setFpu(const AMDHVFpuState *in);
 
     /*
      * hv_vcpu_get_exec_time reads two words straight out of the read-only shared page (offset 0 and
-     * 8) and never traps. The front end copies this into offset 0 after every run.
+     * 8) and never traps. The front end copies exec time into offset 0 after every run and the
+     * accumulated HLT idle time into offset 8.
      */
     uint64_t execTimeNs();
 

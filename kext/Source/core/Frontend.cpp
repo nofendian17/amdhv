@@ -502,6 +502,8 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
             return hvFromIoEarly(err);
         }
         v->cpu->setApicModel(vm->apicAccel, &v->lapic, &vm->ioapic);
+        /* HV_VCPU_ACCEL_RDPMC (hv_vcpu_options_t bit 0): default is RDPMC exiting on. */
+        v->cpu->setRdpmcAccel((a.flags & 1) != 0);
     }
     IOLockLock(vm->lock);
     unsigned id = 0;
