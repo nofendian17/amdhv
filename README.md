@@ -10,7 +10,7 @@ It is a simplified rewrite of the RyzenHV project: native mode only, no shim, no
 > **Experimental.** Test on a USB stick with its own OpenCore EFI first. Keep a working EFI **without**
 > this kext. A kernel bug is a panic.
 
-Current tree: **v0.6.0** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
+Current tree: **v0.6.2** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
 
 ## Documentation
 
@@ -49,7 +49,7 @@ colima), VirtualBox, the Android emulator, or QEMU with `-accel hvf`. See
 ## Build
 
 ```bash
-make test          # 22 host tests, runs anywhere
+make test          # 23 host tests, runs anywhere
 make coverage      # same tests under gcov; data in build/cov/gcov
 make kext tools    # build/AMDHV.kext, build/amd-info, build/hvf-smoke, build/hvf-probe
 ```
@@ -166,8 +166,8 @@ processes can each run a VM, but several at once are less tested than a single o
 ## Limits
 
 - Up to 64 extra address spaces per VM (`hv_vm_space_create`); the 65th returns `HV_NO_RESOURCES`.
-- A single `hv_vm_map` range is capped at 16 GiB, and nested page tables use 4 KiB leaves only (no
-  2 MiB or 1 GiB leaves).
+- `hv_vm_map` has no single-map-size or total-memory cap, as in AppleHV; nested page tables use
+  4 KiB leaves only (no 2 MiB or 1 GiB leaves).
 - Hosts with more than 64 logical CPUs enable SVM on the first 64 only (`AMDHV_MAX_CPUS`). The kick IPI uses a 64-bit CPU mask, so raising this limit without changing that mechanism would silently drop `hv_vcpu_interrupt` on CPU 64+. A VM is capped at 64 vCPUs by Apple's API (`AMDHV_MAX_VCPUS_PER_VM`).
 - Sleep/wake with a running VM works on the validation host (v0.6.0: a live
   Virtualization.framework guest survives S3 — see [docs/SLEEP_S3.md](docs/SLEEP_S3.md)).

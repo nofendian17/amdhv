@@ -20,7 +20,7 @@ action by itself** — each stage needs a human decision.
 | Gate | Evidence | Status |
 | --- | --- | --- |
 | Host tests | `make test`: 23/23 | Green |
-| Kext build | `make kext`, `check-kext-symbols`: 404/404 symbols resolve | Green |
+| Kext build | `make kext`, `check-kext-symbols`: 403/403 symbols resolve | Green |
 | Public API probe | `hvf-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
 | APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, 5 `HV_ERROR`; `--apic-inject` reaches all three handlers | Green (last recorded 2026-11-26) |
 | PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (last recorded 2026-11-26) |

@@ -5,7 +5,9 @@ probes, and the gaps that remain. It exists so the next change can be checked in
 of one reboot per unknown.
 
 **Status:** the APIC path is opt-in (`amdhv_apic=1`). A default VM answers `HV_UNSUPPORTED` for the
-APIC family. `hv_vcpu_apic_read`/`write` are compatibility no-ops by design; the implemented calls are
+APIC family (`read`/`write`/`ctrl`/`trigger_lvt` gate on the accel flag). `hv_vcpu_apic_read`/`write`
+are real register accesses on opt-in VMs — the thread-13 encoding was decoded live on 2026-12-09
+(see below) and round-trips were verified (LDR, TPR). The implemented calls are
 listed below. See [COMPATIBILITY_CHECKLIST.md §1.5](COMPATIBILITY_CHECKLIST.md#15-apic-family-33--opt-in)
 for the per-call matrix.
 
@@ -29,42 +31,51 @@ for the per-call matrix.
 | Guest interrupt delivery | `--apic-run`: IRQ0 → vector `0x30`, guest exits at handler RIP `0x1200` |
 | SMAP panic | caused by `memcpy` to a user pointer in get_state; fixed with `copyout`/`copyin` via a kernel buffer |
 | Failures after last reboot | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 |
-| Full probe | `79 of 79`, `hvf-smoke` `PASS`, `make test` 18/18 (at the time; the current tree runs 22) |
+| Full probe | `79 of 79`, `hvf-smoke` `PASS`, `make test` 18/18 (at the time; the current tree runs 23) |
+| `apic_read`/`write` wire decode (2026-12-09) | bit-stream layout below; LDR/TPR round-trips verified live (`write 0xD0=0x80123456` → `read 0xD0=0x80123456`) |
 
 ## Decoded thread-13 wire format
 
 Pointer words are shifted left 8; low byte is a tag:
 
+Pointer words are shifted left 8; low byte is a tag. Read/write/ctrl/trigger_lvt pack their
+argument into the same stream (decoded live 2026-12-09 by logging the raw words for calls with
+distinct known values): byte 0 = sub-op, bytes 1–2 = arg16 (APIC offset / ctrls / LVT flavor),
+bits 40–71 = the 32-bit value (`apic_write` only, crossing w0/w1), result pointer at bit 72
+(`w1 >> 8`). Matching a 16-bit tag conflates arg16's low byte with the tag and breaks every
+offset except 0x80 — that was the earlier decoder's bug.
+
 | Tag | Call | Notes |
 | --- | --- | --- |
-| `0` | `hv_vcpu_inject_extint` | no vector supplied |
-| `0x8001` | `hv_vcpu_apic_read` | `p1` = result, `p2`/`p3` = argument chain |
-| `0x8002` | `hv_vcpu_apic_write` | `p1` = bool, `p2` = offset chain, `p3` = value chain |
+| `0` | `hv_vcpu_inject_extint` | no vector supplied (all words zero) |
+| `1` (`0x8001` at offset 0x80) | `hv_vcpu_apic_read` | arg16 = offset; result pointer = `w1 >> 8` |
+| `2` (`0x8002` at offset 0x80) | `hv_vcpu_apic_write` | arg16 = offset; value at bits 40–71; bool pointer = `w1 >> 8` |
 | `0xe003` | `hv_vcpu_apic_put_state` | pointer = `w0 >> 8`; ext state at `+8` |
 | `0xe004` | `hv_vcpu_apic_get_state` | same |
-| `0x0006` | `hv_vcpu_apic_ctrl` | controls behind `p1` |
-| `0x0107` | `hv_vcpu_apic_trigger_lvt` | no vector supplied |
-| `0x0005` | LSC enter / invalidate | no-op |
+| `6` | `hv_vcpu_apic_ctrl` | ctrls in arg16 (bits 8–15) |
+| `7` | `hv_vcpu_apic_trigger_lvt` | flavor in arg16 (1 = TIMER) |
+| `5` | LSC enter / invalidate | no-op (no AMD equivalent) |
 
-Observed pointer chain for `apic_write` (run at uptime 60s):
+Captured `apic_write` words (offset 0x80): value `0x11223344` → `w0=0x2233440000008002`,
+`w1&0xFF=0x11`; value `0xAABBCCDD` → `w0=0xbbccdd0000008002`, `w1&0xFF=0xaa`. I.e. the value's
+top byte lands in `w1`'s low byte and the result pointer starts at bit 72. `apic_ctrl` with
+`IOAPIC_EOI|NO_TIMER` (0xC) → `w0=0xc06`; `trigger_lvt(TIMER)` → `w0=0x107`.
 
-```
-p2 = 0x7ff7bacc5bc0 -> inner 0x7ff7bacc5d80
-p3 = 0x7ff7bacc5ae0 -> inner 0x7ff7bacc5b50
-single deref: off = 0xbacc5d80, val = 0xbacc5b80   (pointer low halves)
-double deref: off = 0, val = 0xbacc5b80            (still a pointer low half)
-```
-
-Conclusion: the offset/value are not present as plain words in client memory, so further decoding
-would be guesswork with a reboot per attempt. `hv_vcpu_apic_read`/`write` are therefore accepted as
-**compatibility no-ops** (read returns zero) and are not claimed as semantically implemented.
+Conclusion (updated): the offset/value **are** present as plain fields once the bit-stream
+layout is known. `hv_vcpu_apic_read`/`write` are implemented for real on opt-in VMs (gated on
+the accel flag, `HV_UNSUPPORTED` on default VMs), with `no_side_effect` reported from the
+register model's applied/not-applied result.
 `get_state`/`put_state` use the stable SDK struct layout and are implemented for real.
 
 ## Still open
 
-1. **No further reboot is required for correctness.** The final build accepts all 32 APIC calls;
-   `apic_read`/`write` are no-ops by design, documented as such. Install it whenever convenient and
-   optionally confirm `hvf-probe --apic` shows no `HV_ERROR` besides the five `exit_*` helpers.
+1. **Remaining APIC gaps.** The build accepts all 32 APIC calls; `apic_read`/`write` are real
+   (see above). Still open: LSC sub-ops are accepted no-ops (no AMD equivalent);
+   `inject_extint` delivers only the 8259A model's pending vector on opt-in VMs (the encoding
+   carries no vector, and Apple's stored-vector model is not replicated); no APIC timer runs,
+   so `hv_vm_set_apic_bus_freq` only records the value and `HV_APIC_CTRL_NO_TIMER` behavior is
+   inherent; `apic_ctrl`'s `EOI_ICR_TPR`/`GUEST_IDLE` MSR paths are not modelled. Confirm with
+   `hvf-probe --apic` showing no `HV_ERROR` besides the five `exit_*` helpers.
 2. **Five `hv_vcpu_exit_*` helpers** answer `HV_ERROR` and never reach a trap, even with
    `HV_VM_ACCEL_APIC`. They are a framework-to-client notification mechanism, not a provider call:
    the provider would have to synthesize the matching APIC exit first, and the kernel never exposes

@@ -49,10 +49,10 @@ for the commands that reproduce each claim. The shorter, client-facing view is
 | Item | Value |
 | --- | --- |
 | Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241); re-validated on macOS 26.7.3 (Tahoe, SDK 26.5) |
-| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`) |
-| Current tree | **v0.6.0** (`CHANGELOG.md`, tag `v0.6.0`; `Info.plist` fallback 0.3.0, stamped from tag at build time) |
+| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`); **0.6.2** on 2026-12-09 (UUID `F164CD93`, Apple-parity batch: lazy fault-in, APIC wire decode, vm_create flags, idle time) |
+| Current tree | **v0.6.2** (`CHANGELOG.md`, tag `v0.6.2`; `Info.plist` fallback 0.6.2, stamped from tag at build time) |
 | Host tests | `make test` → **23/23** (lifetime fix added `vm_target_policy_test`; API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`) |
-| Kext build | `make kext tools` → **404** imported symbols resolve (was 398); no ABI change |
+| Kext build | `make kext tools` → **403** imported symbols resolve (was 404 before the memory-cap removal); no ABI change |
 | Historical figures | `18 tests` / `18/18` (0.2.0), `20/20` and `21/21` (0.3.x), `22/22` (0.5.x) in the records below belong to earlier builds |
 
 `79 of 79` in `hvf-probe --matrix` means **all 79 calls were probed and answered**, not that all 79
@@ -87,11 +87,11 @@ and answered `HV_UNSUPPORTED` (mode 2 answers success for debugging only).
 | API | Status | Answered by | What AMDHV does on Ryzen |
 | --- | --- | --- | --- |
 | `hv_capability` | **Yes** | Framework | Returns `VCPUMAX=64`; `HV_CAP_ADDRSPACEMAX` also verified as `64` (direct call: `ret=0`, `value=64`). |
-| `hv_vm_create` | **Yes** | Trap 0 | Requires the hypervisor entitlement (`HV_DENIED` otherwise); one VM per task; `HV_VM_ACCEL_APIC` (`1<<10`) refused unless `amdhv_apic=1`. |
+| `hv_vm_create` | **Yes** | Trap 0 | Requires the hypervisor entitlement (`HV_DENIED` otherwise); one VM per task; `HV_VM_ACCEL_APIC` (`1<<10`) refused unless `amdhv_apic=1`; reserved option bits are ignored, and `HV_VM_SPECIFY_MITIGATIONS` with any enable bit is `HV_UNSUPPORTED` instead of silently dropped (specifying no mitigations is accepted). |
 | `hv_vm_destroy` | **Yes** | Trap 1 | Refused while a vCPU/trap still holds the VM; client sees `HV_ERROR` with a live vCPU. |
 | `hv_vm_space_create` | **Yes** | Trap 2 | Up to 64 extra spaces, each with its own NPT root (`SpacePool.hpp`). |
 | `hv_vm_space_destroy` | **Yes** | Trap 3 | `HV_BUSY` while a vCPU is bound; unmaps/unpins pages. |
-| `hv_vm_map` | **Yes** | Trap 4 | Pins caller pages; 4 KiB aligned; single-map cap 16 GiB. SDK `UEXEC`/`MAXPROT*` flag bits are accepted and ignored. |
+| `hv_vm_map` | **Yes** | Trap 4 | Registers caller pages lazily (2 MiB chunks wired and installed on first guest fault, as AppleHV installs stage-2 entries); 4 KiB aligned; no single-map or total-memory cap (the SDK exposes no memory capability — only `HV_CAP_VCPUMAX`/`HV_CAP_ADDRSPACEMAX`); a chunk that cannot be wired fails from `prepare()`/allocation at fault time. SDK `UEXEC`/`MAXPROT*` flag bits are accepted and ignored. |
 | `hv_vm_unmap` | **Yes** | Trap 5 | Accepts sub-page ranges and rounds to page boundaries (needed by QEMU TPM). |
 | `hv_vm_protect` | **Yes** | Trap 6 | 4 KiB aligned; W/X imply R; SDK `UEXEC`/`MAXPROT*` flag bits are accepted and ignored. Adding W is refused (`HV_DENIED`) for a range the client mapped read-only: `mapDescriptorLocked()` falls back to a read-only wiring when the buffer cannot be pinned for writing, and re-adding W would let the guest write memory the client itself cannot. |
 | `hv_vm_map_space` | **Yes** | Framework → kext | Same as `hv_vm_map` into a named space. |
@@ -112,7 +112,7 @@ and answered `HV_UNSUPPORTED` (mode 2 answers success for debugging only).
 | `hv_vcpu_interrupt` | **Yes** | Trap 13 | Raises kick flag and sends an IPI to the CPU inside VMRUN. |
 | `hv_vcpu_invalidate_tlb` | **Yes** | Thread trap 2 | Schedules ASID-aware flush for the vCPU's next entry. |
 | `hv_vcpu_get_exec_time` | **Yes** | Shared page (offset 0) | Updated after every run; no trap. |
-| `hv_vcpu_get_idle_time` | **Yes** | Shared page (offset 8) | Returns 0; HLT is a client exit, not emulated in-kernel. |
+| `hv_vcpu_get_idle_time` | **Yes** | Shared page (offset 8) | Cumulative HLT idle time: the front end stamps each HLT exit and counts until the client runs the vCPU again. |
 | `hv_vcpu_vmx_status` | **No** | Framework | Read-only page is zero ("no extra information") → `HV_ERROR`, as on Apple. |
 
 ### 1.3 Registers, MSRs, FP state and TSC (11)
@@ -159,7 +159,7 @@ event all six exit-info helpers answer `HV_ERROR`, as on Apple; with a real IOAP
 | API | Status (default → opt-in) | Answered by | What AMDHV does |
 | --- | --- | --- | --- |
 | `hv_vm_lapic_set_intr` | `HV_UNSUPPORTED` → **Yes (verified 2026-11-26)** | Trap 10 `0x6a` | Decodes `vcpu` (arg word `a` low half), `vector` (`a` bits 32..39) and trigger (`b` low byte) from the framework's wire format; sets that vCPU's LAPIC IRR. The LAPIC arbiter (AMD APM Vol.2 ch.16) feeds VM-entry event injection; `--apic-inject` reaches the `0x30` handler. |
-| `hv_vm_lapic_msi` | `HV_UNSUPPORTED` → **Yes (verified 2026-11-26)** | Trap 11 | Decodes `arg = (data << 32) | addr` as an MSI message (address `31:20 = 0xfee`, destination `19:12`, redirection hint bit 3, logical-mode bit 2; data `7:0` = vector) and sets IRR on the addressed LAPIC(s). Redirection hint or destination `0xff` reaches all vCPUs; logical mode uses the flat `LDR` bitmap (cluster DFR not emulated). `--apic-inject` reaches the `0x60` handler. |
+| `hv_vm_lapic_msi` | `HV_UNSUPPORTED` → **Yes (verified 2026-11-26)** | Trap 11 | Decodes `arg = (data << 32) | addr` as an MSI message (address `31:20 = 0xfee`, destination `19:12`, redirection hint bit 3, logical-mode bit 2; data `7:0` = vector) and sets IRR on the addressed LAPIC(s). Redirection hint or destination `0xff` reaches all vCPUs; logical mode matches each target's LDR/DFR (flat and cluster modes, `logicalDestMatches()`); the IOAPIC `send_ioapic_intr` RTE destination-mode bit selects the same matching. `--apic-inject` reaches the `0x60` handler. |
 | `hv_vm_ioapic_assert_irq` | `HV_UNSUPPORTED` → **Yes** | Trap 10 | Real IOAPIC model (`ApicState.hpp`). |
 | `hv_vm_ioapic_deassert_irq` | `HV_UNSUPPORTED` → **Yes** | Trap 10 | Real IOAPIC model. |
 | `hv_vm_ioapic_pulse_irq` | `HV_UNSUPPORTED` → **Yes** | Trap 10 | Assert + deassert. |
@@ -174,10 +174,10 @@ event all six exit-info helpers answer `HV_ERROR`, as on Apple; with a real IOAP
 | `hv_vm_atpic_port_write` | `HV_UNSUPPORTED` → **Yes** | Trap 10 | Writes PIC port/mask. |
 | `hv_vm_atpic_get_state` | `HV_UNSUPPORTED` → **Yes** | Trap 10 | SDK 8259A state layout. |
 | `hv_vm_atpic_put_state` | `HV_UNSUPPORTED` → **Yes** | Trap 10 | SDK 8259A state layout. |
-| `hv_vm_set_apic_bus_freq` | `HV_UNSUPPORTED` → **No-op** | Trap 10 | Success; no APIC timer emulation. |
-| `hv_vcpu_inject_extint` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded but not injected into the guest. |
-| `hv_vcpu_apic_read` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Private encoding not decoded; read returns 0. |
-| `hv_vcpu_apic_write` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Private encoding not decoded; no side effect. |
+| `hv_vm_set_apic_bus_freq` | `HV_UNSUPPORTED` → **Yes (stored)** | Trap 10 | Value (16 MHz–2 GHz window in arg `a`, else `b`) recorded on the VM; no APIC timer runs yet, so it has no timing effect. |
+| `hv_vcpu_inject_extint` | `HV_UNSUPPORTED` → **Partial** | Thread trap 13 | The encoding carries no vector (word 0 is 0). With `amdhv_apic=1` the pending 8259A vector is delivered into the LAPIC IRR; otherwise accepted as a no-op. |
+| `hv_vcpu_apic_read` | `HV_UNSUPPORTED` → **Yes** | Thread trap 13 | Bit-stream decoded live (sub-op byte, arg16 offset at bits 8–23, result pointer at bit 72): returns the modelled register via `readReg()`. |
+| `hv_vcpu_apic_write` | `HV_UNSUPPORTED` → **Yes** | Thread trap 13 | Same encoding; the 32-bit value sits at bits 40–71 crossing w0/w1. Writes apply via `writeReg()`; `no_side_effect` reports read-only/unknown offsets. |
 | `hv_vcpu_apic_get_state` | `HV_UNSUPPORTED` → **Yes (0.3.3)** | Thread trap 13 | Real LAPIC state, SDK layout, `copyout` from a kernel buffer; verified after the 2026-11-26 reboot. |
 | `hv_vcpu_apic_put_state` | `HV_UNSUPPORTED` → **Yes (0.3.3)** | Thread trap 13 | Real LAPIC state, `copyin` into a kernel buffer; same tag fix, verified after the reboot. |
 | `hv_vcpu_exit_info` | **Yes (framework page)** | Framework | Reads `HV_VM_EXITINFO_*` from ro page `+0x20`; the front end clears it every run and publishes it when the in-kernel APIC handles a matching event. |
@@ -189,8 +189,8 @@ event all six exit-info helpers answer `HV_ERROR`, as on Apple; with a real IOAP
 | `hv_vcpu_apic_lsc_enter_r32` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded and accepted; no deeper effect. |
 | `hv_vcpu_apic_lsc_enter_imm32` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded and accepted; no deeper effect. |
 | `hv_vcpu_apic_lsc_invalidate` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded and accepted; no deeper effect. |
-| `hv_vcpu_apic_ctrl` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded and accepted; no deeper effect. |
-| `hv_vcpu_apic_trigger_lvt` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded and accepted; no deeper effect. |
+| `hv_vcpu_apic_ctrl` | `HV_UNSUPPORTED` → **Yes (stored)** | Thread trap 13 | ctrls (arg16) stored in `apic_controls`; `HV_APIC_CTRL_IOAPIC_EOI` converts EOI handling into a run exit. `NO_TIMER` is inherent (no timer runs); `EOI_ICR_TPR`/`GUEST_IDLE` MSR paths are not modelled. |
+| `hv_vcpu_apic_trigger_lvt` | `HV_UNSUPPORTED` → **Yes** | Thread trap 13 | flavor arg16 must be TIMER (1), else `HV_BAD_ARGUMENT`; raises the LVT timer vector into IRR when unmasked/fixed. |
 
 Note: the five exit helpers are **not** traps — the framework decodes a payload the provider writes
 into the vCPU's read-only page. The wire layout was recovered with `hvf-probe --exitinfo` (code at
@@ -216,7 +216,7 @@ that `Npt::lookup()` strips.
 | --- | --- |
 | Entitlements | Apple requires `com.apple.security.hypervisor`. AMDHV checks it (and the legacy `com.apple.vm.hypervisor`) in `hv_vm_create` and returns `HV_DENIED` otherwise. The repo tools are signed with the entitlement. |
 | `hv_vm_destroy` | Client-visible answer with a live vCPU is `HV_ERROR`, not `HV_BUSY`; call after the last `hv_vcpu_destroy`. |
-| Limits | 64 vCPUs (65th → `HV_ERROR`), 64 address spaces (65th → `HV_NO_RESOURCES`), 16 GiB per single map. |
+| Limits | 64 vCPUs (65th → `HV_ERROR`), 64 address spaces (65th → `HV_NO_RESOURCES`). No memory-size cap, as in AppleHV. |
 | `HV_CAP_ADDRSPACEMAX` | Verified directly on this host: success, value 64. It is framework-side, not a kext trap. |
 | Shared-page helpers | Register/MSR/VMCS/FP queries do not reach the kernel; look at `Frontend.cpp` flag bits (`0x01` slots, `0x04` MSRs, `0x40` DRs, `0x80` FP, `0x100` TSC). |
 | Conflicting TSC writers | **Fixed in tree:** `hv_vm_sync_tsc` clears the pending relative flag in each vCPU's rw slice and bumps a VM-wide sync generation. Each vCPU records the generation its VMCB has applied, so a sync that lands before, during or between runs reaches that vCPU on its next run and wins over a stale relative request. `tsc_offset_test` covers the decision. |
@@ -309,7 +309,7 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | --- | --- | --- | --- |
 | P0 | `waitForSystemMapper` at boot | **Done** | All physical allocations pass `kIOMemoryMapperNone`. |
 | P0 | APIC get/put-state tag | **Done** | Decode the tag from the low byte of word 0. Host test covers the observed `0x9004` encoding; `hvf-probe --apic` answers `ok` for both calls on the post-reboot validation build. |
-| P0 | Direct LAPIC injection (`0x6a`/`0x73`, MSI trap 11) | **Done, verified 2026-11-26** | The two task-trap-10 opcodes were reversed: `0x6a` was a no-op and `0x73` read the vector from an opaque framework cookie; MSI was a separate no-op. Decoders live in `ApicState.hpp` with host tests in `apic_test.cpp` (a mutation of the destination shift fails the test); the new LAPIC APIC ID is the vCPU id so IOAPIC/MSI destinations route correctly. `hvf-probe --apic-inject` went from `MISSED` on the old kext (UUID `E359D76F`) to all three handlers reached on the installed build (UUID `A5468CB4`). A separate two-vCPU probe confirmed `lapic_set_intr(1, 0x30)` and MSI with physical destination 1 set IRR only on vCPU 1, while `send_ioapic_intr(0xff…)` and MSI with the redirection hint set it on both. Logical MSI mode uses the flat `LDR` bitmap; DFR cluster mode is not emulated. |
+| P0 | Direct LAPIC injection (`0x6a`/`0x73`, MSI trap 11) | **Done, verified 2026-11-26** | The two task-trap-10 opcodes were reversed: `0x6a` was a no-op and `0x73` read the vector from an opaque framework cookie; MSI was a separate no-op. Decoders live in `ApicState.hpp` with host tests in `apic_test.cpp` (a mutation of the destination shift fails the test); the new LAPIC APIC ID is the vCPU id so IOAPIC/MSI destinations route correctly. `hvf-probe --apic-inject` went from `MISSED` on the old kext (UUID `E359D76F`) to all three handlers reached on the installed build (UUID `A5468CB4`). A separate two-vCPU probe confirmed `lapic_set_intr(1, 0x30)` and MSI with physical destination 1 set IRR only on vCPU 1, while `send_ioapic_intr(0xff…)` and MSI with the redirection hint set it on both. Logical destinations match LDR/DFR in both flat and cluster modes (`logicalDestMatches()`/`logicalDestBitmap()` in `ApicState.hpp`, host-tested in `apic_test.cpp`); guest ICR INIT/SIPI in logical mode resolves its target bitmap the same way instead of falling through unserved. |
 | P0 | EFER.SVME readback after WRMSR | **Partly verified on 0.3.3** | `enableAction()` and `ensureThisCpu()` read EFER back; a CPU that ignored SVME (APM §15.30.1 MBZ while `SVMDIS=1`) is not counted active and guest entry returns `kIOReturnNotReady`. A post-reboot `amd-info selftest` confirmed SVME and `VM_HSAVE_PA` on 12/12 CPUs (`enableFailures = 0`), but a CPU silently ignoring the SVME write cannot be forced on this host. |
 | P0 | `setSpace` / `spaceDestroy` race | **Partly verified on 0.3.3** | `setSpace()` now holds `fRw` read across the root lookup and the `fSpace`/`nestedCr3` bind, so `spaceDestroy()` (write lock) can no longer free the NPT root between them. A post-reboot probe confirmed `HV_BUSY` while bound and success after unbind; the concurrent race itself was not forced. |
 | P0 | `tVmDestroy` double-free / traps on a dying VM | **Partly verified on 0.3.3** | Destroy is claimed under `vm->lock` (second destroy gets `HV_BUSY`); `tVmSyncTsc` and `tVcpuInterrupt` now `vmPin()`/`vmUnpin()` like the other per-VM traps. A post-reboot probe confirmed destroy with a live vCPU is refused (`HV_ERROR`) and a second destroy is refused; the concurrent trap/destroy interleaving was not forced. |
@@ -336,16 +336,16 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | P1 | PAUSE filter threshold | **Done** | 3000 / 128, CPUID-gated. |
 | P1 | 2 MiB NPT leaves | **Deferred** | Needs physically contiguous 2 MiB windows; anonymous user memory rarely provides them. |
 | P2 | `hv_vm_space_*` family | **Done** | 64 spaces, real NPT roots, `HV_BUSY` while bound. |
-| P2 | Per-VM wired memory / NPT table cap | **Done** | A client could pin all of host memory or grow the NPT without bound. `mapDescriptorLocked()` now refuses a range once the live backing count, mapped bytes (75% of `max_mem`) or page-table pages would exceed the per-VM limit. `Table::nextMapped()`/`missingTables()` bound the sparse walks, and `npt_test::testSparseWalk` covers them. |
+| P2 | Memory-map caps vs AppleHV | **Closed by removal** | AMDHV previously imposed a 16 GiB single-map cap, a per-VM 75%-of-`max_mem` wired-memory cap, a backing-count cap and a host-wide wired budget. None exist in AppleHV: `hv_capability` enumerates only `HV_CAP_VCPUMAX`/`HV_CAP_ADDRSPACEMAX` and the `hv_vm_map` contract requires only alignment and a single VM region, so all four caps were removed. Failure now comes naturally from `prepare()`/descriptor/table allocation (`HV_NO_RESOURCES`). Registration is also lazy as on AppleHV: `hv_vm_map` records 2 MiB chunks without wiring, and a chunk is prepared and installed on the first guest fault inside it (`faultInLazyGpa()` in the VmRun NPF path), so untouched guest RAM costs the host nothing and a VM larger than free RAM can still boot. |
 | P2 | PIO notifier | **Done, verified 2026-11-26** | Each VM owns an xnu `hv_ion_grp_t` (freed with the VM); task traps 8/9 add/remove entries, and an `OUT` exit matching an entry fires `hv_io_notifier_grp_fire()` and steps over the instruction. `hvf-probe --pio-notifier` receives `addr=0x3f8 size=1 value=0x42` and ends at the following HLT. VZ still uses I/O exits; only an IN still goes to the client. |
-| P2 | Full APIC semantics | **Open** | `inject_extint` and most sub-ops still no-ops; opt-in only. |
+| P2 | Full APIC semantics | **Mostly done** | read/write/ctrl/trigger_lvt decoded live and implemented for opt-in VMs; `inject_extint` delivers the 8259A pending vector (the encoding carries no vector); LSC sub-ops stay accepted no-ops (no AMD equivalent); no APIC timer runs, so `HV_APIC_CTRL_NO_TIMER` behavior is inherent and `set_apic_bus_freq` only records the value. |
 | P2 | `hv_vcpu_flush` | **Closed by design** | Apple deprecated it; use `hv_vcpu_invalidate_tlb`. |
 | P3 | AVIC, VGIF, LBRV, SVML, TSC scaling, large NPT leaves | **Open** | Would change the model; not reachable from current clients. |
 
 The 0.3.3 rows were recorded after the 2026-11-26 reboots (UUID `642B927D`); older recorded builds
 stamped 0.3.2 predate the `v0.3.3` tag. Rows marked "Loaded 0.3.3, path untested" contain fixes
 that were present in that kext but whose specific code path had not been exercised on hardware. The
-current tree is **v0.6.0**, re-validated on 2026-12-06 (see [§5](#5-verification-commands-and-recorded-evidence));
+current tree is **v0.6.2**, re-validated on 2026-12-09 (see [§5](#5-verification-commands-and-recorded-evidence));
 that run re-ran the standard suite, not each individual path below, so read the 0.3.3 labels as the
 build the evidence belongs to rather than as the current version.
 
@@ -358,7 +358,7 @@ Acceptance for any change: host test + `hvf-probe` (if API surface changes) + on
 
 | Command | Purpose |
 | --- | --- |
-| `make test` | 22 host tests; runs anywhere. |
+| `make test` | 23 host tests; runs anywhere. |
 | `make kext tools` | builds `AMDHV.kext`, `amd-info`, `hvf-smoke`, `hvf-probe`. |
 | `sudo build/amd-info selftest` | verifies `EFER.SVME` / `VM_HSAVE_PA` on every CPU. |
 | `sudo build/amd-info stats` | `enableFailures`, `vmInvalidExits`, `assertFailures`, `vmFpuMismatches` must stay 0. |
@@ -389,6 +389,7 @@ A kext change needs a reboot; the running kext cannot be replaced in place.
 | S3 cycle 2026-12-06 02:13 (kext 0.5.1, suspend-wait fix, UUID `5B9823A3`) | **PASS with live guest** — Normal Sleep, `sleepEvents` 0 -> 1, `wakeEvents` 0 -> 1, `assertFailures` 0, `vmInvalidExits` 0, `hvf-smoke` PASS | `sleep_abs_time` 0 -> 334199907883 (`--settle 45`). Virtualization.framework guest (pid 1191) kept running across S3: same pid after wake, no new crash reports, `vmRuns` still increasing seconds after wake. An attempt at 02:10 with `--settle 25` aborted during `darkwakelinger` (`DarkWake from Invalid`, counters untouched, `WillSleep` never delivered); 45 s passes reliably. See `docs/SLEEP_S3.md`. |
 | S3 cancel attempts 2026-12-06 02:29-02:32 (kext 0.5.1, suspend-wait fix) | **No cancel-after-WillSleep reachable via demand sleep; guest unharmed in all attempts** | `PreventSystemSleep` assertion on the `sleepEvents` flip and at +33 s arrived too late (real S3 cycles, `sleepEvents`/`wakeEvents` +1 each, 4 total for the boot); at +30 s it vetoed before `WillSleep` (counters untouched). Per XNU, post-`WillSleep` cancel balances via `SystemHasPoweredOn` to root-domain priority clients (`tellChangeUp`), and `WillNotSleep` only fires when nothing was torn down (`cancelSuspend()` no-ops). `vmInvalidExits`/`assertFailures` stayed 0; no new crash reports (latest still 01:52, pre-reboot); boot time unchanged. See `docs/SLEEP_S3.md`. |
 | Post-reboot 2026-12-06 02:58 (v0.6.0, UUID `56DCF586`) | `make test` 23/23, `make kext` clean (404 symbols), `amd-info selftest` 12/12, `hvf-smoke` PASS, `kern.hv_support=1` | First run of the `suspendWait()`-extraction build: one full S3 cycle with a live guest (pid 1174) PASS — Normal Sleep, `sleepEvents`/`wakeEvents` 0 -> 1, same pid after wake, no new crash reports. See `docs/SLEEP_S3.md`. |
+| Post-reboot 2026-12-09 (v0.6.2, UUID `F164CD93`) | `make test` 23/23, `make kext` clean (403 symbols), `hvf-smoke` PASS, `--matrix` 79/79, `--idle` PASS, `--apic-inject` 3/3 handlers, Kiri/VZ container run PASS, `vmInvalidExits`/`assertFailures`/`vmFpuMismatches` 0 | Apple-parity batch: memory caps removed, lazy fault-in registration, `hv_vm_create` flag validation, real idle time, thread-13 wire decode (apic_read/write round-trips), DFR cluster destinations, RDPMC create flag, stored bus frequency. |
 
 Open issues and their root-cause notes (thread-trap labels, `waitForSystemMapper`, QEMU boot key,
 host RTC, TSC write hazard, ASID/clean-bit/space ABI checks, S3 procedure) are kept in the git
