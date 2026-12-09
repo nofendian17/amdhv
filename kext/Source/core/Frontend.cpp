@@ -1669,8 +1669,14 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
             amdhv::apic::setIrr(vcpu->lapic, w.vector);
         break;
     }
-    case 0x7a: break;                       /* APIC bus frequency: no timer emulation yet */
-    default: IOLockUnlock(vm->lock); vmUnpin(vm); return kHvUnsupportedCode;
+    case 0x7a: {                        /* hv_vm_set_apic_bus_freq(freq): recorded for the APIC timer model */
+        const uint64_t lo = 16000000ull, hi = 2000000000ull;
+        const uint64_t freq = (x.a >= lo && x.a <= hi) ? x.a : (x.b >= lo && x.b <= hi) ? x.b : 0;
+        if (freq)
+            vm->apicBusFreq = freq;
+        break;
+    }
+    default: IOLockUnlock(vm->lock); vmUnpin(vm); return kHvUnsupported;
     }
     IOLockUnlock(vm->lock);
     vmUnpin(vm);
