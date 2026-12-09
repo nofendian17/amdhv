@@ -1649,9 +1649,11 @@ kern_return_t tIntCtl(void *target, uint64_t arg)
             HvVcpu *vcpu = vm->vcpu[id];
             if (!vcpu || !vcpu->cpu)
                 continue;
-            if (w.destination != 0xFF && vcpu->lapic.apic_id != w.destination)
-                continue;
-            amdhv::apic::setIrr(vcpu->lapic, w.vector);
+            const bool selected = w.destination == 0xFF ||
+                                  (w.logical ? amdhv::apic::logicalDestMatches(vcpu->lapic.ldr, vcpu->lapic.dfr, w.destination)
+                                             : vcpu->lapic.apic_id == w.destination);
+            if (selected)
+                amdhv::apic::setIrr(vcpu->lapic, w.vector);
         }
         break;
     }
@@ -1693,8 +1695,7 @@ kern_return_t tLapicMsi(void *target, uint64_t arg)
                 continue;
             bool selected = w.redirect || w.destination == 0xFF;
             if (!selected) {
-                /* Flat logical destination mode: LDR's low byte is the bitmap of accepted IDs. */
-                selected = w.logical ? ((vcpu->lapic.ldr & 0xFFu) & w.destination) != 0
+                selected = w.logical ? amdhv::apic::logicalDestMatches(vcpu->lapic.ldr, vcpu->lapic.dfr, w.destination)
                                      : vcpu->lapic.apic_id == w.destination;
             }
             if (selected)
@@ -1755,21 +1756,30 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
     uint64_t w[4] = {0, 0, 0, 0};
     if (copyin((user_addr_t)arg, w, sizeof(w)) != 0)
         return kHvError;
-    const unsigned code = (unsigned)w[0] & 0xFFFF;   /* 16-bit tags: apic_read / apic_write */
-    const unsigned tag = amdhv::hv::apicTag(w[0]);   /* byte tags: all pointer-encoded sub-ops */
-    /* hv_vcpu_apic_read/write use a private, multiply indirect argument encoding: scanning client
-     * memory never shows the offset/value as plain words, so decoding it would be guesswork that
-     * costs a reboot per attempt. Accept the calls as compatibility no-ops (read returns zero). */
-    if (code == 0x8001) {                            /* apic_read */
+    /* Wire format (decoded live on the validation host, 2026-12-09): the four argument words are
+     * one little-endian bit stream — byte 0 = sub-op, bytes 1..2 = arg16 (APIC offset / ctrls /
+     * LVT flavor), bytes 5..8 = the 32-bit value (apic_write only, crossing w[0]/w[1]), and the
+     * result pointer follows at bit 72 (w[1] >> 8). Earlier decoders matched a 16-bit tag, which
+     * conflated the offset's low byte with the tag and broke every offset except 0x80. */
+    const unsigned subop = (unsigned)w[0] & 0xFF;
+    const uint32_t arg16 = (uint32_t)((w[0] >> 8) & 0xFFFF);
+    if (subop == 1) {                                /* hv_vcpu_apic_read */
+        if (!v->vm->apicAccel)
+            return kHvUnsupported;                   /* the APIC family is opt-in (HV_VM_ACCEL_APIC) */
         const user_addr_t out = (user_addr_t)(w[1] >> 8);
-        const uint32_t zero = 0;
-        return (out && copyout(&zero, out, 4)) ? kHvError : kHvOk;
+        const uint32_t value  = amdhv::apic::readReg(v->lapic, arg16);
+        return (out && copyout(&value, out, 4)) ? kHvError : kHvOk;
     }
-    if (code == 0x8002) {                            /* apic_write */
-        const user_addr_t out = (user_addr_t)(w[1] >> 8);
-        const uint8_t noSideEffect = 1;
+    if (subop == 2) {                                /* hv_vcpu_apic_write */
+        if (!v->vm->apicAccel)
+            return kHvUnsupported;
+        const uint32_t value          = (uint32_t)(((w[0] >> 40) & 0xFFFFFFull) | ((w[1] & 0xFFull) << 24));
+        const bool     applied        = amdhv::apic::writeReg(v->lapic, arg16, value);
+        const user_addr_t out         = (user_addr_t)(w[1] >> 8);
+        const uint8_t noSideEffect    = applied ? 0 : 1;
         return (out && copyout(&noSideEffect, out, 1)) ? kHvError : kHvOk;
     }
+    const unsigned tag                = subop;
     const user_addr_t state = (user_addr_t)amdhv::hv::apicPointer(w[0]);
     switch (tag) {
     case 0x03: {                                     /* put_state */
@@ -1783,16 +1793,39 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
         amdhv::apic::encodeState(v->lapic, buf);
         return copyout(buf, state, sizeof(buf)) ? kHvError : kHvOk;
     }
-    case 0x06:                                       /* apic_ctrl */
-    case 0x07:                                       /* trigger_lvt */
-    case 0x05:                                       /* LSC enter / invalidate */
-    case 0x00:                                       /* inject_extint */
+    case 0x06:                                       /* apic_ctrl: ctrls in arg16 */
+        if (!v->vm->apicAccel)
+            return kHvUnsupported;
+        v->lapic.apic_controls = arg16;
+        return kHvOk;
+    case 0x07:                                       /* trigger_lvt: flavor in arg16, only TIMER (1) exists */
+        if (!v->vm->apicAccel)
+            return kHvUnsupported;
+        if (arg16 != 1)
+            return kHvBadArg;
+        {
+            const uint32_t lvtEntry = amdhv::apic::readReg(v->lapic, 0x320);
+            const unsigned vector   = lvtEntry & 0xFF;
+            if (!(lvtEntry & (1u << 16)) && ((lvtEntry >> 8) & 7) == 0 && vector >= 16)
+                amdhv::apic::setIrr(v->lapic, vector);
+        }
+        return kHvOk;
+    case 0x05:                                       /* LSC enter/invalidate: no AMD equivalent, accepted */
+        return kHvOk;
+    case 0x00:                                       /* inject_extint: no vector in the encoding */
+        if (v->vm->apicAccel) {
+            unsigned vector = amdhv::apic::atpicPending(v->vm->atpic[0]);
+            if (!vector)
+                vector = amdhv::apic::atpicPending(v->vm->atpic[1]);
+            if (vector)
+                amdhv::apic::setIrr(v->lapic, vector);
+        }
         return kHvOk;
     default: {
         static volatile SInt32 logged;
         if (OSIncrementAtomic(&logged) < 8)
             AMDHV_INFO("hv front end: APIC subop %#llx unknown tag %#x", (unsigned long long)arg, tag);
-        return kHvUnsupportedCode;
+        return kHvUnsupported;
     }
     }
 }

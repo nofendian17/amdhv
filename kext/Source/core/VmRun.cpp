@@ -551,8 +551,16 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                             if (op.isWrite) {
                                 const uint32_t val = (uint32_t)*reg;
                                 if (offL == 0x300) {          /* ICR: INIT/SIPI are published to the client */
-                                    const amdhv::apic::IcrDelivery d = amdhv::apic::decodeIcrDelivery(
-                                        (uint32_t)val, fApicLapic->icr[1], (uint8_t)fApicLapic->apic_id);
+                                    const uint32_t icrHigh = fApicLapic->icr[1];
+                                    const amdhv::apic::IcrDelivery d0 = amdhv::apic::decodeIcrDelivery(
+                                        (uint32_t)val, icrHigh, (uint8_t)fApicLapic->apic_id);
+                                    amdhv::apic::IcrDelivery d = d0;
+                                    if (d.isInitSipi && !d.valid) {
+                                        /* Logical-destination INIT/SIPI: resolve the target bitmap from
+                                         * every LAPIC's LDR/DFR instead of leaving the write unserved. */
+                                        d.bitmap = fShared->logicalDestBitmap((icrHigh >> 24) & 0xFFu);
+                                        d.valid = true;
+                                    }
                                     if (d.valid) {
                                         xi.code = d.isSipi ? AMDHV_EXITINFO_STARTUP_AP : AMDHV_EXITINFO_INIT_AP;
                                         xi.bitmap = d.bitmap;
@@ -560,11 +568,6 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                                             xi.rip = d.rip;
                                         amdhv::apic::writeReg(*fApicLapic, offL, val);
                                         served = true;
-                                    } else if (d.isInitSipi) {
-                                        /* Unresolved logical-destination INIT/SIPI: do not publish a wrong
-                                         * target and do not silently consume the MMIO. Leave unserved so the
-                                         * access falls through as an NPF/MMIO exit (no APIC_ACCESS_WRITE ABI). */
-                                        served = false;
                                     } else {
                                         amdhv::apic::writeReg(*fApicLapic, offL, val);
                                         served = true;
@@ -614,6 +617,10 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                             v->save.rax = rax;
                         v->save.rip += op.length;
                         fHaveNextRip = false;
+                        /* HV_APIC_CTRL_IOAPIC_EOI: hand this EOI to the client as a run exit
+                         * (payload via hv_vcpu_exit_ioapic_eoi) instead of handling it silently. */
+                        if (xi.code == AMDHV_EXITINFO_IOAPIC_EOI && (fApicLapic->apic_controls & 8u))
+                            break;
                         continue;
                     }
                 }

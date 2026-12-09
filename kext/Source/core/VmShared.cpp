@@ -674,6 +674,27 @@ bool com_amdhv_AMDHVVmShared::guestBytesLocked(uint32_t space, uint64_t gpa, voi
     return ok;
 }
 
+/* Bitmap of attached vCPUs whose LAPIC LDR/DFR match a logical destination byte. */
+uint64_t com_amdhv_AMDHVVmShared::logicalDestBitmap(unsigned dest) const
+{
+    uint32_t ldrs[AMDHV_MAX_VCPUS_PER_VM]   = {};
+    uint32_t dfrs[AMDHV_MAX_VCPUS_PER_VM]   = {};
+    uint32_t apicIds[AMDHV_MAX_VCPUS_PER_VM];
+    for (unsigned i = 0; i < AMDHV_MAX_VCPUS_PER_VM; i++)
+        apicIds[i] = AMDHV_MAX_VCPUS_PER_VM;    /* no LAPIC: never a valid bit position */
+    IOLockLock(fRegLock);
+    for (unsigned i = 0; i < AMDHV_MAX_VCPUS_PER_VM; i++) {
+        const amdhv::apic::LapicState *lapic = fVcpus[i] ? fVcpus[i]->lapicState() : nullptr;
+        if (lapic) {
+            ldrs[i]    = lapic->ldr;
+            dfrs[i]    = lapic->dfr;
+            apicIds[i] = lapic->apic_id;
+        }
+    }
+    IOLockUnlock(fRegLock);
+    return amdhv::apic::logicalDestBitmap(ldrs, dfrs, apicIds, AMDHV_MAX_VCPUS_PER_VM, dest);
+}
+
 bool com_amdhv_AMDHVVmShared::spaceInUse(uint32_t space)
 {
     bool used = false;
