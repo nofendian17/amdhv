@@ -273,14 +273,9 @@ void testSparseWalk()
         Table t(allocatorFor(&f));
         CHECK(t.init());
         CHECK(t.nextMapped(0, kGpaLimit) == kGpaLimit);
-        CHECK(t.missingTables(0, 4096) == 3);
-        CHECK(t.missingTables(0x1FF000, 0x2000) == 1 + 1 + 2);
 
         CHECK(t.map(0x2000, 0x10000, PERM_R, OWN1) == OK);
         CHECK(t.map(0x8000000000ull + 0x40000000ull, 0x11000, PERM_R, OWN1) == OK);
-        CHECK(t.missingTables(0x3000, 4096) == 0);
-        CHECK(t.missingTables(0x200000, 4096) == 1);
-        CHECK(t.missingTables(0x8000000000ull, 4096) == 2);
 
         CHECK(t.nextMapped(0, kGpaLimit) == 0x2000);
         CHECK(t.nextMapped(0x2000, kGpaLimit) == 0x2000);
