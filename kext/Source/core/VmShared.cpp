@@ -4,8 +4,6 @@
  * so the vCPU run loop has a file of its own. No behaviour change.
  */
 #include <IOKit/IOLib.h>
-#include <mach/vm_param.h>
-#include <pexpert/pexpert.h>
 
 #include "KernelDecls.hpp"
 #include "Frontend.hpp"
@@ -91,23 +89,20 @@ const amdhv::npt::Allocator kNptAllocator = { nullptr, nptAllocPage, nptFreePage
                                             nptFreeMem };
 
 /*
- * Per-VM limits on what a client can wire.  A VM cannot usefully map more than the host has,
- * but without a cap one client could pin all of memory or grow the NPT without bound.
+ * No artificial cap on how much a client may wire, matching AppleHV. The SDK
+ * exposes no memory capability (hv_capability enumerates only HV_CAP_VCPUMAX
+ * and HV_CAP_ADDRSPACEMAX) and the hv_vm_map contract requires only page
+ * alignment and a single VM region. How much memory a VM gets is the client's
+ * own allocation decision; a map that cannot be wired fails naturally in
+ * prepare(), in the descriptor/backing allocation, or in Table::mapRange()
+ * (kIOReturnNoMemory), which the front end surfaces as HV_NO_RESOURCES.
+ *
+ * Like AppleHV, registration is lazy: hv_vm_map only records the range (as
+ * 2 MiB chunks), and a chunk is wired (prepare) and installed into the NPT on
+ * the first guest fault inside it (faultInLazyGpa). Untouched guest RAM costs
+ * the host nothing, which is what lets a VM larger than free RAM still boot.
  */
-const uint64_t kMaxLiveBackings         = 256 * 1024;
-const uint64_t kTablePagesPer2MiBMapped = 2;
-const uint64_t kSparseLayoutTablePages  = 4096;
-
-uint64_t mappedBytesLimit()
-{
-    return max_mem - max_mem / 4;
-}
-
-uint64_t tablePagesLimit()
-{
-    const uint64_t twoMiB = amdhv::npt::entrySpan(2);
-    return mappedBytesLimit() / twoMiB * kTablePagesPer2MiBMapped + kSparseLayoutTablePages;
-}
+const uint64_t kLazyChunkSize = 2ull << 20;
 
 } // namespace
 
@@ -185,8 +180,8 @@ bool com_amdhv_AMDHVVmShared::init()
     fRw = nullptr;
     fRegLock = nullptr;
     bzero(fVcpus, sizeof(fVcpus));
+    bzero(fLazy, sizeof(fLazy));
     fPagesMapped = 0;
-    fLiveBackings = 0;
     fTlbGen = 1;                  /* 1, not 0: every vCPU's first run flushes the TLB */
     fIon = nullptr;
     fSpaceIds.reset();            /* space 0 (fNpt) is the default; the rest start free */
@@ -209,6 +204,9 @@ void com_amdhv_AMDHVVmShared::free()
     fNpt.shutdown(&releaseOwner, this);
     for (unsigned i = 0; i < amdhv::space::kMax; i++)
         fSpaces[i].shutdown(&releaseOwner, this);
+    /* Installed pages are gone; drop the registrations (and their chunk references) now. */
+    for (unsigned i = 0; i < sizeof(fLazy) / sizeof(fLazy[0]); i++)
+        freeLazySlot((int)i);
     if (fRw) {
         IORWLockFree(fRw);
         fRw = nullptr;
@@ -268,6 +266,16 @@ void com_amdhv_AMDHVVmShared::kickAll()
     IOLockUnlock(fRegLock);
 }
 
+/* Same, except the faulting vCPU itself: it is already out of the guest handling its own fault. */
+void com_amdhv_AMDHVVmShared::kickAllExcept(com_amdhv_AMDHVVm *skip)
+{
+    IOLockLock(fRegLock);
+    for (uint32_t i = 0; i < AMDHV_MAX_VCPUS_PER_VM; i++)
+        if (fVcpus[i] && fVcpus[i] != skip)
+            fVcpus[i]->kick();
+    IOLockUnlock(fRegLock);
+}
+
 void com_amdhv_AMDHVVmShared::syncTsc(uint64_t offset, uint64_t hostTscLoss)
 {
     IOLockLock(fRegLock);
@@ -279,15 +287,16 @@ void com_amdhv_AMDHVVmShared::syncTsc(uint64_t offset, uint64_t hostTscLoss)
     IOLockUnlock(fRegLock);
 }
 
-/* Called for every page that stops pointing into `b`. The last one unpins and frees it. */
+/* Called for every page that stops pointing into `b`, and once per LazyReg naming it. The last
+ * reference unpins (complete, only when prepared) and frees it. */
 void com_amdhv_AMDHVVmShared::dropPage(Backing *b)
 {
     if (--b->live != 0)
         return;
-    b->md->complete(b->dir);
+    if (b->prepared)
+        b->md->complete(b->dir);
     b->md->release();
     IOFree(b, sizeof(*b));
-    fLiveBackings--;
 }
 
 /* Table::clear/shutdown callback: one call per page that is still mapped. */
@@ -314,98 +323,234 @@ static bool mdSegment(void *ctx, uint64_t offset, uint64_t *pa, uint64_t *len)
     return true;
 }
 
-/*
- * Maps [0, size) of `md` at guest physical `gpa`, page by page, all or nothing.
- * Wires `md` (prepare) and holds a reference on it until the last page is unmapped.
- * Caller holds the lock or is still constructing the VM.
- */
-IOReturn com_amdhv_AMDHVVmShared::mapDescriptorLocked(amdhv::npt::Table &table, IOMemoryDescriptor *md,
-                                                        uint64_t gpa, uint64_t size, uint32_t perm)
+/* SegmentFn over one chunk descriptor when installing a subrange of it (descriptor offset base). */
+struct ChunkSegCtx {
+    IOMemoryDescriptor *md;
+    uint64_t            base;
+};
+
+static bool chunkSegment(void *ctx, uint64_t offset, uint64_t *pa, uint64_t *len)
 {
-    const uint64_t alreadyMapped = table.nextMapped(gpa, gpa + size);
-    if (alreadyMapped != gpa + size) {
-        AMDHV_DBG("VM map: guest page 0x%llx is already mapped", (unsigned long long)alreadyMapped);
+    ChunkSegCtx *c = static_cast<ChunkSegCtx *>(ctx);
+    return mdSegment(c->md, c->base + offset, pa, len);
+}
+
+int com_amdhv_AMDHVVmShared::lazySlot(const amdhv::npt::Table *table) const
+{
+    if (table == &fNpt)
+        return 0;
+    for (unsigned i = 0; i < amdhv::space::kMax; i++)
+        if (table == &fSpaces[i])
+            return (int)i + 1;
+    return -1;
+}
+
+/* The registration covering `gpa`, or nullptr. Registrations are kept sorted by gpa. */
+com_amdhv_AMDHVVmShared::LazyReg *com_amdhv_AMDHVVmShared::findLazyReg(int slot, uint64_t gpa) const
+{
+    for (LazyReg *r = fLazy[slot]; r; r = r->next) {
+        if (r->gpa > gpa)
+            break;
+        if (gpa < r->gpa + r->size)
+            return r;
+    }
+    return nullptr;
+}
+
+/* Ensure no registration crosses `boundary` (split it, sharing its chunk). False only on OOM. */
+bool com_amdhv_AMDHVVmShared::splitLazyAt(int slot, uint64_t boundary)
+{
+    for (LazyReg *r = fLazy[slot]; r; r = r->next) {
+        if (r->gpa < boundary && boundary < r->gpa + r->size) {
+            LazyReg *n = (LazyReg *)IOMalloc(sizeof(LazyReg));
+            if (!n)
+                return false;
+            *n              = { boundary, r->gpa + r->size - boundary, r->perm, r->chunk, r->next };
+            r->size         = boundary - r->gpa;
+            r->chunk->live += 1;    /* the new registration's own reference */
+            r->next         = n;
+            return true;
+        }
+        if (r->gpa >= boundary)
+            break;
+    }
+    return true;
+}
+
+void com_amdhv_AMDHVVmShared::freeLazySlot(int slot)
+{
+    while (fLazy[slot]) {
+        LazyReg *r = fLazy[slot];
+        fLazy[slot] = r->next;
+        dropPage(r->chunk);
+        IOFree(r, sizeof(LazyReg));
+    }
+}
+
+/* Drop every registration inside [first, last). Caller has split at both boundaries and already
+ * unmapped the installed pages, so chunk references drop to their registration counts. */
+void com_amdhv_AMDHVVmShared::dropLazyRange(int slot, uint64_t first, uint64_t last)
+{
+    LazyReg **link = &fLazy[slot];
+    while (*link) {
+        LazyReg *r = *link;
+        if (r->gpa >= first && r->gpa + r->size <= last) {
+            *link = r->next;
+            dropPage(r->chunk);
+            IOFree(r, sizeof(LazyReg));
+        } else {
+            link = &r->next;
+        }
+    }
+}
+
+/*
+ * Registers [gpa, gpa+size) of `task` for lazy fault-in, one LazyReg per 2 MiB chunk: chunk
+ * descriptors are created now (cheap, unwired) and each is prepare()d and installed on the first
+ * guest fault inside it. Nothing is wired or installed here, matching AppleHV where hv_vm_map
+ * is a registration, not a pin of the whole range. Caller holds fRw for writing.
+ */
+IOReturn com_amdhv_AMDHVVmShared::registerLazyLocked(int slot, amdhv::npt::Table &table, task_t task,
+                                                     uint64_t uva, uint64_t gpa, uint64_t size, uint32_t perm)
+{
+    if (table.nextMapped(gpa, gpa + size) != gpa + size) {
+        AMDHV_DBG("VM map: guest page 0x%llx is already mapped", (unsigned long long)table.nextMapped(gpa, gpa + size));
         return kIOReturnBusy;
     }
-    if (!withinMapLimitsLocked(table, gpa, size)) {
-        AMDHV_WARN("VM map: gpa 0x%llx size 0x%llx exceeds the VM's mapped memory or page table limit",
-                 (unsigned long long)gpa, (unsigned long long)size);
-        return kIOReturnNoResources;
-    }
-
-    IODirection dir = kIODirectionInOut;
-    IOReturn rc = md->prepare(dir);
-    if (rc != kIOReturnSuccess) {
-        /* A range the process itself can only read (a firmware image mapped read-only from a file) cannot be wired for writing: protection
-         * failure. Wire it for reading and take the write right away from the guest, which could not change that memory anyway (a write is
-         * an NPT exit for the client to handle). Only after the normal way failed, so no other client changes. */
-        const IOReturn first = rc;
-        dir = kIODirectionOut;
-        rc  = md->prepare(dir);
-        if (rc == kIOReturnSuccess) {
-            AMDHV_WARN("VM map: gpa 0x%llx cannot be pinned for writing (0x%x), mapped read-only (requested perm %u)",
-                     (unsigned long long)gpa, first, perm);
-            perm &= ~(uint32_t)amdhv::npt::PERM_W;
+    for (LazyReg *r = fLazy[slot]; r && r->gpa < gpa + size; r = r->next) {
+        if (gpa < r->gpa + r->size) {
+            AMDHV_DBG("VM map: guest page 0x%llx is already mapped (lazy range)", (unsigned long long)gpa);
+            return kIOReturnBusy;
         }
     }
+
+    /* Build this range's registrations as one ascending run, then splice it into the sorted list. */
+    LazyReg *runFirst = nullptr, **runTail = &runFirst;
+    IOReturn rc       = kIOReturnSuccess;
+    for (uint64_t off = 0; off < size && rc == kIOReturnSuccess;) {
+        const uint64_t len = size - off < kLazyChunkSize ? size - off : kLazyChunkSize;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(uva + off, len, kIODirectionInOut, task);
+        Backing *b             = md ? (Backing *)IOMalloc(sizeof(Backing)) : nullptr;
+        LazyReg *rec           = b ? (LazyReg *)IOMalloc(sizeof(LazyReg)) : nullptr;
+        if (!md || !b || !rec) {
+            rc = !md ? kIOReturnVMError : kIOReturnNoMemory;   /* unmapped/non-writable host range, or OOM */
+            if (b) {
+                /* dropPage releases md (still unprepared, so no complete) and frees the backing. */
+                *b = { md, 1, kIODirectionInOut, false, gpa + off, len };
+                dropPage(b);
+            } else if (md) {
+                md->release();
+            }
+            break;
+        }
+        *b            = { md, 1, kIODirectionInOut, false, gpa + off, len };
+        *rec          = { gpa + off, len, perm, b, nullptr };
+        *runTail      = rec;
+        runTail       = &rec->next;
+        off += len;
+    }
     if (rc != kIOReturnSuccess) {
-        AMDHV_WARN("VM map: cannot pin the buffer: 0x%x (perm %u)", rc, perm);
+        while (runFirst) {
+            LazyReg *r = runFirst;
+            runFirst   = r->next;
+            dropPage(r->chunk);
+            IOFree(r, sizeof(LazyReg));
+        }
         return rc;
     }
-    Backing *b = (Backing *)IOMalloc(sizeof(Backing));
-    if (!b) {
-        md->complete(dir);
-        return kIOReturnNoMemory;
-    }
-    md->retain();
-    b->md   = md;
-    b->live = 1;          /* the builder's own reference, dropped below */
-    b->dir  = dir;
-    fLiveBackings++;
+    /* Splice the run where its gpa belongs (registrations are sorted and non-overlapping). */
+    LazyReg **link = &fLazy[slot];
+    while (*link && (*link)->gpa < gpa)
+        link = &(*link)->next;
+    *runTail = *link;
+    *link    = runFirst;
+    return kIOReturnSuccess;
+}
 
-    uint64_t done = 0;    /* bytes of the range that are mapped so far */
-    amdhv::npt::Status st = table.mapRange(gpa, size, perm, b, &mdSegment, md, &done);
-    if (st != amdhv::npt::OK) {
-        AMDHV_ERR("VM map: NPT mapRange failed (status %d) after %llu of %llu bytes at gpa 0x%llx", (int)st,
-                (unsigned long long)done, (unsigned long long)size, (unsigned long long)gpa);
-        switch (st) {
-        case amdhv::npt::NO_MEMORY:   rc = kIOReturnNoMemory; break;
-        case amdhv::npt::BUSY:        rc = kIOReturnBusy; break;
-        case amdhv::npt::BAD_SEGMENT: rc = kIOReturnVMError; break;
-        default:                    rc = kIOReturnBadArgument; break;
-        }
-    }
-    /* Count what was actually mapped. */
-    fPagesMapped += done / 4096;
-    AMDHV_STAT_ADD(vmPagesMapped, done / 4096);
-    b->live += done / 4096;
-
-    if (rc != kIOReturnSuccess) {
-        /* Take back what was mapped so far. */
-        for (uint64_t q = 0; q < done; q += 4096) {
-            void *owner = table.unmap(gpa + q);
-            if (owner) {
-                fPagesMapped--;
-                AMDHV_STAT_ADD(vmPagesMapped, -1);
-                dropPage(static_cast<Backing *>(owner));
+/*
+ * VmRun NPF path: wire and install the registered chunk covering `gpa` (or just the faulted page
+ * when the rest of its interval was installed earlier), so the guest access can proceed. Returns
+ * kIOReturnSuccess only when the access should be retried; every other outcome (no registration,
+ * access outside the registered rights, already installed with insufficient rights, pending
+ * failure) leaves the exit for the client to handle, exactly as a permission NPF does on AppleHV.
+ */
+IOReturn com_amdhv_AMDHVVmShared::faultInLazyGpa(com_amdhv_AMDHVVm *skip, uint32_t space, uint64_t gpa,
+                                                  uint32_t needPerm)
+{
+    kickAllExcept(skip);              /* other vCPUs leave the guest before the tables change */
+    IORWLockWrite(fRw);
+    amdhv::npt::Table *table = tableFor(space);
+    IOReturn rc              = kIOReturnNotFound;
+    if (table) {
+        const int slot     = lazySlot(table);
+        LazyReg *reg       = slot >= 0 ? findLazyReg(slot, gpa) : nullptr;
+        Backing *chunk     = reg ? reg->chunk : nullptr;
+        if (reg && table->lookup(gpa, nullptr, nullptr)) {
+            rc = kIOReturnSuccess;    /* installed meanwhile: retry reaches it (rights already checked by HW) */
+        } else if (reg && (reg->perm & needPerm) == needPerm) {
+            if (!chunk->prepared) {
+                /* Same read-only fallback as eager wiring had: a range the client itself can only
+                 * read is wired for reading and the guest loses W, which it could not have used. */
+                IODirection dir = kIODirectionInOut;
+                rc              = chunk->md->prepare(dir);
+                if (rc != kIOReturnSuccess) {
+                    const IOReturn first = rc;
+                    dir                  = kIODirectionOut;
+                    rc                   = chunk->md->prepare(dir);
+                    if (rc == kIOReturnSuccess)
+                        AMDHV_WARN("VM fault-in: gpa 0x%llx cannot be pinned for writing (0x%x), mapped read-only",
+                                   (unsigned long long)gpa, first);
+                }
+                if (rc == kIOReturnSuccess) {
+                    chunk->dir      = dir;
+                    chunk->prepared = true;
+                }
+            }
+            if (chunk->prepared) {
+                uint32_t installPerm = reg->perm;
+                if (!chunk->wiredForWriting())
+                    installPerm &= ~(uint32_t)amdhv::npt::PERM_W;
+                uint64_t           done        = 0;
+                uint64_t           installedAt = reg->gpa;
+                ChunkSegCtx        ctx         = { chunk->md, reg->gpa - chunk->gpa };
+                amdhv::npt::Status st          = table->mapRange(reg->gpa, reg->size, installPerm, chunk,
+                                                                &chunkSegment, &ctx, &done);
+                if (st == amdhv::npt::BUSY) {
+                    /* Part of the interval was installed earlier (e.g. a protect split it): install
+                     * just the faulted page, which the lookup above proved is not present yet. */
+                    ChunkSegCtx pageCtx = { chunk->md, gpa - chunk->gpa };
+                    done                = 0;
+                    installedAt         = gpa;
+                    st                  = table->mapRange(gpa, 4096, installPerm, chunk, &chunkSegment, &pageCtx,
+                                                          &done);
+                }
+                fPagesMapped += done / 4096;
+                AMDHV_STAT_ADD(vmPagesMapped, done / 4096);
+                chunk->live += done / 4096;
+                if (st != amdhv::npt::OK) {
+                    switch (st) {
+                    case amdhv::npt::NO_MEMORY:   rc = kIOReturnNoMemory; break;
+                    case amdhv::npt::BUSY:        rc = kIOReturnBusy; break;
+                    case amdhv::npt::BAD_SEGMENT: rc = kIOReturnVMError; break;
+                    default:                      rc = kIOReturnBadArgument; break;
+                    }
+                    for (uint64_t q = 0; q < done; q += 4096) {
+                        if (table->unmap(installedAt + q)) {
+                            fPagesMapped--;
+                            AMDHV_STAT_ADD(vmPagesMapped, -1);
+                            chunk->live--;
+                        }
+                    }
+                } else {
+                    rc = kIOReturnSuccess;
+                    if (done)
+                        fTlbGen++;    /* new translations: no vCPU may keep a stale not-present result */
+                }
             }
         }
     }
-    dropPage(b);          /* frees the backing right away if nothing is mapped */
+    IORWLockUnlock(fRw);
     return rc;
-}
-
-bool com_amdhv_AMDHVVmShared::withinMapLimitsLocked(const amdhv::npt::Table &table, uint64_t gpa,
-                                                    uint64_t size) const
-{
-    if (fLiveBackings >= kMaxLiveBackings)
-        return false;
-    if (fPagesMapped * amdhv::npt::kPageSize + size > mappedBytesLimit())
-        return false;
-    uint64_t tablePages = fNpt.tablePages();
-    for (unsigned i = 0; i < amdhv::space::kMax; i++)
-        tablePages += fSpaces[i].tablePages();
-    return tablePages + table.missingTables(gpa, size) <= tablePagesLimit();
 }
 
 /* The table of `space`, or nullptr when the space does not exist. Caller holds fRw. */
@@ -456,6 +601,7 @@ IOReturn com_amdhv_AMDHVVmShared::spaceDestroy(uint32_t id)
         rc = kIOReturnBusy;             /* a vCPU still runs in it: the client must rebind it first */
     } else {
         fSpaces[slot].shutdown(&releaseOwner, this);
+        freeLazySlot(slot + 1);     /* registrations (and unprepared chunks) die with the space */
         fSpaceIds.release(id);
         fTlbGen++;
         rc = kIOReturnSuccess;
@@ -546,23 +692,22 @@ IOReturn com_amdhv_AMDHVVmShared::map(task_t task, uint32_t space, uint64_t uva,
                                       uint64_t size, uint32_t flags)
 {
     uint32_t perm = flags;
-    if (!amdhv::npt::normalizePerm(&perm) || size == 0 || size > AMDHV_MAP_MAX_SIZE ||
+    if (!amdhv::npt::normalizePerm(&perm) || size == 0 ||
         ((uva | gpa | size) & 0xFFF) || gpa >= amdhv::npt::kGpaLimit ||
         size > amdhv::npt::kGpaLimit - gpa || uva + size < uva)
         return kIOReturnBadArgument;
 
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(uva, size, kIODirectionInOut, task);
-    if (!md)
-        return kIOReturnVMError;   /* typically an unmapped or non-writable range */
-
+    /* Lazy registration only: no descriptor is prepared and no NPT entry is installed here;
+     * chunks are wired on first guest fault (faultInLazyGpa), as on AppleHV. */
     kickAll();
     IORWLockWrite(fRw);            /* no vCPU is inside the guest while the tables change */
     amdhv::npt::Table *table = tableFor(space);
-    IOReturn rc = table ? mapDescriptorLocked(*table, md, gpa, size, perm) : kIOReturnBadArgument;
+    const int slot           = table ? lazySlot(table) : -1;
+    IOReturn rc              = (table && slot >= 0) ? registerLazyLocked(slot, *table, task, uva, gpa, size, perm)
+                                                    : kIOReturnBadArgument;
     fTlbGen++;                     /* every vCPU flushes on its next entry: no translation may survive */
     IORWLockUnlock(fRw);
 
-    md->release();                 /* the backing took its own reference */
     if (rc == kIOReturnSuccess) {
         AMDHV_STAT_INC(vmMaps);
         AMDHV_DBG("VM map: space %u uva 0x%llx -> gpa 0x%llx, %llu KiB, perm %u", space,
@@ -593,9 +738,11 @@ IOReturn com_amdhv_AMDHVVmShared::unmap(uint32_t space, uint64_t gpa, uint64_t s
     kickAll();
     IORWLockWrite(fRw);
     amdhv::npt::Table *table = tableFor(space);
-    if (!table) {
+    const int slot           = table ? lazySlot(table) : -1;
+    if (!table || slot < 0 || !splitLazyAt(slot, first) || !splitLazyAt(slot, last)) {
+        const IOReturn rc = table && slot >= 0 ? kIOReturnNoMemory : kIOReturnBadArgument;
         IORWLockUnlock(fRw);
-        return kIOReturnBadArgument;
+        return rc;
     }
     for (uint64_t page = table->nextMapped(first, last); page < last;
          page = table->nextMapped(page + 4096, last)) {
@@ -606,6 +753,7 @@ IOReturn com_amdhv_AMDHVVmShared::unmap(uint32_t space, uint64_t gpa, uint64_t s
             dropPage(static_cast<Backing *>(owner));
         }
     }
+    dropLazyRange(slot, first, last);   /* registrations for the unmapped interval go with it */
     fTlbGen++;                     /* the unmapped pages must not stay in any vCPU's TLB */
     IORWLockUnlock(fRw);
 
@@ -627,20 +775,40 @@ IOReturn com_amdhv_AMDHVVmShared::protect(uint32_t space, uint64_t gpa, uint64_t
         IORWLockUnlock(fRw);
         return kIOReturnBadArgument;
     }
-    IOReturn rc = kIOReturnSuccess;
-    for (uint64_t off = 0; off < size && rc == kIOReturnSuccess; off += 4096) {
-        const Backing *b = static_cast<const Backing *>(table->lookup(gpa + off, nullptr, nullptr));
-        if (!b)
-            rc = kIOReturnNotFound;   /* check everything first so a failure changes nothing */
-        else if ((perm & amdhv::npt::PERM_W) && !b->wiredForWriting())
-            /* mapDescriptorLocked() falls back to a read-only wiring when the buffer cannot be pinned
+    const int slot = lazySlot(table);
+    if (slot < 0) {
+        IORWLockUnlock(fRw);
+        return kIOReturnBadArgument;
+    }
+    /* Coverage and write checks first, so a failure changes nothing. Installed pages always sit
+     * inside a registration (fault-in installs from one), so the sorted registrations alone
+     * decide coverage; an already-prepared chunk wired read-only decides the write check. */
+    IOReturn rc     = kIOReturnSuccess;
+    uint64_t cursor = gpa;
+    for (LazyReg *r = fLazy[slot]; r && cursor < gpa + size && rc == kIOReturnSuccess; r = r->next) {
+        if (r->gpa + r->size <= cursor)
+            continue;
+        if (r->gpa > cursor) {
+            rc = kIOReturnNotFound;
+            break;
+        }
+        if ((perm & amdhv::npt::PERM_W) && r->chunk->prepared && !r->chunk->wiredForWriting())
+            /* faultInLazyGpa() falls back to a read-only wiring when the buffer cannot be pinned
              * for writing.  Letting protect() add PERM_W afterwards would give the guest a write into
              * memory the client itself could not write (e.g. a read-only firmware image). */
             rc = kIOReturnNotPermitted;
+        cursor = r->gpa + r->size < gpa + size ? r->gpa + r->size : gpa + size;
     }
+    if (rc == kIOReturnSuccess && cursor < gpa + size)
+        rc = kIOReturnNotFound;
+    if (rc == kIOReturnSuccess && (!splitLazyAt(slot, gpa) || !splitLazyAt(slot, gpa + size)))
+        rc = kIOReturnNoMemory;
     if (rc == kIOReturnSuccess) {
+        for (LazyReg *r = fLazy[slot]; r; r = r->next)
+            if (r->gpa >= gpa && r->gpa + r->size <= gpa + size)
+                r->perm = perm;    /* registrations not yet faulted in take the new rights with them */
         for (uint64_t off = 0; off < size; off += 4096)
-            table->protect(gpa + off, perm);
+            table->protect(gpa + off, perm);    /* NOT_MAPPED for pages not faulted in yet: fine */
         AMDHV_STAT_INC(vmProtects);
     }
     fTlbGen++;                     /* permissions changed: a stale TLB entry would keep the old rights */

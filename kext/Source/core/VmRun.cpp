@@ -220,7 +220,18 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         struct NptReadGuard {
             IORWLock *l;
             explicit NptReadGuard(IORWLock *x) : l(x) { IORWLockRead(l); }
-            ~NptReadGuard() { IORWLockUnlock(l); }
+            ~NptReadGuard()
+            {
+                if (l)
+                    IORWLockUnlock(l);
+            }
+            void release()
+            {
+                if (l) {
+                    IORWLockUnlock(l);
+                    l = nullptr;
+                }
+            }
         } nptGuard(fShared->rw());
         if (__atomic_load_n(&fKick, __ATOMIC_ACQUIRE) && !injectionWaiting()) {     /* a kick that came in while we waited for the page tables */
             __atomic_store_n(&fKick, 0, __ATOMIC_RELAXED);
@@ -452,7 +463,11 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 }
             }
         }
-        /* The injection was either delivered or is reported in exitIntInfo; do not let it fire a second time. */
+        /* The injection was either delivered or is reported in exitIntInfo; do not let it fire a second time.
+         * The lazy fault-in below restores it: a transparent NPF must not eat an event the front end
+         * queued for this entry, or the interrupt would vanish with the fetch fault. */
+        const uint32_t savedEventInj    = v->control.eventInj;
+        const uint32_t savedEventInjErr = v->control.eventInjErr;
         v->control.eventInj    = 0;
         v->control.eventInjErr = 0;
 
@@ -744,6 +759,34 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                     break;
                 }
                 continue;
+            }
+        }
+
+        /*
+         * Lazy fault-in (AppleHV parity): a not-present NPF inside a lazily registered range
+         * wires and installs the chunk here, transparently, and the guest retries the access.
+         * The read guard cannot be upgraded, so release it and let faultInLazyGpa take the write
+         * lock (kicking the other vCPUs out first). Anything it does not handle — no registration,
+         * access outside the registered rights, a present-page permission fault — falls through
+         * to the client exit below, as an EPT violation does on AppleHV.
+         */
+        if (code == EXIT_NPF && !amdhv_npf_present(v->control.exitInfo1)) {
+            const uint64_t fault = v->control.exitInfo2 & ~(uint64_t)0xFFF;
+            const uint32_t need  = amdhv_npf_is_fetch(v->control.exitInfo1) ? amdhv::npt::PERM_X
+                                   : amdhv_npf_is_write(v->control.exitInfo1) ? amdhv::npt::PERM_W
+                                                                              : amdhv::npt::PERM_R;
+            nptGuard.release();
+            if (fShared->faultInLazyGpa(this, fSpace, fault, need) == kIOReturnSuccess) {
+                AMDHV_STAT_INC(vmNptFaults);
+                /* Still owed to the guest on re-entry: either the VMCB still holds it, or the
+                 * hardware moved it to exitIntInfo when delivery itself faulted (IDT read). */
+                if (savedEventInj) {
+                    v->control.eventInj    = savedEventInj;
+                    v->control.eventInjErr = savedEventInjErr;
+                } else {
+                    reinjectInterruptedEvent();
+                }
+                continue;    /* the faulting instruction did not advance: it re-executes installed */
             }
         }
         break;

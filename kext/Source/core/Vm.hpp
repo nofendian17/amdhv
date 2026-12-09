@@ -65,6 +65,10 @@ public:
     IOReturn map(task_t task, uint32_t space, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags);
     IOReturn unmap(uint32_t space, uint64_t gpa, uint64_t size);
     IOReturn protect(uint32_t space, uint64_t gpa, uint64_t size, uint32_t flags);
+    /* Lazy fault-in for a guest GPA with no installed entry (VmRun NPF path): find the registered
+     * range covering it, wire its chunk and install the chunk's pages. `skip` is the faulting vCPU
+     * (not kicked). kIOReturnSuccess when the fault is handled and the guest should retry. */
+    IOReturn faultInLazyGpa(com_amdhv_AMDHVVm *skip, uint32_t space, uint64_t gpa, uint32_t needPerm);
 
     /* hv_vm_space_create / destroy. Extra address spaces are nested page table roots of their own. */
     IOReturn spaceCreate(uint32_t *id);
@@ -81,20 +85,44 @@ public:
     IOReturn attach(com_amdhv_AMDHVVm *vcpu, uint32_t *index);
     void     detach(com_amdhv_AMDHVVm *vcpu);
     void     kickAll();
+    void     kickAllExcept(com_amdhv_AMDHVVm *skip);
+    /* Bitmap of vCPUs whose LAPIC LDR/DFR match a logical destination byte (guest ICR INIT/SIPI). */
+    uint64_t logicalDestBitmap(unsigned dest) const;
 
     void     syncTsc(uint64_t offset, uint64_t hostTscLoss);
     bool     readTscSync(amdhv::tsc::Sync *out) const { return fTscSync.readUnlessPublishing(out); }
     uint64_t tscSyncGeneration() const { return fTscSync.generation(); }
 
-    /* A pinned buffer (user or kernel) and how many NPT pages still point into it. */
+    /*
+     * One pinned chunk of a lazily registered mapping (see LazyReg below). `live` counts the
+     * installed NPT pages pointing into it plus one reference per LazyReg that names it; the last
+     * drop completes (only when prepared) and frees it. `gpa`/`size` are the chunk's span.
+     */
     struct Backing {
         IOMemoryDescriptor *md;
         uint64_t            live;
         IODirection         dir;      /* what prepare() was called with: complete() must use the same */
+        bool                prepared; /* prepare() has wired md; complete() is only valid afterwards */
+        uint64_t            gpa;      /* guest physical base of this chunk */
+        uint64_t            size;     /* chunk length in bytes */
 
         /* kIODirectionIn means the descriptor accepts writes from the guest/device, which is what
-         * mapDescriptorLocked() falls back to kIODirectionOut without when a range can only be read. */
+         * faultInLazyGpa() falls back to kIODirectionOut without when a range can only be read. */
         bool wiredForWriting() const { return (dir & kIODirectionIn) != 0; }
+    };
+
+    /*
+     * A lazily registered interval of one address space: [gpa, gpa+size) carries `perm` and is
+     * backed by `chunk` (which may span more than this interval after splits for partial
+     * protect/unmap). Registration wires nothing; the chunk is prepared and installed on the
+     * first guest fault inside it, as AppleHV installs stage-2 entries on fault.
+     */
+    struct LazyReg {
+        uint64_t  gpa;
+        uint64_t  size;
+        uint32_t  perm;
+        Backing  *chunk;
+        LazyReg  *next;
     };
 
     /* Copy `n` bytes at guest physical `gpa` in `space` into `dst`. guestBytes takes rw() for reading
@@ -104,9 +132,13 @@ public:
 
 private:
     bool     setup(task_t owner);
-    IOReturn mapDescriptorLocked(amdhv::npt::Table &table, IOMemoryDescriptor *md, uint64_t gpa,
-                                 uint64_t size, uint32_t perm);
-    bool     withinMapLimitsLocked(const amdhv::npt::Table &table, uint64_t gpa, uint64_t size) const;
+    int      lazySlot(const amdhv::npt::Table *table) const;    /* 0 = fNpt, i+1 = fSpaces[i] */
+    IOReturn registerLazyLocked(int slot, amdhv::npt::Table &table, task_t task, uint64_t uva,
+                                uint64_t gpa, uint64_t size, uint32_t perm);    /* caller holds fRw */
+    LazyReg *findLazyReg(int slot, uint64_t gpa) const;
+    bool     splitLazyAt(int slot, uint64_t boundary);          /* no LazyReg crosses boundary */
+    void     dropLazyRange(int slot, uint64_t first, uint64_t last);   /* caller holds fRw */
+    void     freeLazySlot(int slot);                            /* tables already shut down */
     void     dropPage(Backing *b);
     static void releaseOwner(void *ctx, void *owner);
     amdhv::npt::Table *tableFor(uint32_t space);      /* caller holds fRw */
@@ -119,8 +151,8 @@ private:
     amdhv::npt::Table           fNpt;
     amdhv::npt::Table           fSpaces[amdhv::space::kMax];
     amdhv::space::Pool          fSpaceIds;
+    LazyReg                    *fLazy[1 + amdhv::space::kMax];   /* per-table lazy registrations */
     uint64_t                  fPagesMapped;
-    uint64_t                  fLiveBackings;
     volatile uint64_t         fTlbGen;    /* bumped whenever the nested page tables change */
     hv_ion_grp_t             *fIon;       /* xnu's PIO notifier group, owned by this VM */
     amdhv::tsc::SyncCell      fTscSync;

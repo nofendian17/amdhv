@@ -153,9 +153,6 @@ typedef struct AMDHVStats {
 /* Map / protect permission flags, same values as hv_memory_flags_t. Write or execute imply read. */
 enum { AMDHV_MEM_READ = 1u << 0, AMDHV_MEM_WRITE = 1u << 1, AMDHV_MEM_EXEC = 1u << 2 };
 
-/* Largest single mapping, in bytes. */
-#define AMDHV_MAP_MAX_SIZE (16ull << 30)
-
 /* VmMsr operations. */
 enum {
     AMDHV_MSR_READ           = 0,
