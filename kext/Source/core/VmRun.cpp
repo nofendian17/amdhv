@@ -72,6 +72,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     IOLockLock(fLock);
     AMDHV_STAT_INC(vmRuns);
 
+    /* --- Phase 1: pre-run bookkeeping (skip instruction / first-run trace) --- */
     if (skipInstruction) {
         if (fHaveNextRip && v->control.nextRip)
             v->save.rip = v->control.nextRip;
@@ -89,6 +90,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     }
 
     /*
+     * --- Phase 2: power/sleep epoch reload ---
      * Power was removed since this VMCB was last used: the processor's cached copy of every clean
      * group is gone, and so are its TLB entries. Reload the VMCB in full and flush the ASID. The
      * epoch is checked on every run() entry; a resume that happens while this call is already in
@@ -102,6 +104,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         __atomic_store_n(&fForceTlbFlush, 1, __ATOMIC_RELEASE);
     }
 
+    /* --- Phase 3: apply VMCS controls/event injection before entering the run loop --- */
     fVmcs.applyControls();      /* controls and event injection the client set through the VMCS */
 
     uint64_t sliceAbs = 0;
