@@ -40,6 +40,36 @@ void testApicAccelFlagIsTheSdkBit()
     CHECK((amdhv::hv::kVmAccelApic & UINT64_C(0x100)) == 0);
 }
 
+void testVmCreateFlags()
+{
+    using amdhv::hv::VmCreateFlagError;
+    using amdhv::hv::vmCreateFlagError;
+    /* hv_types.h bits: SPECIFY=1<<0, A..D=1<<1..4, E=1<<6, ACCEL_APIC=1<<10. */
+    CHECK(amdhv::hv::kVmSpecifyMitigations == (UINT64_C(1) << 0));
+    CHECK(amdhv::hv::kVmMitigationAll ==
+          ((UINT64_C(1) << 1) | (UINT64_C(1) << 2) | (UINT64_C(1) << 3) | (UINT64_C(1) << 4) | (UINT64_C(1) << 6)));
+    CHECK(vmCreateFlagError(0, false) == VmCreateFlagError::None);
+    /* Specifying mitigations with no enable bit asks for none: honoured by doing nothing. */
+    CHECK(vmCreateFlagError(amdhv::hv::kVmSpecifyMitigations, false) == VmCreateFlagError::None);
+    /* Any enable bit under SPECIFY cannot be honoured on AMD SVM. */
+    CHECK(vmCreateFlagError(amdhv::hv::kVmSpecifyMitigations | (UINT64_C(1) << 1), false) ==
+          VmCreateFlagError::UnsupportedMitigations);
+    CHECK(vmCreateFlagError(amdhv::hv::kVmSpecifyMitigations | (UINT64_C(1) << 6), false) ==
+          VmCreateFlagError::UnsupportedMitigations);
+    /* Enable bits without SPECIFY are not a request (SPECIFY gates them): accepted. */
+    CHECK(vmCreateFlagError(UINT64_C(1) << 2, false) == VmCreateFlagError::None);
+    /* Reserved bits (5 is skipped by the SDK enum, 11+ are unassigned) are ignored, not
+     * rejected: there is no evidence AppleHV rejects them, and a framework shim may add its own. */
+    CHECK(vmCreateFlagError(UINT64_C(1) << 5, false) == VmCreateFlagError::None);
+    CHECK(vmCreateFlagError(UINT64_C(1) << 11, false) == VmCreateFlagError::None);
+    CHECK(vmCreateFlagError(~UINT64_C(0), true) == VmCreateFlagError::UnsupportedMitigations);
+    /* APIC stays opt-in. */
+    CHECK(vmCreateFlagError(amdhv::hv::kVmAccelApic, false) == VmCreateFlagError::UnsupportedApic);
+    CHECK(vmCreateFlagError(amdhv::hv::kVmAccelApic, true) == VmCreateFlagError::None);
+    CHECK(vmCreateFlagError(amdhv::hv::kVmAccelApic | amdhv::hv::kVmSpecifyMitigations, true) ==
+          VmCreateFlagError::None);
+}
+
 void testApicSubOpTagDecoding()
 {
     /* The framework packs the state pointer's low byte into bits 8..15 of word 0. On macOS 15.8.3
@@ -76,6 +106,7 @@ int main()
 {
     testCpuLimits();
     testApicAccelFlagIsTheSdkBit();
+    testVmCreateFlags();
     testApicSubOpTagDecoding();
     testMemoryFlagBits();
     if (fails) {

@@ -377,8 +377,16 @@ kern_return_t tVmCreate(void *target, uint64_t arg)
     struct { uint64_t flags, info; } a = {0, 0};
     if (copyin((user_addr_t)arg, &a, sizeof(a)))
         return kHvError;
-    if ((a.flags & amdhv::hv::kVmAccelApic) && !gApicAccel)
-        return kHvUnsupportedCode;              /* the in-kernel APIC variant is opt-in while its handlers are built */
+    switch (amdhv::hv::vmCreateFlagError(a.flags, gApicAccel != 0)) {
+    case amdhv::hv::VmCreateFlagError::UnsupportedMitigations:
+        AMDHV_WARN("hv front end: vm_create flags %#llx ask for a speculation mitigation AMD SVM cannot enable",
+                   (unsigned long long)a.flags);
+        return kHvUnsupported;
+    case amdhv::hv::VmCreateFlagError::UnsupportedApic:
+        return kHvUnsupported;              /* the in-kernel APIC variant is opt-in while its handlers are built */
+    case amdhv::hv::VmCreateFlagError::None:
+        break;
+    }
     uint64_t info[kInfoBytes / 8];
     IOReturn err = kIOReturnSuccess;
     HvVm *vm = vmCreate(info, &err);
