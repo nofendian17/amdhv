@@ -10,6 +10,7 @@
 #include <libkern/OSAtomic.h>
 
 #include "Frontend.hpp"
+#include "HvRuntimeControl.hpp"
 #include "SVM.hpp"
 #include "HvSupportDecode.hpp"
 #include "HvMsrs.hpp"
@@ -24,7 +25,9 @@
 #include "TscOffset.hpp"
 #include "ApicState.hpp"
 #include "Log.hpp"
-#include "FrontendInternal.hpp"
+#include "HvReturnCodes.hpp"
+#include "SharedPageLayout.hpp"
+#include "HvVmObjects.hpp"
 
 /*
  * Native mode: the kext registers itself with xnu as the hypervisor provider, in the place of Apple's AppleHV, so that
@@ -41,7 +44,8 @@
  *   4. Trap handlers (task/thread)   - hv_vm_*, hv_vcpu_* entry points called by xnu.
  *   5. Registration                  - install/uninstall traps and callbacks on load/unload.
  *
- * The shared-page layout constants and the HvVm/HvVcpu data model live in FrontendInternal.hpp.
+ * The shared-page layout constants and the HvVm/HvVcpu data model live in
+ * SharedPageLayout.hpp / HvVmObjects.hpp (return codes in HvReturnCodes.hpp).
  */
 extern "C" {
 typedef kern_return_t (*hv_trap_t)(void *target, uint64_t arg);
@@ -62,7 +66,7 @@ extern void *hv_get_thread_target(void);
 
 namespace {
 
-using namespace amdhv::hv::detail;  /* layout/types/constants from FrontendInternal.hpp */
+using namespace amdhv::hv::detail;  /* codes/layout/objects from HvReturnCodes/SharedPageLayout/HvVmObjects */
 
 enum { HV_TASK_TRAP = 0, HV_THREAD_TRAP = 1 };
 constexpr unsigned kTraps = 16;                       /* the framework uses indices 0..13 */
@@ -152,7 +156,7 @@ bool gSupportSet = false;
 com_amdhv_AMDHV *gSvc = nullptr;     /* for the CPU info a vCPU object needs; set by start(), lives as long as the kext */
 
 /* VM/vCPU data model (HvVm/HvVcpu) and shared-page layout constants are defined in
- * FrontendInternal.hpp to separate layout/data concerns from trap behavior. */
+ * HvVmObjects.hpp / SharedPageLayout.hpp, separate from trap behavior. */
 
 /** ---- VM/vCPU lifetime and shared-page setup ---- */
 inline uint32_t roundPage(uint32_t v) { return (v + 0xfffu) & ~0xfffu; }

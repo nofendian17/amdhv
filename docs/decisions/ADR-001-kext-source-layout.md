@@ -75,10 +75,13 @@ split itself removed 1,083 lines from the original `Vm.cpp`.
 
 ## Update 2026-12-08: extract the front-end data model
 The rejected "export internals through a header" option was later taken *partially*: the shared-page
-layout constants and the `HvVm`/`HvVcpu` structures now live in `kext/Source/core/FrontendInternal.hpp`
-under `amdhv::hv::detail`, pulled back into `Frontend.cpp`'s anonymous namespace with a
-`using namespace`. Rationale: the offset tables and struct bodies are pure layout, and keeping them
-out of the trap logic makes the behaviour easier to read.
+layout constants and the `HvVm`/`HvVcpu` structures now live in dedicated headers by use case
+(`SharedPageLayout.hpp` for the ABI offsets, `HvVmObjects.hpp` for the objects, `HvReturnCodes.hpp`
+for return codes/entitlements) under `amdhv::hv::detail`, pulled back into `Frontend.cpp`'s
+anonymous namespace with a `using namespace`. Rationale: the offset tables and struct bodies are
+pure layout, and keeping them out of the trap logic makes the behaviour easier to read. The public
+front-end surface is likewise split: `Frontend.hpp` (start/stop lifecycle) vs `HvRuntimeControl.hpp`
+(mode/sysctl/TPR-shadow knobs used by the user client).
 
 What was *not* carried out is the part the rejection was really about: the mutable shared state
 (`gRegistered`, `gLiveVms`, `gSvc`, the trap tables, the callbacks) stays file-local, so no state has

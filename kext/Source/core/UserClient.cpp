@@ -2,6 +2,7 @@
 #include <IOKit/IOLocks.h>
 
 #include "Frontend.hpp"
+#include "HvRuntimeControl.hpp"
 #include "Log.hpp"
 #include "AMDHV.hpp"
 #include "UserClient.hpp"

@@ -7,6 +7,7 @@
 
 #include "KernelDecls.hpp"
 #include "Frontend.hpp"
+#include "HvRuntimeControl.hpp"
 #include "Asid.hpp"
 #include "MsrMap.hpp"
 #include "RunDeadline.hpp"
