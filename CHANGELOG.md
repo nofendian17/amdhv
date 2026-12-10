@@ -5,6 +5,46 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [Unreleased]
+
+### Fixed
+
+- **vCPU lifetime in thread traps:** thread traps now pin their vCPU (and the VM) for the whole
+  call, and `hv_vcpu_destroy`/task teardown mark it dying, kick any run, and wait for the last pin
+  before freeing — closing a use-after-free when a task exits or a VM is destroyed while another
+  thread is inside `hv_vcpu_run`. `hv_vcpu_destroy` also re-validates that the caller still owns
+  the exact vCPU in its slot, once.
+- **Lazy-registration quota:** per-VM cap on retained chunk descriptors
+  (32768 chunks = 64 GiB); past it `hv_vm_map` returns
+  `HV_NO_RESOURCES` instead of growing kernel heap without bound.
+- `HV_VMX_CAP_PREEMPTION_TIMER` (capability index 32) is now named and served explicitly from
+  its info slot at info+0xB0 (still 0: no guest-programmable preemption timer; run deadlines are
+  enforced host-side). Indices 17–31 and 33+ keep returning `HV_BAD_ARGUMENT`.
+- Guest RIP stepping now goes through one saturating helper (`RipAdvance.hpp`): instruction
+  lengths clamp to 15 and the addition cannot wrap, in the MSR step-over, the APIC-MMIO serve,
+  and VM-entry event injection.
+- `guestBytesLocked` bounds its copy by the chunk the GPA belongs to instead of reading past
+  the chunk end in the descriptor.
+- APIC sub-ops serialize on the VM lock like the run-path feed and `tIntCtl`.
+- The `fOwner` invariant is enforced: only the owning task may `hv_vm_map` into its VM or join
+  it with a vCPU.
+- Log reentrancy guard now covers CPUs past `AMDHV_MAX_CPUS` (was: unguarded spinlock).
+- `fpu::initArea` never writes outside the caller's buffer; `apic::decodeState` refuses
+  truncated blobs by length.
+- Tools: `hvf-smoke`/`hvf-probe` check `mmap`/`pthread_create`/`waitpid` results; `hvf-probe`
+  refuses to re-exec via `argv[0]`; `amd-info` clamps the kernel log chunk length, validates
+  `hv` numeric arguments, and checks output counts.
+- `scripts/install-to-efi.sh` stages and validates the kext and `config.plist` before swapping
+  anything, with a timestamped backup per run; `check-kext-symbols.sh` fails instead of silently
+  passing when it cannot check (override: `AMDHV_SKIP_SYMBOL_CHECK=1`).
+- Release workflow runs `make test` and static analysis, verifies the built kext version against
+  the tag, and ships `hvf-probe`.
+
+### Tests
+
+- New `rip_advance_test`; `fpu_state_test`, `apic_test`, and `vm_target_policy_test` cover the
+  bounds/length/pin rules above (`make test`: 24/24).
+
 ## [0.7.0] — 2026-12-09
 
 ### Added
