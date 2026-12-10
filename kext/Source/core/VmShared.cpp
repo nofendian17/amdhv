@@ -89,11 +89,12 @@ const amdhv::npt::Allocator kNptAllocator = { nullptr, nptAllocPage, nptFreePage
                                             nptFreeMem };
 
 /*
- * No artificial cap on how much a client may wire, matching AppleHV. The SDK
- * exposes no memory capability (hv_capability enumerates only HV_CAP_VCPUMAX
- * and HV_CAP_ADDRSPACEMAX) and the hv_vm_map contract requires only page
- * alignment and a single VM region. How much memory a VM gets is the client's
- * own allocation decision; a map that cannot be wired fails naturally in
+ * Registration is capped per VM at kMaxLazyChunks chunks (32768, i.e.
+ * 64 GiB of guest RAM). AppleHV has no such
+ * cap, but there every registration is also a kernel descriptor object retained
+ * for the VM's lifetime: unbounded registration is unbounded kernel heap for
+ * one entitled process. Past the cap, map fails with kIOReturnNoResources.
+ * Within the cap, a map that cannot be wired still fails naturally in
  * prepare(), in the descriptor/backing allocation, or in Table::mapRange()
  * (kIOReturnNoMemory), which the front end surfaces as HV_NO_RESOURCES.
  *
@@ -103,6 +104,7 @@ const amdhv::npt::Allocator kNptAllocator = { nullptr, nptAllocPage, nptFreePage
  * the host nothing, which is what lets a VM larger than free RAM still boot.
  */
 const uint64_t kLazyChunkSize = 2ull << 20;
+const uint32_t kMaxLazyChunks = 32768;   /* per-VM registration quota: 64 GiB of guest RAM */
 
 } // namespace
 
@@ -182,6 +184,8 @@ bool com_amdhv_AMDHVVmShared::init()
     bzero(fVcpus, sizeof(fVcpus));
     bzero(fLazy, sizeof(fLazy));
     fPagesMapped = 0;
+    fLazyChunks    = 0;
+    fMaxLazyChunks = kMaxLazyChunks;
     fTlbGen = 1;                  /* 1, not 0: every vCPU's first run flushes the TLB */
     fIon = nullptr;
     fSpaceIds.reset();            /* space 0 (fNpt) is the default; the rest start free */
@@ -296,6 +300,8 @@ void com_amdhv_AMDHVVmShared::dropPage(Backing *b)
     if (b->prepared)
         b->md->complete(b->dir);
     b->md->release();
+    if (fLazyChunks)
+        fLazyChunks--;
     IOFree(b, sizeof(*b));
 }
 
@@ -424,6 +430,15 @@ IOReturn com_amdhv_AMDHVVmShared::registerLazyLocked(int slot, amdhv::npt::Table
         }
     }
 
+    /* Quota: one Backing (+ descriptor) per chunk is retained for the VM's
+     * lifetime, so bound the total before allocating any of them. */
+    const uint64_t needed = (size + kLazyChunkSize - 1) / kLazyChunkSize;
+    if (needed > fMaxLazyChunks - fLazyChunks) {
+        AMDHV_WARN("VM map: lazy chunk quota exceeded (%u of %u chunks in use, %llu needed)", fLazyChunks,
+                   fMaxLazyChunks, (unsigned long long)needed);
+        return kIOReturnNoResources;
+    }
+
     /* Build this range's registrations as one ascending run, then splice it into the sorted list. */
     LazyReg *runFirst = nullptr, **runTail = &runFirst;
     IOReturn rc       = kIOReturnSuccess;
@@ -437,6 +452,7 @@ IOReturn com_amdhv_AMDHVVmShared::registerLazyLocked(int slot, amdhv::npt::Table
             if (b) {
                 /* dropPage releases md (still unprepared, so no complete) and frees the backing. */
                 *b = { md, 1, kIODirectionInOut, false, gpa + off, len };
+                fLazyChunks++;   /* dropPage decrements it again below */
                 dropPage(b);
             } else if (md) {
                 md->release();
@@ -444,6 +460,7 @@ IOReturn com_amdhv_AMDHVVmShared::registerLazyLocked(int slot, amdhv::npt::Table
             break;
         }
         *b            = { md, 1, kIODirectionInOut, false, gpa + off, len };
+        fLazyChunks++;
         *rec          = { gpa + off, len, perm, b, nullptr };
         *runTail      = rec;
         runTail       = &rec->next;
@@ -705,6 +722,10 @@ bool com_amdhv_AMDHVVmShared::spaceInUse(uint32_t space)
 IOReturn com_amdhv_AMDHVVmShared::map(task_t task, uint32_t space, uint64_t uva, uint64_t gpa,
                                       uint64_t size, uint32_t flags)
 {
+    /* Only the task that owns this VM may register memory into it (the fOwner
+     * invariant Vm.hpp documents; map() is one of the two places it is enforced). */
+    if (task != fOwner)
+        return kIOReturnNotPermitted;
     uint32_t perm = flags;
     if (!amdhv::npt::normalizePerm(&perm) || size == 0 ||
         ((uva | gpa | size) & 0xFFF) || gpa >= amdhv::npt::kGpaLimit ||

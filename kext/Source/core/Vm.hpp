@@ -56,6 +56,7 @@ public:
     void free() override;
 
     uint64_t            id() const { return fId; }
+    task_t              ownerTask() const { return fOwner; }   /* the task allowed to map/join */
     IORWLock           *rw() const { return fRw; }
     uint64_t             tlbGen() const { return fTlbGen; }
     /* PIO notifier group for this VM (hv_vm_add/remove_pio_notifier, and guest I/O exits). */
@@ -153,6 +154,8 @@ private:
     amdhv::space::Pool          fSpaceIds;
     LazyReg                    *fLazy[1 + amdhv::space::kMax];   /* per-table lazy registrations */
     uint64_t                  fPagesMapped;
+    uint32_t                  fLazyChunks;      /* live Backing chunks (quota in registerLazyLocked) */
+    uint32_t                  fMaxLazyChunks;   /* fixed cap: 32768 chunks (64 GiB) */
     volatile uint64_t         fTlbGen;    /* bumped whenever the nested page tables change */
     hv_ion_grp_t             *fIon;       /* xnu's PIO notifier group, owned by this VM */
     amdhv::tsc::SyncCell      fTscSync;

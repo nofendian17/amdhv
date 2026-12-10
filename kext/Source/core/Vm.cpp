@@ -156,6 +156,11 @@ com_amdhv_AMDHVVm *com_amdhv_AMDHVVm::create(const AMDHVInfo &info, task_t owner
         return nullptr;
     }
 
+    /* A vCPU may join only its owner's VM (the fOwner invariant in Vm.hpp). */
+    if (shared && shared->ownerTask() != owner) {
+        *err = kIOReturnNotPermitted;
+        return nullptr;
+    }
     com_amdhv_AMDHVVmShared *sh = shared;
     if (sh)
         sh->retain();
