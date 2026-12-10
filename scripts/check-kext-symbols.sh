@@ -6,7 +6,8 @@
 #      "OC: Prelinked injection X.kext - Invalid Parameter", and the kernel would refuse to load it.
 #      A kernel API written from memory (we once used ml_get_max_cpus) is the usual cause.
 #
-#   ./scripts/check-kext-symbols.sh build/RyzenHV.kext
+#   ./scripts/check-kext-symbols.sh build/AMDHV.kext
+#   Set AMDHV_SKIP_SYMBOL_CHECK=1 to skip explicitly (never silently).
 #
 # Checked against the kernel collection of the macOS you are running, so re-run it after an update.
 
@@ -18,11 +19,14 @@ if [ -z "$KEXT" ] || [ ! -d "$KEXT" ]; then
     exit 2
 fi
 if ! command -v kmutil >/dev/null 2>&1; then
-    echo "check-kext-symbols: kmutil not found, skipping the symbol check" >&2
-    exit 0
+    if [ "${AMDHV_SKIP_SYMBOL_CHECK:-}" = "1" ]; then
+        echo "check-kext-symbols: kmutil not found, SKIPPING the symbol check (AMDHV_SKIP_SYMBOL_CHECK=1)" >&2
+        exit 0
+    fi
+    echo "check-kext-symbols: kmutil not found; the symbol check cannot run (set AMDHV_SKIP_SYMBOL_CHECK=1 to skip it explicitly)" >&2
+    exit 1
 fi
 
-EXE="$KEXT/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$KEXT/Contents/Info.plist")"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -34,13 +38,19 @@ if /usr/libexec/PlistBuddy -c "Print :OSBundleLibraries:com.apple.kpi.private" "
     KEXT="$(cd "$TMP" && pwd -P)/check.kext"      # kmutil needs the real path, not the /var symlink
 fi
 
+# Derived only now, from the (possibly rewritten) kext path above.
+EXE="$KEXT/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$KEXT/Contents/Info.plist")"
 nm -u "$EXE" | sort -u > "$TMP/undefined"
 kmutil libraries -p "$KEXT" --arch x86_64 --undef-symbols 2>/dev/null \
     | awk '/KernelCollections/ {print $1}' | sort -u > "$TMP/resolved"
 
 if [ ! -s "$TMP/resolved" ]; then
-    echo "check-kext-symbols: kmutil resolved nothing, cannot check (is this an x86_64 Mac?)" >&2
-    exit 0
+    if [ "${AMDHV_SKIP_SYMBOL_CHECK:-}" = "1" ]; then
+        echo "check-kext-symbols: kmutil resolved nothing, SKIPPING the symbol check (AMDHV_SKIP_SYMBOL_CHECK=1)" >&2
+        exit 0
+    fi
+    echo "check-kext-symbols: kmutil resolved nothing, cannot check (is this an x86_64 Mac? set AMDHV_SKIP_SYMBOL_CHECK=1 to skip explicitly)" >&2
+    exit 1
 fi
 
 MISSING="$(comm -23 "$TMP/undefined" "$TMP/resolved")"

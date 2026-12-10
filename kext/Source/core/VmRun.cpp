@@ -10,6 +10,7 @@
 #include "HvRuntimeControl.hpp"
 #include "Asid.hpp"
 #include "MsrMap.hpp"
+#include "RipAdvance.hpp"
 #include "RunDeadline.hpp"
 #include "SleepPolicy.hpp"
 #include "TlbPolicy.hpp"
@@ -141,7 +142,8 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         }
     };
     auto stepOverMsrInstruction = [&]() {
-        v->save.rip  = v->control.nextRip ? v->control.nextRip : v->save.rip + v->control.insnLen;
+        v->save.rip  = v->control.nextRip ? v->control.nextRip
+                                  : amdhv::rip::advanceRip(v->save.rip, v->control.insnLen);
         fHaveNextRip = false;
     };
     auto injectGeneralProtection = [&]() {
@@ -616,7 +618,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                     if (served) {
                         if (op.reg == 0)
                             v->save.rax = rax;
-                        v->save.rip += op.length;
+                        v->save.rip = amdhv::rip::advanceRip(v->save.rip, op.length);
                         fHaveNextRip = false;
                         /* HV_APIC_CTRL_IOAPIC_EOI: hand this EOI to the client as a run exit
                          * (payload via hv_vcpu_exit_ioapic_eoi) instead of handling it silently. */
@@ -704,7 +706,8 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 v->save.rax = (uint32_t)guestTsc;
                 fGprs.rdx   = (uint32_t)(guestTsc >> 32);
             }
-            v->save.rip  = v->control.nextRip ? v->control.nextRip : v->save.rip + v->control.insnLen;
+            v->save.rip  = v->control.nextRip ? v->control.nextRip
+                                  : amdhv::rip::advanceRip(v->save.rip, v->control.insnLen);
             fHaveNextRip = false;
             continue;
         }

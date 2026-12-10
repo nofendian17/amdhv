@@ -436,6 +436,12 @@ void testCapabilities()
     /* NPT is a 4-level walk with WB memory: no 2 MiB/1 GiB leaves, INVEPT, execute-only or A/D bits. */
     CHECK(capability(CAP_EPT_VPID_CAP, true) == 0x4040);
 
+    /* SDK index 32 exists (HV_VMX_CAP_PREEMPTION_TIMER) but there is no guest-programmable
+     * preemption timer: the run deadline is enforced host-side, so the frequency reads 0. */
+    CHECK(CAP_PREEMPTION_TIMER == 32);
+    CHECK(capability(CAP_PREEMPTION_TIMER, true) == 0);
+    CHECK(capability(CAP_PREEMPTION_TIMER, false) == 0);
+
     /* Compatibility bits are accepted but not advertised. */
     CHECK(controlAllowed(C_PIN_BASED, bit(5), true));               /* virtual NMIs */
     CHECK((capability(CAP_PINBASED, true) >> 32 & bit(5)) == 0);

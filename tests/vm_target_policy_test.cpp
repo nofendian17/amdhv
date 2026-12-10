@@ -46,6 +46,16 @@ int main()
     CHECK(teardownCanFree(true, 0));
     CHECK(!teardownCanFree(false, 0));                   /* not claimed yet */
 
+    /* Per-vCPU pin: a thread trap may pin only the vCPU still bound in its VM slot
+     * and not claimed by destroy/teardown; teardown frees it only once the last
+     * pinned trap has released (the thread-trap analogue of inFlight above). */
+    CHECK(mayPinVcpu(true, false));
+    CHECK(!mayPinVcpu(false, false));                    /* slot no longer holds this vCPU */
+    CHECK(!mayPinVcpu(true, true));                      /* destroy/teardown claimed it */
+    CHECK(!vcpuTeardownCanFree(true, 1));
+    CHECK(vcpuTeardownCanFree(true, 0));
+    CHECK(!vcpuTeardownCanFree(false, 0));               /* not claimed yet */
+
     if (fails) { printf("vm_target_policy_test: %d FAILED\n", fails); return 1; }
     printf("vm_target_policy_test: OK\n");
     return 0;

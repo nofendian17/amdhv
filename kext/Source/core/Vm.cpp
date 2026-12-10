@@ -156,6 +156,11 @@ com_amdhv_AMDHVVm *com_amdhv_AMDHVVm::create(const AMDHVInfo &info, task_t owner
         return nullptr;
     }
 
+    /* A vCPU may join only its owner's VM (the fOwner invariant in Vm.hpp). */
+    if (shared && shared->ownerTask() != owner) {
+        *err = kIOReturnNotPermitted;
+        return nullptr;
+    }
     com_amdhv_AMDHVVmShared *sh = shared;
     if (sh)
         sh->retain();
@@ -336,21 +341,6 @@ bool com_amdhv_AMDHVVm::setup()
     applyPendingTscSync(svm::hostTscLoss());
     AMDHV_INFO("vCPU %u of VM %llu created", fIndex, (unsigned long long)fShared->id());
     return true;
-}
-
-IOReturn com_amdhv_AMDHVVm::map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags)
-{
-    return fShared->map(task, 0, uva, gpa, size, flags);
-}
-
-IOReturn com_amdhv_AMDHVVm::unmap(uint64_t gpa, uint64_t size)
-{
-    return fShared->unmap(0, gpa, size);
-}
-
-IOReturn com_amdhv_AMDHVVm::protect(uint64_t gpa, uint64_t size, uint32_t flags)
-{
-    return fShared->protect(0, gpa, size, flags);
 }
 
 IOReturn com_amdhv_AMDHVVm::setSpace(uint32_t space)
@@ -713,19 +703,6 @@ IOReturn com_amdhv_AMDHVVm::vmcsRead(uint32_t field, uint64_t *value)
     amdhv::vmx::Result r = fVmcs.read(field, value);
     IOLockUnlock(fLock);
     return r == amdhv::vmx::R_OK ? kIOReturnSuccess : kIOReturnBadArgument;
-}
-
-IOReturn com_amdhv_AMDHVVm::vmcsReadMany(const AMDHVReadMany *in, AMDHVReadManyOut *out)
-{
-    bzero(out, sizeof(*out));
-    if (in->count > AMDHV_READMANY_MAX)
-        return kIOReturnBadArgument;
-    for (uint32_t i = 0; i < in->count; i++) {
-        IOReturn rc = vmcsRead(in->fields[i], &out->values[i]);
-        if (rc != kIOReturnSuccess)
-            return rc;
-    }
-    return kIOReturnSuccess;
 }
 
 IOReturn com_amdhv_AMDHVVm::runEx(const AMDHVRunIn *in, AMDHVRunOut *out, uint64_t deadline)

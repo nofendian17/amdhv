@@ -1,7 +1,6 @@
 /*
  * VmShared.cpp - the part of a VM all its vCPUs share: the nested page tables,
- * the per-VM address spaces and the per-task VM registry. Split out of Vm.cpp
- * so the vCPU run loop has a file of its own. No behaviour change.
+ * the per-VM address spaces and the per-task VM registry.
  */
 #include <IOKit/IOLib.h>
 
@@ -89,11 +88,12 @@ const amdhv::npt::Allocator kNptAllocator = { nullptr, nptAllocPage, nptFreePage
                                             nptFreeMem };
 
 /*
- * No artificial cap on how much a client may wire, matching AppleHV. The SDK
- * exposes no memory capability (hv_capability enumerates only HV_CAP_VCPUMAX
- * and HV_CAP_ADDRSPACEMAX) and the hv_vm_map contract requires only page
- * alignment and a single VM region. How much memory a VM gets is the client's
- * own allocation decision; a map that cannot be wired fails naturally in
+ * Registration is capped per VM at kMaxLazyChunks chunks (32768, i.e.
+ * 64 GiB of guest RAM). AppleHV has no such
+ * cap, but there every registration is also a kernel descriptor object retained
+ * for the VM's lifetime: unbounded registration is unbounded kernel heap for
+ * one entitled process. Past the cap, map fails with kIOReturnNoResources.
+ * Within the cap, a map that cannot be wired still fails naturally in
  * prepare(), in the descriptor/backing allocation, or in Table::mapRange()
  * (kIOReturnNoMemory), which the front end surfaces as HV_NO_RESOURCES.
  *
@@ -103,6 +103,7 @@ const amdhv::npt::Allocator kNptAllocator = { nullptr, nptAllocPage, nptFreePage
  * the host nothing, which is what lets a VM larger than free RAM still boot.
  */
 const uint64_t kLazyChunkSize = 2ull << 20;
+const uint32_t kMaxLazyChunks = 32768;   /* per-VM registration quota: 64 GiB of guest RAM */
 
 } // namespace
 
@@ -182,6 +183,8 @@ bool com_amdhv_AMDHVVmShared::init()
     bzero(fVcpus, sizeof(fVcpus));
     bzero(fLazy, sizeof(fLazy));
     fPagesMapped = 0;
+    fLazyChunks    = 0;
+    fMaxLazyChunks = kMaxLazyChunks;
     fTlbGen = 1;                  /* 1, not 0: every vCPU's first run flushes the TLB */
     fIon = nullptr;
     fSpaceIds.reset();            /* space 0 (fNpt) is the default; the rest start free */
@@ -296,6 +299,8 @@ void com_amdhv_AMDHVVmShared::dropPage(Backing *b)
     if (b->prepared)
         b->md->complete(b->dir);
     b->md->release();
+    if (fLazyChunks)
+        fLazyChunks--;
     IOFree(b, sizeof(*b));
 }
 
@@ -424,6 +429,15 @@ IOReturn com_amdhv_AMDHVVmShared::registerLazyLocked(int slot, amdhv::npt::Table
         }
     }
 
+    /* Quota: one Backing (+ descriptor) per chunk is retained for the VM's
+     * lifetime, so bound the total before allocating any of them. */
+    const uint64_t needed = (size + kLazyChunkSize - 1) / kLazyChunkSize;
+    if (needed > fMaxLazyChunks - fLazyChunks) {
+        AMDHV_WARN("VM map: lazy chunk quota exceeded (%u of %u chunks in use, %llu needed)", fLazyChunks,
+                   fMaxLazyChunks, (unsigned long long)needed);
+        return kIOReturnNoResources;
+    }
+
     /* Build this range's registrations as one ascending run, then splice it into the sorted list. */
     LazyReg *runFirst = nullptr, **runTail = &runFirst;
     IOReturn rc       = kIOReturnSuccess;
@@ -437,6 +451,7 @@ IOReturn com_amdhv_AMDHVVmShared::registerLazyLocked(int slot, amdhv::npt::Table
             if (b) {
                 /* dropPage releases md (still unprepared, so no complete) and frees the backing. */
                 *b = { md, 1, kIODirectionInOut, false, gpa + off, len };
+                fLazyChunks++;   /* dropPage decrements it again below */
                 dropPage(b);
             } else if (md) {
                 md->release();
@@ -444,6 +459,7 @@ IOReturn com_amdhv_AMDHVVmShared::registerLazyLocked(int slot, amdhv::npt::Table
             break;
         }
         *b            = { md, 1, kIODirectionInOut, false, gpa + off, len };
+        fLazyChunks++;
         *rec          = { gpa + off, len, perm, b, nullptr };
         *runTail      = rec;
         runTail       = &rec->next;
@@ -637,41 +653,34 @@ uint32_t com_amdhv_AMDHVVmShared::spacePerm(uint32_t space, uint64_t gpa)
     return perm;
 }
 
-/* Copy a guest-physical range out of the pinned backing descriptor. Caller holds the rw lock;
- * the read lock is recursive here, as in spacePerm(). */
-bool com_amdhv_AMDHVVmShared::guestBytes(uint32_t space, uint64_t gpa, void *dst, size_t n)
-{
-    IORWLockRead(fRw);
-    const bool ok = guestBytesLocked(space, gpa, dst, n);
-    IORWLockUnlock(fRw);
-    return ok;
-}
-
-/* Same copy, for callers already holding rw() for reading (the VMRUN loop's NptReadGuard). */
+/* Copy `n` bytes at guest physical `gpa` in `space` into `dst`, for callers already holding
+ * rw() for reading (the VMRUN loop's NptReadGuard).
+ * The copy is bounded by the chunk the GPA belongs to: `n` bytes starting at `gpa` must lie
+ * inside [chunk.gpa, chunk.gpa + chunk.size), never read past its end into the descriptor's
+ * following pages (which belong to a different guest range, or to none). */
 bool com_amdhv_AMDHVVmShared::guestBytesLocked(uint32_t space, uint64_t gpa, void *dst, size_t n)
 {
-    bool ok = false;
     amdhv::npt::Table *table = tableFor(space);
-    if (table) {
-        uint64_t hpa = 0;
-        Backing *b = static_cast<Backing *>(table->lookup(gpa, &hpa, nullptr));
-        hpa |= (gpa & 0xFFFull);          /* lookup() returns the 4 KiB leaf base, not the byte address */
-        if (b && b->md) {
-            const IOByteCount total = b->md->getLength();
-            for (IOByteCount cursor = 0; cursor < total;) {
-                IOByteCount seg = 0;
-                addr64_t pa = b->md->getPhysicalSegment(cursor, &seg, kIOMemoryMapperNone);
-                if (!pa || !seg)
-                    break;
-                if (hpa >= pa && hpa < pa + seg) {
-                    ok = b->md->readBytes(cursor + (hpa - pa), dst, n) == n;
-                    break;
-                }
-                cursor += seg;
-            }
-        }
+    if (!table || (n && !dst))
+        return false;
+    if (n == 0)
+        return true;
+    uint64_t hpa = 0;
+    Backing *b = static_cast<Backing *>(table->lookup(gpa, &hpa, nullptr));
+    hpa |= (gpa & 0xFFFull);          /* lookup() returns the 4 KiB leaf base, not the byte address */
+    if (!b || !b->md || gpa < b->gpa || n > b->size - (gpa - b->gpa))
+        return false;
+    const IOByteCount total = b->md->getLength();
+    for (IOByteCount cursor = 0; cursor < total;) {
+        IOByteCount seg = 0;
+        addr64_t pa = b->md->getPhysicalSegment(cursor, &seg, kIOMemoryMapperNone);
+        if (!pa || !seg)
+            break;
+        if (hpa >= pa && hpa < pa + seg)
+            return b->md->readBytes(cursor + (hpa - pa), dst, n) == n;
+        cursor += seg;
     }
-    return ok;
+    return false;
 }
 
 /* Bitmap of attached vCPUs whose LAPIC LDR/DFR match a logical destination byte. */
@@ -712,6 +721,10 @@ bool com_amdhv_AMDHVVmShared::spaceInUse(uint32_t space)
 IOReturn com_amdhv_AMDHVVmShared::map(task_t task, uint32_t space, uint64_t uva, uint64_t gpa,
                                       uint64_t size, uint32_t flags)
 {
+    /* Only the task that owns this VM may register memory into it (the fOwner
+     * invariant Vm.hpp documents; map() is one of the two places it is enforced). */
+    if (task != fOwner)
+        return kIOReturnNotPermitted;
     uint32_t perm = flags;
     if (!amdhv::npt::normalizePerm(&perm) || size == 0 ||
         ((uva | gpa | size) & 0xFFF) || gpa >= amdhv::npt::kGpaLimit ||

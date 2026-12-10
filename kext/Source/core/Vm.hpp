@@ -56,6 +56,7 @@ public:
     void free() override;
 
     uint64_t            id() const { return fId; }
+    task_t              ownerTask() const { return fOwner; }   /* the task allowed to map/join */
     IORWLock           *rw() const { return fRw; }
     uint64_t             tlbGen() const { return fTlbGen; }
     /* PIO notifier group for this VM (hv_vm_add/remove_pio_notifier, and guest I/O exits). */
@@ -125,9 +126,8 @@ public:
         LazyReg  *next;
     };
 
-    /* Copy `n` bytes at guest physical `gpa` in `space` into `dst`. guestBytes takes rw() for reading
-     * itself; guestBytesLocked expects the caller to hold it already. */
-    bool guestBytes(uint32_t space, uint64_t gpa, void *dst, size_t n);
+    /* Copy `n` bytes at guest physical `gpa` in `space` into `dst`. The caller must hold
+     * rw() for reading already (the VMRUN loop's NptReadGuard). */
     bool guestBytesLocked(uint32_t space, uint64_t gpa, void *dst, size_t n);
 
 private:
@@ -153,6 +153,8 @@ private:
     amdhv::space::Pool          fSpaceIds;
     LazyReg                    *fLazy[1 + amdhv::space::kMax];   /* per-table lazy registrations */
     uint64_t                  fPagesMapped;
+    uint32_t                  fLazyChunks;      /* live Backing chunks (quota in registerLazyLocked) */
+    uint32_t                  fMaxLazyChunks;   /* fixed cap: 32768 chunks (64 GiB) */
     volatile uint64_t         fTlbGen;    /* bumped whenever the nested page tables change */
     hv_ion_grp_t             *fIon;       /* xnu's PIO notifier group, owned by this VM */
     amdhv::tsc::SyncCell      fTscSync;
@@ -180,11 +182,6 @@ public:
     bool init() override;
     void free() override;
 
-    /* hv_vm_map / unmap / protect. See AMDHVShared.h for the exact rules. */
-    IOReturn map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags);
-    IOReturn unmap(uint64_t gpa, uint64_t size);
-    IOReturn protect(uint64_t gpa, uint64_t size, uint32_t flags);
-
     /* hv_vcpu_set_space: bind this vCPU to another guest address space (0 = the default one). */
     IOReturn setSpace(uint32_t space);
     uint32_t spaceId() const { return fSpace; }
@@ -193,7 +190,6 @@ public:
     IOReturn setRegs(const AMDHVRegs *in);
     IOReturn run(bool skipInstruction, AMDHVExit *out, uint64_t deadline = 0);
     IOReturn runEx(const AMDHVRunIn *in, AMDHVRunOut *out, uint64_t deadline = 0);            /* apply, run, report in one call */
-    IOReturn vmcsReadMany(const AMDHVReadMany *in, AMDHVReadManyOut *out);
 
     /* The Hypervisor.framework (VMX-shaped) view of the guest. */
     IOReturn vmcsRead(uint32_t field, uint64_t *value);

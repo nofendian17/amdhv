@@ -31,7 +31,9 @@
 namespace amdhv {
 namespace vmx {
 
-/* HV_VMX_CAP_* (hv_vmx.h). The first 17 are the words the framework exposes in its info page. */
+/* HV_VMX_CAP_* (hv_vmx.h). Indices 0..16 are capability words in the framework
+ * info page; index 32 (preemption timer frequency) is served from the next slot
+ * (info+0xB0, slot 17 of the framework's 18-slot array) and is not a word. */
 enum CapIndex : unsigned {
     CAP_PINBASED = 0,
     CAP_PROCBASED = 1,
@@ -50,8 +52,19 @@ enum CapIndex : unsigned {
     CAP_CR4_FIXED1 = 14,
     CAP_VMCS_ENUM = 15,
     CAP_EPT_VPID_CAP = 16,
-    CAP_COUNT = 17
+    CAP_COUNT = 17,
+    CAP_PREEMPTION_TIMER = 32
 };
+
+/*
+ * Reported VMX-preemption-timer frequency (index 32). Zero: AMD SVM has no
+ * guest-programmable preemption timer, and hv_vcpu_run_until deadlines are
+ * enforced host-side (RunDeadline.hpp), reporting exit reason 52 when one ends
+ * a run. The framework accepts index 32 and reads this slot (info+0xB0); the
+ * exact value AppleHV reports on Intel is not in any public header, and no
+ * validated client (QEMU, VirtualBox, VZ) consumes it, so no number is invented.
+ */
+constexpr uint64_t kPreemptionTimerFreq = 0;
 
 /* VMCS control fields. */
 enum : uint32_t {
@@ -217,6 +230,7 @@ constexpr uint64_t capability(unsigned index, bool tprShadow)
     /* NPT is a 4-level walk over 4 KiB leaves with WB memory. No execute-only, 2 MiB/1 GiB leaves,
      * INVEPT, VPID or A/D bits. */
     case CAP_EPT_VPID_CAP:    return bit(6) | bit(14);
+    case CAP_PREEMPTION_TIMER: return kPreemptionTimerFreq;
     default:                  return 0;
     }
 }

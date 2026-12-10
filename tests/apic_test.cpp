@@ -248,10 +248,14 @@ void testLapicRegisters()
     CHECK(ver == 100);
     amdhv::apic::LapicState copy;
     amdhv::apic::reset(copy);
-    CHECK(amdhv::apic::decodeState(copy, ext));
+    CHECK(amdhv::apic::decodeState(copy, ext, sizeof(ext)));
     CHECK(amdhv::apic::readReg(copy, 0x080) == 0x50);
+    /* Truncated blobs are refused without reading past the buffer (ASan watches ext). */
+    CHECK(!amdhv::apic::decodeState(copy, ext, 4));
+    CHECK(!amdhv::apic::decodeState(copy, ext, sizeof(ext) - 1));
+    CHECK(!amdhv::apic::decodeState(copy, ext, 0));
     ext[0] = 0;                                   /* wrong version must be refused */
-    CHECK(!amdhv::apic::decodeState(copy, ext));
+    CHECK(!amdhv::apic::decodeState(copy, ext, sizeof(ext)));
 }
 
 void testLapicReadOnlyRegs()

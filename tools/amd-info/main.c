@@ -10,6 +10,7 @@
  *   amd-info hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1 | rescan]
  */
 #include <IOKit/IOKitLib.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,6 +135,10 @@ static int cmd_log(io_connect_t conn, int follow)
         if (chunk.dropped)
             printf("[... %llu bytes lost, ring wrapped before they were read ...]\n",
                    (unsigned long long)chunk.dropped);
+        if (chunk.length > AMDHV_LOG_CHUNK_DATA) {   /* never trust a kernel-supplied length blindly */
+            fprintf(stderr, "ReadLog: implausible chunk length %u (kext/tool ABI mismatch?)\n", chunk.length);
+            return 1;
+        }
         if (chunk.length) {
             fwrite(chunk.data, 1, chunk.length, stdout);
             fflush(stdout);
@@ -236,18 +241,41 @@ static int cmd_level(io_connect_t conn, const char *arg)
  *
  * @return Zero on success, non-zero on error.
  */
+/* Parse a bounded decimal argument; -1 on junk, overflow, or out of range. */
+static int parseBounded(const char *arg, unsigned long max, uint64_t *out)
+{
+    char *end = NULL;
+    if (!arg || !*arg)
+        return -1;
+    errno = 0;
+    unsigned long v = strtoul(arg, &end, 10);
+    if (errno || *end || v > max)
+        return -1;
+    *out = v;
+    return 0;
+}
+
 static int cmd_hv(io_connect_t conn, int argc, char **argv)
 {
     uint64_t in[2] = { kAMDHVHvGet, 0 }, out[2] = { 0, 0 };
     if (argc > 2 && !strcmp(argv[2], "mode") && argc > 3) {
         in[0] = kAMDHVHvMode;
-        in[1] = strtoul(argv[3], NULL, 10);
+        if (parseBounded(argv[3], 2, &in[1])) {
+            fprintf(stderr, "hv mode must be 0, 1 or 2\n");
+            return 2;
+        }
     } else if (argc > 2 && !strcmp(argv[2], "sysctl") && argc > 3) {
         in[0] = kAMDHVHvSysctl;
-        in[1] = strtoul(argv[3], NULL, 10);
+        if (parseBounded(argv[3], 1, &in[1])) {
+            fprintf(stderr, "hv sysctl must be 0 or 1\n");
+            return 2;
+        }
     } else if (argc > 2 && !strcmp(argv[2], "tpr") && argc > 3) {
         in[0] = kAMDHVHvTpr;
-        in[1] = strtoul(argv[3], NULL, 10);
+        if (parseBounded(argv[3], 1, &in[1])) {
+            fprintf(stderr, "hv tpr must be 0 or 1\n");
+            return 2;
+        }
     } else if (argc > 2 && !strcmp(argv[2], "rescan")) {
         in[0] = kAMDHVHvSvmRescan;
     } else if (argc > 2 && strcmp(argv[2], "status")) {
@@ -258,6 +286,10 @@ static int cmd_hv(io_connect_t conn, int argc, char **argv)
     kern_return_t kr = IOConnectCallScalarMethod(conn, kAMDHVMethodHvControl, in, 2, out, &outCnt);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "HvControl failed: 0x%x%s\n", kr, getuid() ? " (run with sudo)" : "");
+        return 1;
+    }
+    if (outCnt != 2) {
+        fprintf(stderr, "HvControl: expected 2 outputs, got %u\n", outCnt);
         return 1;
     }
     if (in[0] == kAMDHVHvSvmRescan)
@@ -283,6 +315,10 @@ static int cmd_selftest(io_connect_t conn)
     kern_return_t kr = IOConnectCallScalarMethod(conn, kAMDHVMethodSelfTest, NULL, 0, out, &outCnt);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "SelfTest failed: 0x%x%s\n", kr, getuid() ? " (run with sudo)" : "");
+        return 1;
+    }
+    if (outCnt != 2) {
+        fprintf(stderr, "SelfTest: expected 2 outputs, got %u\n", outCnt);
         return 1;
     }
 

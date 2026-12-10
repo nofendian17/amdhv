@@ -30,6 +30,8 @@ struct HvVm;
 struct HvVcpu {
     HvVm *vm;
     uint32_t id;
+    volatile SInt32 refs;   /* pins held by thread traps / teardown (vcpuPin in Frontend.cpp) */
+    bool     dying;         /* destroy or task teardown claimed it: no new pins, freed at refs == 0 */
     uint8_t *rw;       /* kernel address of this vCPU's rw slice */
     uint8_t *ro;
     com_amdhv_AMDHVVm *cpu;   /* the vCPU object of the SVM core, joined to vm->shared */

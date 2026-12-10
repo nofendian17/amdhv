@@ -306,8 +306,12 @@ inline void encodeState(const LapicState &s, void *kernelExt)
  *
  * @return The bool result.
  */
-inline bool decodeState(LapicState &s, const void *kernelExt)
+inline bool decodeState(LapicState &s, const void *kernelExt, size_t len)
 {
+    /* The blob comes from the client through the framework: refuse a short one
+     * instead of copying struct-sized bytes out of whatever follows it. */
+    if (!kernelExt || len < 8 + sizeof(LapicState))
+        return false;
     uint32_t ver = 0;
     memcpy(&ver, kernelExt, 4);
     if (ver != 100)                           /* HV_APIC_STATE_EXT_VER */

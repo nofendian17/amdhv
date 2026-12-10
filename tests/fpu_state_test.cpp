@@ -158,6 +158,29 @@ void testRoundTrip()
     free(again);
 }
 
+void testInitAreaBounds()
+{
+    /* initArea must stay inside the caller's buffer for every size, including
+     * sizes too small to hold the MXCSR word at offset 24 (ASan watches the
+     * heap allocations; the old code wrote the MXCSR unconditionally). */
+    uint8_t *tiny = (uint8_t *)malloc(16);
+    CHECK(tiny != nullptr);
+    memset(tiny, 0xAB, 16);
+    initArea(tiny, 16);
+    for (int i = 0; i < 16; i++)
+        CHECK(tiny[i] == 0);
+    free(tiny);
+
+    uint8_t *one = (uint8_t *)malloc(1);
+    CHECK(one != nullptr);
+    *one = 0xAB;
+    initArea(one, 0);
+    CHECK(*one == 0xAB);                              /* size 0 writes nothing */
+    initArea(one, 1);
+    CHECK(*one == 0);                                 /* in-bounds part is zeroed */
+    free(one);
+}
+
 } // namespace
 
 int main()
@@ -165,6 +188,7 @@ int main()
     testXcr0();
     testLegacyEqual();
     testArea();
+    testInitAreaBounds();
     testRoundTrip();
     if (fails) {
         printf("fpu_state_test: %d FAILED\n", fails);

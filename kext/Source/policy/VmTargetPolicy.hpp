@@ -41,6 +41,21 @@ static inline bool teardownCanFree(bool dying, int inFlight)
     return dying && inFlight == 0;
 }
 
+/* A thread trap may pin its vCPU only while the VM slot still holds that exact
+ * vCPU and destroy/teardown has not claimed it. The pin itself is taken under
+ * the VM lock in the front end; this is the predicate it applies there. */
+static inline bool mayPinVcpu(bool isCurrentSlot, bool dying)
+{
+    return isCurrentSlot && !dying;
+}
+
+/* vCPU teardown (tVcpuDestroy, task destroy) sets `dying`, kicks any run, then
+ * waits until every trap that pinned the vCPU has released it before freeing. */
+static inline bool vcpuTeardownCanFree(bool dying, int refs)
+{
+    return dying && refs <= 0;
+}
+
 } // namespace vmtarget
 } // namespace amdhv
 

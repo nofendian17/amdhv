@@ -196,6 +196,10 @@ int main(void)
     printf("hv_vm_create ok\n");
 
     uint8_t *ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (ram == MAP_FAILED) {
+        perror("mmap");
+        return 1;
+    }
     memset(ram, 0, RAM_SIZE);
     memcpy(ram + 0x1000, kProg1, sizeof(kProg1));
     memcpy(ram + 0x1100, kMessage, sizeof(kMessage));
@@ -312,21 +316,27 @@ int main(void)
     EXPECT(r == HV_SUCCESS && (rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF) == VMX_REASON_EPT_VIOLATION, "the store to an unmapped page is an EPT violation");
     EXPECT(rvmcs(v, VMCS_GUEST_PHYSICAL_ADDRESS) == 0x101010, "guest-physical address 0x%" PRIx64, rvmcs(v, VMCS_GUEST_PHYSICAL_ADDRESS));
     uint8_t *extra = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    memset(extra, 0, PAGE);
-    EXPECT(hv_vm_map(extra, 0x101000, PAGE, HV_MEMORY_READ | HV_MEMORY_WRITE) == HV_SUCCESS, "page mapped by the handler");
-    r = run_skip_irq(v);
-    EXPECT(r == HV_SUCCESS && (rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF) == VMX_REASON_HLT, "the guest continued to HLT (run returned 0x%x, exit reason %" PRIu64 ", rip 0x%" PRIx64 ")",
-           (unsigned)r, rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF, rreg(v, HV_X86_RIP));
-    EXPECT(extra[0x10] == 0x42, "the store landed in our page (0x%02x)", extra[0x10]);
-    EXPECT(hv_vm_protect(0x101000, PAGE, HV_MEMORY_READ) == HV_SUCCESS, "hv_vm_protect");
-    EXPECT(hv_vm_unmap(0x101000, PAGE) == HV_SUCCESS, "hv_vm_unmap");
+    if (extra == MAP_FAILED) {
+        EXPECT(false, "mmap of the handler page");
+    } else {
+        memset(extra, 0, PAGE);
+        EXPECT(hv_vm_map(extra, 0x101000, PAGE, HV_MEMORY_READ | HV_MEMORY_WRITE) == HV_SUCCESS, "page mapped by the handler");
+        r = run_skip_irq(v);
+        EXPECT(r == HV_SUCCESS && (rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF) == VMX_REASON_HLT, "the guest continued to HLT (run returned 0x%x, exit reason %" PRIu64 ", rip 0x%" PRIx64 ")",
+               (unsigned)r, rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF, rreg(v, HV_X86_RIP));
+        EXPECT(extra[0x10] == 0x42, "the store landed in our page (0x%02x)", extra[0x10]);
+        EXPECT(hv_vm_protect(0x101000, PAGE, HV_MEMORY_READ) == HV_SUCCESS, "hv_vm_protect");
+        EXPECT(hv_vm_unmap(0x101000, PAGE) == HV_SUCCESS, "hv_vm_unmap");
+        munmap(extra, PAGE);
+    }
 
     printf("stage 4: hv_vcpu_interrupt from another thread\n");
     setup_real_mode(v, 0x1300);
     wvmcs(v, VMCS_CTRL_CPU_BASED, rvmcs(v, VMCS_CTRL_CPU_BASED));
     hv_return_t kickResult = HV_ERROR;
     pthread_t th;
-    pthread_create(&th, NULL, interrupter, &kickResult);
+    const int createRc = pthread_create(&th, NULL, interrupter, &kickResult);
+    EXPECT(createRc == 0, "pthread_create for the interrupter (%d)", createRc);
     int returns = 0, ext = 0;
     for (int i = 0; i < 100 && returns < 3; i++) {                /* the loop never ends on its own: only exits get us out */
         if (hv_vcpu_run(v) != HV_SUCCESS)
@@ -335,7 +345,8 @@ int main(void)
         if ((rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF) == VMX_REASON_IRQ)
             ext++;
     }
-    pthread_join(th, NULL);
+    if (createRc == 0)
+        pthread_join(th, NULL);
     EXPECT(kickResult == HV_SUCCESS, "hv_vcpu_interrupt from another thread succeeded");
     EXPECT(returns >= 3 && ext == returns, "hv_vcpu_run kept coming back with an external-interrupt exit (%d times)", returns);
 

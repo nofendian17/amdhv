@@ -58,12 +58,17 @@ static inline bool validXcr0(uint64_t value, uint64_t supported)
     return true;
 }
 
-/** A fresh state: everything in its init state, MXCSR at its power-on value. */
+/** A fresh state: everything in its init state, MXCSR at its power-on value.
+ * Writes stay inside `size`: the MXCSR word is only stored when it fits whole. */
 static inline void initArea(uint8_t *area, size_t size)
 {
+    if (!area)
+        return;
     memset(area, 0, size);
-    uint32_t mxcsr = kMxcsrDefault;
-    memcpy(area + kMxcsrOffset, &mxcsr, sizeof(mxcsr));
+    if (size >= kMxcsrOffset + sizeof(uint32_t)) {
+        uint32_t mxcsr = kMxcsrDefault;
+        memcpy(area + kMxcsrOffset, &mxcsr, sizeof(mxcsr));
+    }
 }
 
 /**
