@@ -213,6 +213,92 @@ inline void vmUnpin(HvVm *vm)
     IOLockUnlock(gTargetLock);
 }
 
+/** Drop one in-flight reference without touching the vCPU it was taken for
+ * (tVcpuDestroy has already freed the vCPU when it releases its own). */
+inline void inFlightDec(HvVm *vm)
+{
+    IOLockLock(gTargetLock);
+    if (vm->inFlight > 0)
+        vm->inFlight--;
+    if (amdhv::vmtarget::teardownCanFree(vm->dying, vm->inFlight))
+        IOLockWakeup(gTargetLock, (void *)&vm->inFlight, false);
+    IOLockUnlock(gTargetLock);
+}
+
+/* ---- per-vCPU pinning for thread traps ----
+ *
+ * Thread traps arrive with the vCPU the framework bound to this thread. That
+ * object can be freed while the trap runs: tVcpuDestroy on another thread, or
+ * task teardown when the task exits with a thread inside hv_vcpu_run. Task
+ * traps are protected by vmPin() above; thread traps now take the vCPU
+ * analogue: under gTargetLock -> vm->lock (the order tVmDestroy uses) the trap
+ * verifies the VM slot still holds this exact vCPU and neither it nor the VM
+ * is dying, then counts itself in both v->refs and vm->inFlight. Teardown
+ * therefore cannot free either object until the trap releases. Reading
+ * v->vm/v->id before the lock is the one unavoidable bootstrap (the framework
+ * owns the thread target and clears it in destroy before freeing); everything
+ * after the slot check runs with the pin held. Access patterns that only read
+ * vm->vcpu[id] under vm->lock (tIntCtl, tLapicMsi, tVcpuInterrupt,
+ * tVmSyncTsc) stay safe without a pin: slot removal and the dying flag both
+ * happen under that lock, and freeing waits for refs to drain. */
+inline bool vcpuPin(HvVcpu *v)
+{
+    if (!v || !v->vm)
+        return false;
+    HvVm *vm = v->vm;
+    IOLockLock(gTargetLock);
+    IOLockLock(vm->lock);
+    const bool ok = !vm->dying && amdhv::vmtarget::mayPinVcpu(vm->vcpu[v->id] == v, v->dying);
+    if (ok) {
+        v->refs++;
+        vm->inFlight++;
+    }
+    IOLockUnlock(vm->lock);
+    IOLockUnlock(gTargetLock);
+    return ok;
+}
+
+inline void vcpuUnpin(HvVcpu *v)
+{
+    if (!v || !v->vm)
+        return;
+    HvVm *vm = v->vm;
+    IOLockLock(gTargetLock);
+    IOLockLock(vm->lock);
+    if (v->refs > 0)
+        v->refs--;
+    if (vm->inFlight > 0)
+        vm->inFlight--;
+    const bool vcpuDrained = amdhv::vmtarget::vcpuTeardownCanFree(v->dying, v->refs);
+    const bool vmDrained   = amdhv::vmtarget::teardownCanFree(vm->dying, vm->inFlight);
+    IOLockUnlock(vm->lock);
+    if (vcpuDrained)
+        IOLockWakeup(vm->lock, (void *)&v->refs, false);
+    IOLockUnlock(gTargetLock);
+    if (vmDrained)
+        IOLockWakeup(gTargetLock, (void *)&vm->inFlight, false);
+}
+
+/** RAII vCPU pin: every return path of a thread trap releases the pin. */
+struct VcpuPin {
+    HvVcpu *v;
+    explicit VcpuPin(HvVcpu *x) : v((x && vcpuPin(x)) ? x : nullptr) {}
+    ~VcpuPin() { if (v) vcpuUnpin(v); }
+    explicit operator bool() const { return v != nullptr; }
+    VcpuPin(const VcpuPin &) = delete;
+    VcpuPin &operator=(const VcpuPin &) = delete;
+};
+
+/** Sleep until every pin on a dying vCPU is released. Caller holds no lock. */
+inline void vcpuWaitDrained(HvVcpu *v)
+{
+    HvVm *vm = v->vm;
+    IOLockLock(vm->lock);
+    while (!amdhv::vmtarget::vcpuTeardownCanFree(v->dying, v->refs))
+        IOLockSleep(vm->lock, (void *)&v->refs, THREAD_UNINT);
+    IOLockUnlock(vm->lock);
+}
+
 /**
  * @brief Free a VM and its per-vCPU state.
  *
@@ -564,12 +650,30 @@ kern_return_t tVcpuDestroy(void *target, uint64_t arg)
     HvVm *vm = v->vm;
     const unsigned id = v->id;
     hv_set_thread_target(nullptr);
+    /* Claim the vCPU under the same locks vcpuPin() uses, holding an in-flight
+     * reference across the teardown so neither object can be freed underneath
+     * us. Only the exact slot holder may destroy, and only once: a second
+     * destroy (or one racing task teardown, which claims vCPUs itself) fails. */
+    IOLockLock(gTargetLock);
     IOLockLock(vm->lock);
-    vm->vcpu[v->id] = nullptr;
+    if (vm->vcpu[id] != v || v->dying || vm->dying) {
+        IOLockUnlock(vm->lock);
+        IOLockUnlock(gTargetLock);
+        return kHvNoDev;
+    }
+    v->dying      = true;
+    vm->vcpu[id]  = nullptr;
     vm->nVcpus--;
+    vm->inFlight++;
     IOLockUnlock(vm->lock);
-    v->cpu->release();
+    IOLockUnlock(gTargetLock);
+    if (v->cpu)
+        v->cpu->kick();              /* a run in progress leaves the guest, then unpins */
+    vcpuWaitDrained(v);
+    if (v->cpu)
+        v->cpu->release();
     IOFree(v, sizeof(HvVcpu));
+    inFlightDec(vm);
     {
         static volatile SInt32 doneLogged;
         if (OSIncrementAtomic(&doneLogged) < 60)
@@ -682,6 +786,9 @@ kern_return_t tReadSlot(void *target, uint64_t slot)
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
+        return kHvNoDev;
     if (slot == 0 || slot >= kCacheSlots)
         return kHvBadArg;
     uint32_t field = amdhv::hv::kSlotField[slot];
@@ -701,6 +808,9 @@ kern_return_t tSyncSpecial(void *target, uint64_t arg)
     note(HV_THREAD_TRAP, 11, arg);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
+        return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
         return kHvNoDev;
     /* Stage the reads and commit only after all of them succeed: reporting synced with a failed
      * read (and a zero in the page) would keep the client from ever retrying the sync. */
@@ -737,6 +847,9 @@ kern_return_t tCapWrite(void *target, uint64_t slot)
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
+        return kHvNoDev;
     if (slot >= kCacheSlots)
         return kHvBadArg;
     uint64_t lo = 0, hi = ~0ull, valid;
@@ -766,6 +879,9 @@ kern_return_t tInvalidateTlb(void *target, uint64_t arg)
     note(HV_THREAD_TRAP, 2, arg);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v || !v->cpu)
+        return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
         return kHvNoDev;
     /* The guest TLB is no longer flushed on every entry, so this call must actually schedule one. */
     v->cpu->forceTlbFlush();
@@ -884,6 +1000,9 @@ kern_return_t tEnableManaged(void *target, uint64_t idx)
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
+        return kHvNoDev;
     unsigned msrIdx = 0;
     if (!amdhv::hv::managedMsrIndex(idx, &msrIdx))
         return kHvBadArg;
@@ -904,6 +1023,9 @@ kern_return_t tDisableManaged(void *target, uint64_t idx)
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
+        return kHvNoDev;
     unsigned msrIdx = 0;
     if (!amdhv::hv::managedMsrIndex(idx, &msrIdx))
         return kHvBadArg;
@@ -917,6 +1039,9 @@ kern_return_t tSetMsrAccess(void *target, uint64_t arg)
     note(HV_THREAD_TRAP, 10, arg);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
+        return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
         return kHvNoDev;
     const unsigned idx = (unsigned)(arg & 0xFFFFFFFFull);
     return (arg >> 32) ? managedOn(v, idx) : managedOff(v, idx);
@@ -982,6 +1107,9 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
 {
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
+        return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
         return kHvNoDev;
     com_amdhv_AMDHVVm *cpu = v->cpu;
 
@@ -1386,9 +1514,34 @@ void cbTaskDestroy(void *target)
     if (!vm)
         return;
     /* Mark the VM dead so no new trap pins it, then wait for the traps that already hold it. The
-     * old code freed it immediately; on exec() other threads can still be inside a trap. */
+     * old code freed it immediately; on exec() other threads can still be inside a trap.
+     * Thread traps hold no task pin, so claim every bound vCPU too: mark it dying, take
+     * teardown's own pin (refs + inFlight) so it stays alive while kicked, then drop the
+     * pin once the kick is in. The in-flight wait below then covers thread traps as well.
+     * A vCPU whose destroy is already in flight is dying already and keeps its own
+     * in-flight pin until it has freed the vCPU, which this wait also covers. */
+    HvVcpu *claimed[kMaxVcpus];
+    unsigned  nClaimed = 0;
     IOLockLock(gTargetLock);
     vm->dying = true;
+    IOLockLock(vm->lock);
+    for (unsigned i = 0; i < kMaxVcpus; i++) {
+        HvVcpu *v = vm->vcpu[i];
+        if (v && !v->dying) {
+            v->dying = true;
+            v->refs++;
+            vm->inFlight++;
+            claimed[nClaimed++] = v;
+        }
+    }
+    IOLockUnlock(vm->lock);
+    IOLockUnlock(gTargetLock);
+    for (unsigned i = 0; i < nClaimed; i++) {
+        if (claimed[i]->cpu)
+            claimed[i]->cpu->kick();
+        vcpuUnpin(claimed[i]);
+    }
+    IOLockLock(gTargetLock);
     while (!amdhv::vmtarget::teardownCanFree(vm->dying, vm->inFlight))
         IOLockSleep(gTargetLock, (void *)&vm->inFlight, THREAD_UNINT);
     IOLockUnlock(gTargetLock);
@@ -1568,6 +1721,9 @@ kern_return_t tSetSpace(void *target, uint64_t arg)
     note(HV_THREAD_TRAP, 6, arg);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v || !v->cpu)
+        return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
         return kHvNoDev;
     if (arg > 0xFFFFFFFFull)
         return kHvBadArg;
@@ -1761,6 +1917,9 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
     note(HV_THREAD_TRAP, 13, arg);
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
+        return kHvNoDev;
+    VcpuPin pin(v);
+    if (!pin)
         return kHvNoDev;
     uint64_t w[4] = {0, 0, 0, 0};
     if (copyin((user_addr_t)arg, w, sizeof(w)) != 0)
