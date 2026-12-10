@@ -36,13 +36,30 @@ jobs:
           grep -qF "## [$V]" CHANGELOG.md || { echo "CHANGELOG.md has no [$V] section"; exit 1; }
           echo "Release version $V comes from tag $GITHUB_REF_NAME"
 
+      - name: Host unit tests
+        run: make test
+
+      - name: Static analysis
+        run: make -C kext analyze
+
       - name: Build kext and tools
         run: make kext tools
+
+      - name: Verify built kext version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          BUILT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/AMDHV.kext/Contents/Info.plist)"
+          if [ "$BUILT" != "$V" ]; then
+            echo "built kext version $BUILT does not match tag $V (refusing to publish)"
+            exit 1
+          fi
+          echo "built kext version $BUILT matches tag $V"
 
       - name: Verify build outputs are x86_64
         run: |
           file build/AMDHV.kext/Contents/MacOS/AMDHV
-          lipo -info build/amd-info build/hvf-smoke
+          lipo -info build/amd-info build/hvf-smoke build/hvf-probe
           file build/AMDHV.kext/Contents/MacOS/AMDHV | grep -q x86_64
 
       - name: Package
@@ -53,7 +70,7 @@ jobs:
           git archive HEAD | tar -x -C "$STAGE"
           mkdir -p "$STAGE/build"
           cp -R build/AMDHV.kext "$STAGE/build/"
-          cp build/amd-info build/hvf-smoke "$STAGE/build/"
+          cp build/amd-info build/hvf-smoke build/hvf-probe "$STAGE/build/"
           tar -czf "amdhv-${V}-macos-x86_64.tar.gz" "$STAGE"
           git archive --format=tar.gz -o "amdhv-${V}-source.tar.gz" HEAD
           # OCAT matches asset names case-sensitively against "AMDHV" and runs
