@@ -1,9 +1,13 @@
 #!/bin/bash
 #
 # Copies build/AMDHV.kext into a mounted OpenCore EFI and adds the boot-args.
-# Keeps a backup of config.plist the first time it edits it.
+# The kext and the edited config.plist are staged and validated first; the
+# installed copies are swapped only after every check has passed, so a failure
+# mid-run never leaves a half-installed kext or a half-edited config behind.
+# Each run backs up the previous config.plist as config.plist.amdhv-backup-<stamp>
+# (the first-ever backup is also kept as config.plist.amdhv-backup).
 #
-#   ./scripts/install-to-efi.sh /Volumes/EFI [--no-sysctl]
+#   ./scripts/install-to-efi.sh /Volumes/EFI
 #
 # Boot-args added: amdhv_enable_svm=1 amdhv_hv=1
 #   amdhv_enable_svm=1  turn SVM on at boot (required)
@@ -26,17 +30,20 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 KEXT="$HERE/build/AMDHV.kext"
 [ -d "$KEXT" ] || { echo "build the kext first: make kext" >&2; exit 1; }
 
-DEST="$OC/Kexts/AMDHV.kext"
-mkdir -p "$OC/Kexts"
-rm -rf "$DEST"
-ditto "$KEXT" "$DEST"
-echo "installed: $DEST"
-
 PLIST="$OC/config.plist"
 [ -f "$PLIST" ] || { echo "no config.plist under $OC" >&2; exit 1; }
-[ -f "$PLIST.amdhv-backup" ] || cp "$PLIST" "$PLIST.amdhv-backup"
 
-/usr/libexec/PlistBuddy -c "Print :Kernel:Add" "$PLIST" >/dev/null 2>&1 || {
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/amdhv-install.XXXXXX")"
+STAGE="$OC/Kexts/.AMDHV.kext.staging"
+OLDBAK="$OC/Kexts/.AMDHV.kext.old"
+cleanup() { rm -rf "$WORK" "$STAGE"; }
+trap cleanup EXIT
+
+# --- stage: edit a copy of config.plist, validate it, stage the kext -------
+WPLIST="$WORK/config.plist"
+cp "$PLIST" "$WPLIST"
+
+/usr/libexec/PlistBuddy -c "Print :Kernel:Add" "$WPLIST" >/dev/null 2>&1 || {
     echo "config.plist has no Kernel -> Add array, add the kext entry by hand:" >&2
     echo "  BundlePath: AMDHV.kext  Arch: x86_64  Enabled: true" >&2
     echo "  ExecutablePath: Contents/MacOS/AMDHV  PlistPath: Contents/Info.plist  MinKernel/MaxKernel: empty" >&2
@@ -44,36 +51,62 @@ PLIST="$OC/config.plist"
 }
 
 # Kernel -> Add entry (skip when it is already there).
-if ! /usr/libexec/PlistBuddy -c "Print :Kernel:Add" "$PLIST" | grep -q "AMDHV.kext"; then
-    N=$(/usr/libexec/PlistBuddy -c "Print :Kernel:Add" "$PLIST" | grep -c "BundlePath" || true)
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N dict" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:BundlePath string AMDHV.kext" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Comment string AMDHV - Hypervisor.framework on AMD (QEMU)" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Enabled bool true" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Arch string x86_64" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:ExecutablePath string Contents/MacOS/AMDHV" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:PlistPath string Contents/Info.plist" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:MinKernel string \"\"" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:MaxKernel string \"\"" "$PLIST"
-    echo "added Kernel -> Add entry for AMDHV.kext"
+if ! /usr/libexec/PlistBuddy -c "Print :Kernel:Add" "$WPLIST" | grep -q "AMDHV.kext"; then
+    N=$(/usr/libexec/PlistBuddy -c "Print :Kernel:Add" "$WPLIST" | grep -c "BundlePath" || true)
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N dict" "$WPLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:BundlePath string AMDHV.kext" "$WPLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Comment string AMDHV - Hypervisor.framework on AMD (QEMU)" "$WPLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Enabled bool true" "$WPLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:Arch string x86_64" "$WPLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:ExecutablePath string Contents/MacOS/AMDHV" "$WPLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:PlistPath string Contents/Info.plist" "$WPLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:MinKernel string \"\"" "$WPLIST"
+    /usr/libexec/PlistBuddy -c "Add :Kernel:Add:$N:MaxKernel string \"\"" "$WPLIST"
+    echo "added Kernel -> Add entry for AMDHV.kext (staged)"
 else
     echo "Kernel -> Add already has AMDHV.kext"
 fi
 
 # Boot-args (append what is missing).
 ARGS="amdhv_enable_svm=1 amdhv_hv=1"
-CUR=$(/usr/libexec/PlistBuddy -c "Print :NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args" "$PLIST" 2>/dev/null || echo "")
+CUR=$(/usr/libexec/PlistBuddy -c "Print :NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args" "$WPLIST" 2>/dev/null || echo "")
 ADD=""
 for a in $ARGS; do
     case " $CUR " in *" $a "*) ;; *) ADD="$ADD $a" ;; esac
 done
 if [ -n "$ADD" ]; then
-    /usr/libexec/PlistBuddy -c "Set :NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args $CUR$ADD" "$PLIST"
-    echo "boot-args now:$CUR$ADD"
+    /usr/libexec/PlistBuddy -c "Set :NVRAM:Add:7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args $CUR$ADD" "$WPLIST"
 else
-    echo "boot-args already complete"
+    CUR="$CUR (already complete)"
 fi
 
+plutil -lint "$WPLIST" >/dev/null || { echo "edited config.plist does not validate; nothing installed" >&2; exit 1; }
+
+mkdir -p "$OC/Kexts"
+rm -rf "$STAGE"
+ditto "$KEXT" "$STAGE"
+[ -x "$STAGE/Contents/MacOS/AMDHV" ] || { echo "staged kext is missing its executable; nothing installed" >&2; exit 1; }
+plutil -lint "$STAGE/Contents/Info.plist" >/dev/null || { echo "staged kext Info.plist does not validate; nothing installed" >&2; exit 1; }
+
+# --- backups, then swap both into place ------------------------------------
+STAMP="$(date +%Y%m%d-%H%M%S)"
+cp "$PLIST" "$PLIST.amdhv-backup-$STAMP"
+[ -f "$PLIST.amdhv-backup" ] || cp "$PLIST" "$PLIST.amdhv-backup"
+
+DEST="$OC/Kexts/AMDHV.kext"
+rm -rf "$OLDBAK"
+if [ -e "$DEST" ]; then mv "$DEST" "$OLDBAK"; fi
+if ! mv "$STAGE" "$DEST"; then
+    [ -e "$OLDBAK" ] && mv "$OLDBAK" "$DEST"
+    echo "installing the kext failed; previous copy restored" >&2
+    exit 1
+fi
+cp "$WPLIST" "$PLIST.tmp.amdhv" && mv "$PLIST.tmp.amdhv" "$PLIST"
+rm -rf "$OLDBAK"
+
+echo "installed: $DEST"
+echo "config.plist updated (previous version: config.plist.amdhv-backup-$STAMP)"
+echo "boot-args now:$CUR$ADD"
 echo
 echo "Next: reboot from this EFI, then check with build/amd-info (SVM active on every CPU)"
 echo "and 'sysctl kern.hv_support' (must print 1). Keep a working EFI WITHOUT this kext."
