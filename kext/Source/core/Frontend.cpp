@@ -408,6 +408,8 @@ HvVm *vmCreate(uint64_t *info, IOReturn *err)
         info[(0x28 + 8 * c) / 8] = caps[c];
         vm->caps[c] = caps[c];
     }
+    /* Slot 17 is the SDK index 32 (preemption timer frequency); see VmcsCaps.hpp. */
+    info[(0x28 + 8 * 17) / 8] = amdhv::vmx::capability(amdhv::vmx::CAP_PREEMPTION_TIMER, false);
     info[0x100 / 8] = vm->map[0]->getAddress();
     info[0x108 / 8] = vm->map[1]->getAddress();
     info[0x110 / 8] = vm->map[2]->getAddress();

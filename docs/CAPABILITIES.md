@@ -141,7 +141,7 @@ Two answers in that baseline are the visible symptoms of the gaps fixed in this 
 | `hv_vcpu_get_idle_time` | yes | ro page offset 8; cumulative HLT idle time (halt exit until the client runs the vCPU again) |
 | `hv_vcpu_exit_info` | yes (opt-in APIC) | framework reads the ro page at `+0x20`; the front end publishes `HV_VM_EXITINFO_*` on matching in-kernel APIC events and clears it every run |
 | `hv_vcpu_vmx_status` | `HV_ERROR` | ro page `+0x30` stays 0, i.e. "no extra information", as on Apple |
-| `hv_vmx_read_capability` | yes | the VMX capability words VZ/QEMU build their controls from |
+| `hv_vmx_read_capability` | yes | the VMX capability words VZ/QEMU build their controls from. `HV_VMX_CAP_PREEMPTION_TIMER` (32) is a valid index and reads 0: there is no guest-programmable preemption timer (run deadlines are enforced host-side); indices 17–31 and 33+ are `HV_BAD_ARGUMENT`, as in the framework's own validation |
 | `hv_vmx_vcpu_read/write_vmcs` | yes | the VMCS shadow in `VmcsState.hpp` |
 | `hv_vcpu_set_tsc_relative` | yes | applied on the next run as `commpage(adjust - base) + relative` (`TscOffset.hpp`) |
 | `hv_vmx_vcpu_read/write_shadow_vmcs` / `set_shadow_access` | yes (client-side) | values round-trip in the framework's area; SVM has no shadow VMCS for the core |
