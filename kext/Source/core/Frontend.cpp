@@ -1935,14 +1935,18 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
         if (!v->vm->apicAccel)
             return kHvUnsupported;                   /* the APIC family is opt-in (HV_VM_ACCEL_APIC) */
         const user_addr_t out = (user_addr_t)(w[1] >> 8);
-        const uint32_t value  = amdhv::apic::readReg(v->lapic, arg16);
+        IOLockLock(v->vm->lock);        /* the run path feeds this LAPIC under the same lock */
+        const uint32_t value = amdhv::apic::readReg(v->lapic, arg16);
+        IOLockUnlock(v->vm->lock);
         return (out && copyout(&value, out, 4)) ? kHvError : kHvOk;
     }
     if (subop == 2) {                                /* hv_vcpu_apic_write */
         if (!v->vm->apicAccel)
             return kHvUnsupported;
         const uint32_t value          = (uint32_t)(((w[0] >> 40) & 0xFFFFFFull) | ((w[1] & 0xFFull) << 24));
-        const bool     applied        = amdhv::apic::writeReg(v->lapic, arg16, value);
+        IOLockLock(v->vm->lock);
+        const bool applied = amdhv::apic::writeReg(v->lapic, arg16, value);
+        IOLockUnlock(v->vm->lock);
         const user_addr_t out         = (user_addr_t)(w[1] >> 8);
         const uint8_t noSideEffect    = applied ? 0 : 1;
         return (out && copyout(&noSideEffect, out, 1)) ? kHvError : kHvOk;
@@ -1972,16 +1976,19 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
         if (arg16 != 1)
             return kHvBadArg;
         {
+            IOLockLock(v->vm->lock);
             const uint32_t lvtEntry = amdhv::apic::readReg(v->lapic, 0x320);
             const unsigned vector   = lvtEntry & 0xFF;
             if (!(lvtEntry & (1u << 16)) && ((lvtEntry >> 8) & 7) == 0 && vector >= 16)
                 amdhv::apic::setIrr(v->lapic, vector);
+            IOLockUnlock(v->vm->lock);
         }
         return kHvOk;
     case 0x05:                                       /* LSC enter/invalidate: no AMD equivalent, accepted */
         return kHvOk;
     case 0x00:                                       /* inject_extint: no vector in the encoding */
         if (v->vm->apicAccel) {
+            IOLockLock(v->vm->lock);        /* atpic is VM-wide state, fed under this lock elsewhere */
             for (unsigned p = 0; p < 2; p++) {
                 amdhv::apic::AtpicState &pic = v->vm->atpic[p];
                 const unsigned vector        = amdhv::apic::atpicPending(pic);
@@ -1991,6 +1998,7 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
                 amdhv::apic::atpicClearRequest(pic, vector - pic.irq_base);   /* consumed: do not redeliver */
                 break;
             }
+            IOLockUnlock(v->vm->lock);
         }
         return kHvOk;
     default: {
