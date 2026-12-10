@@ -255,8 +255,7 @@ static void run_self(const char *arg)
         _exit(127);
     }
     int status = 0;
-    waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
         printf("  %-52s child failed\n", arg);
 }
 
@@ -1167,7 +1166,11 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     static char self_path[4096];
     uint32_t self_len = sizeof(self_path);
-    g_self = _NSGetExecutablePath(self_path, &self_len) == 0 ? self_path : argv[0];
+    if (_NSGetExecutablePath(self_path, &self_len) != 0) {
+        fprintf(stderr, "hvf-probe: cannot resolve own path; refusing to re-exec via argv[0]\n");
+        return 1;
+    }
+    g_self = self_path;
     if (handle_internal_mode(argc, argv))
         return 0;
 
@@ -1205,12 +1208,16 @@ int main(int argc, char **argv)
     print_call("hv_vm_space_create", r);
     if (r == HV_SUCCESS) {
         uint8_t *extra = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        memset(extra, 0, PAGE);
-        print_call("hv_vm_map_space", hv_vm_map_space(asid, extra, 0x300000, PAGE, HV_MEMORY_READ | HV_MEMORY_WRITE));
-        print_call("hv_vm_protect_space", hv_vm_protect_space(asid, 0x300000, PAGE, HV_MEMORY_READ));
-        print_call("hv_vm_unmap_space", hv_vm_unmap_space(asid, 0x300000, PAGE));
-        print_call("hv_vm_space_destroy", hv_vm_space_destroy(asid));
-        munmap(extra, PAGE);
+        if (extra == MAP_FAILED) {
+            print_call("hv_vm_space probe: mmap", HV_NO_RESOURCES);
+        } else {
+            memset(extra, 0, PAGE);
+            print_call("hv_vm_map_space", hv_vm_map_space(asid, extra, 0x300000, PAGE, HV_MEMORY_READ | HV_MEMORY_WRITE));
+            print_call("hv_vm_protect_space", hv_vm_protect_space(asid, 0x300000, PAGE, HV_MEMORY_READ));
+            print_call("hv_vm_unmap_space", hv_vm_unmap_space(asid, 0x300000, PAGE));
+            print_call("hv_vm_space_destroy", hv_vm_space_destroy(asid));
+            munmap(extra, PAGE);
+        }
     }
 
     printf("\n[3] vCPU\n");
@@ -1263,24 +1270,30 @@ int main(int argc, char **argv)
     g_kick_vcpu = v;
     g_kick_cancel = 0;
     pthread_t th;
-    pthread_create(&th, NULL, kicker, (void *)(intptr_t)200);
+    const int kickRc1 = pthread_create(&th, NULL, kicker, (void *)(intptr_t)200);
     uint64_t t0 = mach_absolute_time();
     r = hv_vcpu_run_until(v, t0 - 1);
     uint64_t t1 = mach_absolute_time();
     cancel_kicker();
-    pthread_join(th, NULL);
+    if (kickRc1 == 0)
+        pthread_join(th, NULL);
+    else
+        printf("  %-52s %d\n", "kicker pthread_create (past deadline)", kickRc1);
     printf("  %-52s %s, %.3f ms, exit %" PRIu64 "\n", "hv_vcpu_run_until(past deadline)", hv_name(r),
            nanos(t1 - t0) / 1e6, rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF);
 
     /* HV_DEADLINE_FOREVER must behave like hv_vcpu_run: block until an exit or a kick. */
     setup_real_mode(v, 0x1100);
     g_kick_cancel = 0;
-    pthread_create(&th, NULL, kicker, (void *)(intptr_t)100);
+    const int kickRc2 = pthread_create(&th, NULL, kicker, (void *)(intptr_t)100);
     t0 = mach_absolute_time();
     r = hv_vcpu_run_until(v, HV_DEADLINE_FOREVER);
     t1 = mach_absolute_time();
     cancel_kicker();
-    pthread_join(th, NULL);
+    if (kickRc2 == 0)
+        pthread_join(th, NULL);
+    else
+        printf("  %-52s %d\n", "kicker pthread_create (FOREVER)", kickRc2);
     printf("  %-52s %s, %.3f ms, exit %" PRIu64 "\n", "hv_vcpu_run_until(FOREVER) + interrupt", hv_name(r),
            nanos(t1 - t0) / 1e6, rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF);
 
