@@ -1958,17 +1958,24 @@ kern_return_t tApicSubOp(void *target, uint64_t arg)
         uint8_t buf[8 + sizeof(amdhv::apic::LapicState)];
         if (copyin(state, buf, sizeof(buf)))
             return kHvError;
-        return amdhv::apic::decodeState(v->lapic, buf) ? kHvOk : kHvError;
+        IOLockLock(v->vm->lock);
+        const bool ok = amdhv::apic::decodeState(v->lapic, buf, sizeof(buf));
+        IOLockUnlock(v->vm->lock);
+        return ok ? kHvOk : kHvError;
     }
     case 0x04: {                                     /* get_state */
         uint8_t buf[8 + sizeof(amdhv::apic::LapicState)];
+        IOLockLock(v->vm->lock);
         amdhv::apic::encodeState(v->lapic, buf);
+        IOLockUnlock(v->vm->lock);
         return copyout(buf, state, sizeof(buf)) ? kHvError : kHvOk;
     }
     case 0x06:                                       /* apic_ctrl: ctrls in arg16 */
         if (!v->vm->apicAccel)
             return kHvUnsupported;
+        IOLockLock(v->vm->lock);
         v->lapic.apic_controls = arg16;
+        IOLockUnlock(v->vm->lock);
         return kHvOk;
     case 0x07:                                       /* trigger_lvt: flavor in arg16, only TIMER (1) exists */
         if (!v->vm->apicAccel)

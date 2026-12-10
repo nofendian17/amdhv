@@ -637,41 +637,34 @@ uint32_t com_amdhv_AMDHVVmShared::spacePerm(uint32_t space, uint64_t gpa)
     return perm;
 }
 
-/* Copy a guest-physical range out of the pinned backing descriptor. Caller holds the rw lock;
- * the read lock is recursive here, as in spacePerm(). */
-bool com_amdhv_AMDHVVmShared::guestBytes(uint32_t space, uint64_t gpa, void *dst, size_t n)
-{
-    IORWLockRead(fRw);
-    const bool ok = guestBytesLocked(space, gpa, dst, n);
-    IORWLockUnlock(fRw);
-    return ok;
-}
-
-/* Same copy, for callers already holding rw() for reading (the VMRUN loop's NptReadGuard). */
+/* Copy `n` bytes at guest physical `gpa` in `space` into `dst`, for callers already holding
+ * rw() for reading (the VMRUN loop's NptReadGuard).
+ * The copy is bounded by the chunk the GPA belongs to: `n` bytes starting at `gpa` must lie
+ * inside [chunk.gpa, chunk.gpa + chunk.size), never read past its end into the descriptor's
+ * following pages (which belong to a different guest range, or to none). */
 bool com_amdhv_AMDHVVmShared::guestBytesLocked(uint32_t space, uint64_t gpa, void *dst, size_t n)
 {
-    bool ok = false;
     amdhv::npt::Table *table = tableFor(space);
-    if (table) {
-        uint64_t hpa = 0;
-        Backing *b = static_cast<Backing *>(table->lookup(gpa, &hpa, nullptr));
-        hpa |= (gpa & 0xFFFull);          /* lookup() returns the 4 KiB leaf base, not the byte address */
-        if (b && b->md) {
-            const IOByteCount total = b->md->getLength();
-            for (IOByteCount cursor = 0; cursor < total;) {
-                IOByteCount seg = 0;
-                addr64_t pa = b->md->getPhysicalSegment(cursor, &seg, kIOMemoryMapperNone);
-                if (!pa || !seg)
-                    break;
-                if (hpa >= pa && hpa < pa + seg) {
-                    ok = b->md->readBytes(cursor + (hpa - pa), dst, n) == n;
-                    break;
-                }
-                cursor += seg;
-            }
-        }
+    if (!table || (n && !dst))
+        return false;
+    if (n == 0)
+        return true;
+    uint64_t hpa = 0;
+    Backing *b = static_cast<Backing *>(table->lookup(gpa, &hpa, nullptr));
+    hpa |= (gpa & 0xFFFull);          /* lookup() returns the 4 KiB leaf base, not the byte address */
+    if (!b || !b->md || gpa < b->gpa || n > b->size - (gpa - b->gpa))
+        return false;
+    const IOByteCount total = b->md->getLength();
+    for (IOByteCount cursor = 0; cursor < total;) {
+        IOByteCount seg = 0;
+        addr64_t pa = b->md->getPhysicalSegment(cursor, &seg, kIOMemoryMapperNone);
+        if (!pa || !seg)
+            break;
+        if (hpa >= pa && hpa < pa + seg)
+            return b->md->readBytes(cursor + (hpa - pa), dst, n) == n;
+        cursor += seg;
     }
-    return ok;
+    return false;
 }
 
 /* Bitmap of attached vCPUs whose LAPIC LDR/DFR match a logical destination byte. */

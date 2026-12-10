@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "CleanBits.hpp"
+#include "RipAdvance.hpp"
 #include "MsrMap.hpp"
 #include "VmxMap.hpp"
 #include "VmcsCaps.hpp"
@@ -448,7 +449,7 @@ public:
         c.eventInj    = ev;
         c.eventInjErr = (uint32_t)get(F_VMENTRY_EXC_ERROR);
         if (ev && soft)
-            c.nextRip = fVmcb->save.rip + get(F_VMENTRY_INSTR_LEN);
+            c.nextRip = amdhv::rip::advanceRip(fVmcb->save.rip, get(F_VMENTRY_INSTR_LEN));
         /* Like VM entry: the valid bit is consumed, the event is injected once. */
         set(F_VMENTRY_IRQ_INFO, get(F_VMENTRY_IRQ_INFO) & ~(1ull << 31));
     }

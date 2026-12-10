@@ -39,7 +39,11 @@ const char kLevelChar[] = { '-', 'E', 'W', 'I', 'D', 'T' };
  * is the shape of a spinlock-acquisition timeout. In that case just append without the lock and count it;
  * a corrupted log line is far better than a panic, and the counter tells you it happened.
  */
-volatile SInt32 gLogInFlight[AMDHV_MAX_CPUS];
+/* Reentrancy slots are indexed by cpu_number(), which is not capped by
+ * AMDHV_MAX_CPUS (the SVM cap): logging from a CPU past the cap must take the
+ * guarded path too, or a recursive log on that CPU spinlocks forever. */
+const int kLogGuardCpus = 256;
+volatile SInt32 gLogInFlight[kLogGuardCpus];
 
 /**
  * @brief Append a formatted line to the kernel log ring.
@@ -52,7 +56,7 @@ void ringAppend(const char *line, uint32_t len)
     if (!gLock)
         return;
     int cpu = cpu_number();
-    if (cpu >= 0 && cpu < AMDHV_MAX_CPUS) {
+    if (cpu >= 0 && cpu < kLogGuardCpus) {
         if (OSIncrementAtomic(&gLogInFlight[cpu]) != 0) {
             OSDecrementAtomic(&gLogInFlight[cpu]);
             OSIncrementAtomic64((volatile SInt64 *)&gStats.logReentries);
@@ -63,7 +67,7 @@ void ringAppend(const char *line, uint32_t len)
     IOInterruptState st = IOSimpleLockLockDisableInterrupt(gLock);
     amdhv_ring_write(&gRing, line, len);
     IOSimpleLockUnlockEnableInterrupt(gLock, st);
-    if (cpu >= 0 && cpu < AMDHV_MAX_CPUS)
+    if (cpu >= 0 && cpu < kLogGuardCpus)
         OSDecrementAtomic(&gLogInFlight[cpu]);
 }
 
@@ -183,7 +187,7 @@ void read(uint64_t cursor, AMDHVLogChunk *out)
 
     /* Same rule as ringAppend: never take the ring lock a second time on the CPU that already holds it. */
     int cpu = cpu_number();
-    if (cpu >= 0 && cpu < AMDHV_MAX_CPUS && OSIncrementAtomic(&gLogInFlight[cpu]) != 0) {
+    if (cpu >= 0 && cpu < kLogGuardCpus && OSIncrementAtomic(&gLogInFlight[cpu]) != 0) {
         OSDecrementAtomic(&gLogInFlight[cpu]);
         OSIncrementAtomic64((volatile SInt64 *)&gStats.logReentries);
         out->length = amdhv_ring_read(&gRing, cursor, out->data, AMDHV_LOG_CHUNK_DATA, &out->nextCursor,
@@ -194,7 +198,7 @@ void read(uint64_t cursor, AMDHVLogChunk *out)
     out->length = amdhv_ring_read(&gRing, cursor, out->data, AMDHV_LOG_CHUNK_DATA, &out->nextCursor,
                                 &out->dropped);
     IOSimpleLockUnlockEnableInterrupt(gLock, st);
-    if (cpu >= 0 && cpu < AMDHV_MAX_CPUS)
+    if (cpu >= 0 && cpu < kLogGuardCpus)
         OSDecrementAtomic(&gLogInFlight[cpu]);
 }
 
