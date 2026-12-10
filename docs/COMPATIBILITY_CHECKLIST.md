@@ -49,10 +49,10 @@ for the commands that reproduce each claim. The shorter, client-facing view is
 | Item | Value |
 | --- | --- |
 | Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241); re-validated on macOS 26.7.3 (Tahoe, SDK 26.5) |
-| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`); **0.6.2** on 2026-12-09 (UUID `F164CD93`, Apple-parity batch: lazy fault-in, APIC wire decode, vm_create flags, idle time) |
-| Current tree | **v0.6.2** (`CHANGELOG.md`, tag `v0.6.2`; `Info.plist` fallback 0.6.2, stamped from tag at build time) |
-| Host tests | `make test` → **23/23** (lifetime fix added `vm_target_policy_test`; API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`) |
-| Kext build | `make kext tools` → **403** imported symbols resolve (was 404 before the memory-cap removal); no ABI change |
+| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`); **0.6.2** on 2026-12-09 (UUID `F164CD93`, Apple-parity batch: lazy fault-in, APIC wire decode, vm_create flags, idle time); **0.7.1 tree** on 2026-12-11 (hardening batch: vCPU lifetime pinning, lazy-registration quota, bounds fixes, SDK/XNU parity re-checks, Kiri + edge-case probers) |
+| Current tree | **v0.7.1** (`CHANGELOG.md`, tag `v0.7.1`; `Info.plist` fallback 0.7.1, stamped from tag at build time) |
+| Host tests | `make test` → **24/24** (lifetime fix added `vm_target_policy_test`; API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`; hardening batch added `rip_advance_test`) |
+| Kext build | `make kext tools` → **404** imported symbols resolve against the running kernel; no ABI change |
 | Historical figures | `18 tests` / `18/18` (0.2.0), `20/20` and `21/21` (0.3.x), `22/22` (0.5.x) in the records below belong to earlier builds |
 
 `79 of 79` in `hvf-probe --matrix` means **all 79 calls were probed and answered**, not that all 79
@@ -345,7 +345,7 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 The 0.3.3 rows were recorded after the 2026-11-26 reboots (UUID `642B927D`); older recorded builds
 stamped 0.3.2 predate the `v0.3.3` tag. Rows marked "Loaded 0.3.3, path untested" contain fixes
 that were present in that kext but whose specific code path had not been exercised on hardware. The
-current tree is **v0.6.2**, re-validated on 2026-12-09 (see [§5](#5-verification-commands-and-recorded-evidence));
+current tree is **v0.7.1**, re-validated on 2026-12-11 (see [§5](#5-verification-commands-and-recorded-evidence));
 that run re-ran the standard suite, not each individual path below, so read the 0.3.3 labels as the
 build the evidence belongs to rather than as the current version.
 

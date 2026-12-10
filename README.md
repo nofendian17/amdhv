@@ -10,7 +10,7 @@ It is a simplified rewrite of the RyzenHV project: native mode only, no shim, no
 > **Experimental.** Test on a USB stick with its own OpenCore EFI first. Keep a working EFI **without**
 > this kext. A kernel bug is a panic.
 
-Current tree: **v0.7.0** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
+Current tree: **v0.7.1** — see [CHANGELOG.md](CHANGELOG.md) and [docs/README.md](docs/README.md).
 
 ## Documentation
 

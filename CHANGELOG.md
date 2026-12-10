@@ -5,7 +5,7 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
-## [Unreleased]
+## [0.7.1] — 2026-12-11
 
 ### Fixed
 
