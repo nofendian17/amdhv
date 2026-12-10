@@ -18,7 +18,6 @@ public:
     bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) override;
     bool start(IOService *provider) override;
     IOReturn clientClose() override;
-    void free() override;
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
                             IOExternalMethodDispatch *dispatch, OSObject *target,
                             void *reference) override;

@@ -1,7 +1,6 @@
 /*
  * VmShared.cpp - the part of a VM all its vCPUs share: the nested page tables,
- * the per-VM address spaces and the per-task VM registry. Split out of Vm.cpp
- * so the vCPU run loop has a file of its own. No behaviour change.
+ * the per-VM address spaces and the per-task VM registry.
  */
 #include <IOKit/IOLib.h>
 

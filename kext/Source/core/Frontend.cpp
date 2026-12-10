@@ -433,14 +433,6 @@ void note(unsigned type, unsigned index, uint64_t arg)
 }
 
 kern_return_t hvFromIo(IOReturn r);
-/**
- * @brief Translate an IOReturn to a framework code during early setup.
- *
- * @param r IOReturn from the kext.
- *
- * @return The kern_return_t result.
- */
-inline kern_return_t hvFromIoEarly(IOReturn r) { return hvFromIo(r); }
 
 /**
  * @brief Check that the calling process carries a hypervisor entitlement, as AppleHV requires.
@@ -590,7 +582,7 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
             AMDHV_WARN("hv front end: cannot create the vCPU object (0x%x)", err);
             IOFree(v, sizeof(HvVcpu));
             vmUnpin(vm);
-            return hvFromIoEarly(err);
+            return hvFromIo(err);
         }
         v->cpu->setApicModel(vm->apicAccel, &v->lapic, &vm->ioapic);
         /* HV_VCPU_ACCEL_RDPMC (hv_vcpu_options_t bit 0): default is RDPMC exiting on. */

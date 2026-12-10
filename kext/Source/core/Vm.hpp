@@ -126,9 +126,8 @@ public:
         LazyReg  *next;
     };
 
-    /* Copy `n` bytes at guest physical `gpa` in `space` into `dst`. guestBytes takes rw() for reading
-     * itself; guestBytesLocked expects the caller to hold it already. */
-    bool guestBytes(uint32_t space, uint64_t gpa, void *dst, size_t n);
+    /* Copy `n` bytes at guest physical `gpa` in `space` into `dst`. The caller must hold
+     * rw() for reading already (the VMRUN loop's NptReadGuard). */
     bool guestBytesLocked(uint32_t space, uint64_t gpa, void *dst, size_t n);
 
 private:
@@ -183,11 +182,6 @@ public:
     bool init() override;
     void free() override;
 
-    /* hv_vm_map / unmap / protect. See AMDHVShared.h for the exact rules. */
-    IOReturn map(task_t task, uint64_t uva, uint64_t gpa, uint64_t size, uint32_t flags);
-    IOReturn unmap(uint64_t gpa, uint64_t size);
-    IOReturn protect(uint64_t gpa, uint64_t size, uint32_t flags);
-
     /* hv_vcpu_set_space: bind this vCPU to another guest address space (0 = the default one). */
     IOReturn setSpace(uint32_t space);
     uint32_t spaceId() const { return fSpace; }
@@ -196,7 +190,6 @@ public:
     IOReturn setRegs(const AMDHVRegs *in);
     IOReturn run(bool skipInstruction, AMDHVExit *out, uint64_t deadline = 0);
     IOReturn runEx(const AMDHVRunIn *in, AMDHVRunOut *out, uint64_t deadline = 0);            /* apply, run, report in one call */
-    IOReturn vmcsReadMany(const AMDHVReadMany *in, AMDHVReadManyOut *out);
 
     /* The Hypervisor.framework (VMX-shaped) view of the guest. */
     IOReturn vmcsRead(uint32_t field, uint64_t *value);

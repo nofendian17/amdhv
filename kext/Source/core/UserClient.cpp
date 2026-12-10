@@ -48,11 +48,6 @@ IOReturn com_amdhv_AMDHVUserClient::clientClose()
     return kIOReturnSuccess;
 }
 
-void com_amdhv_AMDHVUserClient::free()
-{
-    super::free();
-}
-
 IOReturn com_amdhv_AMDHVUserClient::externalMethod(uint32_t selector,
                                                            IOExternalMethodArguments *arguments,
                                                            IOExternalMethodDispatch *dispatch,
