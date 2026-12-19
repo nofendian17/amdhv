@@ -250,12 +250,45 @@ inline void inFlightDec(HvVm *vm)
  * vm->vcpu[id] under vm->lock (tIntCtl, tLapicMsi, tVcpuInterrupt,
  * tVmSyncTsc) stay safe without a pin: slot removal and the dying flag both
  * happen under that lock, and freeing waits for refs to drain. */
+/* Live vCPU registry protects bootstrap reads (v->vm/v->id) before pin/claim.
+ * gTargetLock guards registration and lookup; a registered pointer is not freed. */
+static HvVcpu *gLiveVcpus[16 * 64];
+static unsigned gLiveVcpuCount = 0;
+inline bool vcpuLiveLocked(HvVcpu *v)
+{
+    for (unsigned i = 0; i < gLiveVcpuCount; i++)
+        if (gLiveVcpus[i] == v)
+            return true;
+    return false;
+}
+inline void vcpuRegisterLocked(HvVcpu *v)
+{
+    if (gLiveVcpuCount < (16 * 64))
+        gLiveVcpus[gLiveVcpuCount++] = v;
+}
+inline void vcpuUnregisterLocked(HvVcpu *v)
+{
+    for (unsigned i = 0; i < gLiveVcpuCount; i++) {
+        if (gLiveVcpus[i] == v) {
+            gLiveVcpus[i] = gLiveVcpus[--gLiveVcpuCount];
+            return;
+        }
+    }
+}
 inline bool vcpuPin(HvVcpu *v)
 {
-    if (!v || !v->vm)
+    if (!v)
         return false;
-    HvVm *vm = v->vm;
     IOLockLock(gTargetLock);
+    if (!vcpuLiveLocked(v)) {
+        IOLockUnlock(gTargetLock);
+        return false;
+    }
+    HvVm *vm = v->vm;
+    if (!vm) {
+        IOLockUnlock(gTargetLock);
+        return false;
+    }
     IOLockLock(vm->lock);
     const bool ok = !vm->dying && amdhv::vmtarget::mayPinVcpu(vm->vcpu[v->id] == v, v->dying);
     if (ok) {
@@ -269,10 +302,18 @@ inline bool vcpuPin(HvVcpu *v)
 
 inline void vcpuUnpin(HvVcpu *v)
 {
-    if (!v || !v->vm)
+    if (!v)
         return;
-    HvVm *vm = v->vm;
     IOLockLock(gTargetLock);
+    if (!vcpuLiveLocked(v)) {
+        IOLockUnlock(gTargetLock);
+        return;
+    }
+    HvVm *vm = v->vm;
+    if (!vm) {
+        IOLockUnlock(gTargetLock);
+        return;
+    }
     IOLockLock(vm->lock);
     if (v->refs > 0)
         v->refs--;
@@ -299,9 +340,8 @@ struct VcpuPin {
 };
 
 /** Sleep until every pin on a dying vCPU is released. Caller holds no lock. */
-inline void vcpuWaitDrained(HvVcpu *v)
+inline void vcpuWaitDrained(HvVm *vm, HvVcpu *v)
 {
-    HvVm *vm = v->vm;
     IOLockLock(vm->lock);
     while (!amdhv::vmtarget::vcpuTeardownCanFree(v->dying, v->refs))
         IOLockSleep(vm->lock, (void *)&v->refs, THREAD_UNINT);
@@ -320,10 +360,14 @@ void vmFree(HvVm *vm)
     if (vm->shared)
         vm->shared->release();                       /* unpins everything that is still mapped */
     for (unsigned i = 0; i < kMaxVcpus; i++) {
-        if (vm->vcpu[i]) {
-            if (vm->vcpu[i]->cpu)
-                vm->vcpu[i]->cpu->release();
-            IOFree(vm->vcpu[i], sizeof(HvVcpu));
+        HvVcpu *v = vm->vcpu[i];
+        if (v) {
+            IOLockLock(gTargetLock);
+            vcpuUnregisterLocked(v);
+            IOLockUnlock(gTargetLock);
+            if (v->cpu)
+                v->cpu->release();
+            IOFree(v, sizeof(HvVcpu));
         }
     }
     for (int i = 2; i >= 0; i--) {
@@ -597,12 +641,14 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
         /* HV_VCPU_ACCEL_RDPMC (hv_vcpu_options_t bit 0): default is RDPMC exiting on. */
         v->cpu->setRdpmcAccel((a.flags & 1) != 0);
     }
+    IOLockLock(gTargetLock);
     IOLockLock(vm->lock);
     unsigned id = 0;
     while (id < kMaxVcpus && vm->vcpu[id])
         id++;                                      /* the next free slot */
     if (id == kMaxVcpus) {
         IOLockUnlock(vm->lock);
+        IOLockUnlock(gTargetLock);
         v->cpu->release();
         IOFree(v, sizeof(HvVcpu));
         vmUnpin(vm);
@@ -618,16 +664,22 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
     memset(v->ro + kRoMsrPos, 0xff, amdhv::hv::kMsrCacheMax + 1);               /* no MSR is managed yet */
     v->msrPage = vm->kva[1] + vm->roArrOff + id * 0x1000u;
     bzero(v->msrPage, 0x1000);
+    vcpuRegisterLocked(v);
     vm->vcpu[id] = v;
     vm->nVcpus++;
     IOLockUnlock(vm->lock);
-
+    IOLockUnlock(gTargetLock);
     uint32_t outId = id;
     if (copyout(&outId, (user_addr_t)a.idPtr, sizeof(outId))) {
+        IOLockLock(gTargetLock);
         IOLockLock(vm->lock);
-        vm->vcpu[id] = nullptr;
-        vm->nVcpus--;
+        if (vm->vcpu[id] == v) {
+            vm->vcpu[id] = nullptr;
+            vm->nVcpus--;
+        }
+        vcpuUnregisterLocked(v);
         IOLockUnlock(vm->lock);
+        IOLockUnlock(gTargetLock);
         v->cpu->release();
         IOFree(v, sizeof(HvVcpu));
         vmUnpin(vm);
@@ -650,14 +702,23 @@ kern_return_t tVcpuDestroy(void *target, uint64_t arg)
     HvVcpu *v = static_cast<HvVcpu *>(target);
     if (!v)
         return kHvNoDev;
-    HvVm *vm = v->vm;
-    const unsigned id = v->id;
     hv_set_thread_target(nullptr);
     /* Claim the vCPU under the same locks vcpuPin() uses, holding an in-flight
      * reference across the teardown so neither object can be freed underneath
      * us. Only the exact slot holder may destroy, and only once: a second
-     * destroy (or one racing task teardown, which claims vCPUs itself) fails. */
+     * destroy (or one racing task teardown, which claims vCPUs itself) fails.
+     * The vCPU pointer is validated via the live registry before any dereference. */
     IOLockLock(gTargetLock);
+    if (!vcpuLiveLocked(v)) {
+        IOLockUnlock(gTargetLock);
+        return kHvNoDev;
+    }
+    HvVm *vm = v->vm;
+    const unsigned id = v->id;
+    if (!vm) {
+        IOLockUnlock(gTargetLock);
+        return kHvNoDev;
+    }
     IOLockLock(vm->lock);
     if (vm->vcpu[id] != v || v->dying || vm->dying) {
         IOLockUnlock(vm->lock);
@@ -672,9 +733,12 @@ kern_return_t tVcpuDestroy(void *target, uint64_t arg)
     IOLockUnlock(gTargetLock);
     if (v->cpu)
         v->cpu->kick();              /* a run in progress leaves the guest, then unpins */
-    vcpuWaitDrained(v);
+    vcpuWaitDrained(vm, v);
     if (v->cpu)
         v->cpu->release();
+    IOLockLock(gTargetLock);
+    vcpuUnregisterLocked(v);
+    IOLockUnlock(gTargetLock);
     IOFree(v, sizeof(HvVcpu));
     inFlightDec(vm);
     {
