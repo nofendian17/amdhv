@@ -243,13 +243,13 @@ inline void inFlightDec(HvVm *vm)
  * analogue: under gTargetLock -> vm->lock (the order tVmDestroy uses) the trap
  * verifies the VM slot still holds this exact vCPU and neither it nor the VM
  * is dying, then counts itself in both v->refs and vm->inFlight. Teardown
- * therefore cannot free either object until the trap releases. Reading
- * v->vm/v->id before the lock is the one unavoidable bootstrap (the framework
- * owns the thread target and clears it in destroy before freeing); everything
- * after the slot check runs with the pin held. Access patterns that only read
- * vm->vcpu[id] under vm->lock (tIntCtl, tLapicMsi, tVcpuInterrupt,
- * tVmSyncTsc) stay safe without a pin: slot removal and the dying flag both
- * happen under that lock, and freeing waits for refs to drain. */
+ * therefore cannot free either object until the trap releases. The thread target
+ * pointer is validated against the gTargetLock-protected live registry before
+ * any dereference (no bootstrap read of v->vm/v->id); the slot/refs checks then
+ * run under gTargetLock + vm->lock. Access patterns that only read vm->vcpu[id]
+ * under vm->lock (tIntCtl, tLapicMsi, tVcpuInterrupt, tVmSyncTsc) stay safe
+ * without a pin: slot removal and the dying flag both happen under that lock,
+ * and freeing waits for refs to drain. */
 /* Live vCPU registry protects bootstrap reads (v->vm/v->id) before pin/claim.
  * gTargetLock guards registration and lookup; a registered pointer is not freed. */
 static HvVcpu *gLiveVcpus[16 * 64];
@@ -369,9 +369,7 @@ void vmFree(HvVm *vm)
             IOLockUnlock(gTargetLock);
             if (v->cpu)
                 v->cpu->release();
-            /* Keep vCPU memory type-stable to avoid pointer ABA on stale thread targets. */
-            v->cpu = nullptr;
-            v->vm = nullptr;
+            IOFree(v, sizeof(HvVcpu));
         }
     }
     for (int i = 2; i >= 0; i--) {
