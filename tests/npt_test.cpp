@@ -539,6 +539,30 @@ bool wideSegment(void *, uint64_t, uint64_t *pa, uint64_t *len)
     return true;
 }
 
+void test5LevelAllocationFailure()
+{
+    /* Force failures during 5-level mapping; rollback must leave no live pages/nodes. */
+    for (uint32_t failAfter = 1; failAfter <= 5; failAfter++) {
+        Fake f;
+        f.failAfter = failAfter;
+        Table t(allocatorFor(&f), 5);
+        if (!t.init()) {
+            t.shutdown(nullptr, nullptr);
+            CHECK(f.pagesLive == 0);
+            CHECK(f.memLive == 0);
+            continue;
+        }
+        const uint64_t gpa = (1ull << 48) + 0x1000; /* needs PML5 path */
+        const Status st = t.map(gpa, 0x9000, PERM_R | PERM_W, OWN1);
+        CHECK(st == NO_MEMORY || st == OK);
+        if (st == OK)
+            CHECK(t.unmap(gpa) == OWN1);
+        t.shutdown(nullptr, nullptr);
+        CHECK(f.pagesLive == 0);
+        CHECK(f.memLive == 0);
+    }
+}
+
 void test5Level()
 {
     Fake f;
@@ -650,6 +674,7 @@ int main()
     testMapRangeFailureAccounting();
     testDefensivePaths();
     test5Level();
+    test5LevelAllocationFailure();
     if (fails) {
         printf("npt_test: %d FAILED\n", fails);
         return 1;
