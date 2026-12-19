@@ -548,16 +548,22 @@ void test5LevelAllocationFailure()
         f.failAfter = failAfter;
         Table t(allocatorFor(&f), 5);
         if (!t.init()) {
+            CHECK(failAfter <= 1);
             t.shutdown(nullptr, nullptr);
             CHECK(f.pagesLive == 0);
             CHECK(f.memLive == 0);
             continue;
         }
+        CHECK(failAfter >= 2);
         const uint64_t gpa = (1ull << 48) + 0x1000; /* needs PML5 path */
         const Status st = t.map(gpa, 0x9000, PERM_R | PERM_W, OWN1);
-        CHECK(st == NO_MEMORY || st == OK);
-        if (st == OK)
+        if (failAfter <= 9) {
+            CHECK(st == NO_MEMORY);
+            CHECK(!t.isMapped(gpa));
+        } else {
+            CHECK(st == OK);
             CHECK(t.unmap(gpa) == OWN1);
+        }
         t.shutdown(nullptr, nullptr);
         CHECK(f.pagesLive == 0);
         CHECK(f.memLive == 0);
@@ -601,6 +607,25 @@ void test5Level()
         CHECK(t.nextMapped(a + 0x1000, lim) == c);
         CHECK(t.nextMapped(c + 0x1000, b) == b);
         CHECK(t.nextMapped(b + 0x1000, lim) == lim - 0x1000);
+
+        /* mapRange above 48-bit (5-level only). */
+        const Run runs[] = { { 0x10000000, 1 }, { 0x30000000, 2 } };
+        const unsigned nRuns = sizeof(runs) / sizeof(runs[0]);
+        uint64_t total = 0;
+        for (unsigned i = 0; i < nRuns; i++) total += runs[i].pages * 4096;
+        FakeBuf buf = { runs, nRuns, 0 };
+        uint64_t mapped = 0;
+        const uint64_t hi = (1ull << 48) + 0x200000;
+        CHECK(t.mapRange(hi, total, PERM_R | PERM_W, OWN1, fakeSegment, &buf, &mapped) == OK);
+        CHECK(mapped == total);
+        for (uint64_t off = 0; off < total; off += 4096) {
+            uint64_t hh = 0; uint32_t pp = 0;
+            CHECK(t.lookup(hi + off, &hh, &pp) == OWN1);
+            CHECK(hh == expectedPa(runs, nRuns, off));
+            CHECK(hwWalk(t.rootPa(), hi + off, &hh, &pp, 5) && hh == expectedPa(runs, nRuns, off));
+        }
+        for (uint64_t off = 0; off < total; off += 4096)
+            CHECK(t.unmap(hi + off) == OWN1);
 
         /* unmap/prune */
         CHECK(t.unmap(c) == OWN4);
