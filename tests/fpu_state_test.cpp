@@ -172,6 +172,44 @@ void testArea()
 }
 
 /* Real instructions: save the registers, wreck them, restore, compare. */
+void testFxSaveInit()
+{
+    alignas(64) uint8_t a[512];
+    memset(a, 0xAA, sizeof(a));
+    initFxSaveArea(a, sizeof(a));
+    uint16_t fcw = 0;
+    uint32_t mxcsr = 0;
+    memcpy(&fcw, a, sizeof(fcw));
+    memcpy(&mxcsr, a + kMxcsrOffset, sizeof(mxcsr));
+    CHECK(fcw == 0x037F);
+    CHECK(mxcsr == kMxcsrDefault);
+    uint8_t zeros[512] = {};
+    CHECK(memcmp(a + 2, zeros, 22) == 0);                              /* FCW..MXCSR gap zeroed */
+    CHECK(memcmp(a + 32, zeros, sizeof(a) - 32) == 0);
+}
+
+void testFxSaveRoundTrip()
+{
+    alignas(16) uint8_t a[512] = {};
+    alignas(16) uint8_t b[512] = {};
+    initFxSaveArea(a, sizeof(a));
+    /* dirty legacy state */
+    volatile double v = 1.25;
+    v = v * 3.0 + 2.0;
+    uint32_t mx = 0x1F80;
+    __asm__ volatile("ldmxcsr %0" : : "m"(mx) : "memory");
+    (void)v;
+    fxsave(a);
+    memset(b, 0, sizeof(b));
+    fxrstor(a);
+    fxsave(b);
+    CHECK(legacyEqual(a, b));
+    uint16_t fcwA = 0, fcwB = 0;
+    memcpy(&fcwA, a, sizeof(fcwA));
+    memcpy(&fcwB, b, sizeof(fcwB));
+    CHECK(fcwA == fcwB);
+}
+
 void testRoundTrip()
 {
     uint32_t eax, ebx, ecx, edx;
@@ -297,6 +335,8 @@ int main()
     testLegacyEqual();
     testArea();
     testInitAreaBounds();
+    testFxSaveInit();
+    testFxSaveRoundTrip();
     testRoundTrip();
     if (fails) {
         printf("fpu_state_test: %d FAILED\n", fails);

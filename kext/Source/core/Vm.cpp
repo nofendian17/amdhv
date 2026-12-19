@@ -347,14 +347,11 @@ bool com_amdhv_AMDHVVm::setup()
         }
         if (!physAlloc(&fHostFpu, 4096) || !physAlloc(&fGuestFpu, 4096) || !physAlloc(&fScratchFpu, 4096))
             return false;
-        if (fHasXsave)
+        if (fHasXsave) {
             amdhv::fpu::initArea((uint8_t *)fGuestFpu.va, 4096);
-        else
-            bzero(fGuestFpu.va, 4096);                /* FXSAVE image starts zeroed; MXCSR default set below */
-        {
-            /* Initialize legacy MXCSR for both XSAVE and FXSAVE images. */
-            uint32_t mxcsr = amdhv::fpu::kMxcsrDefault;
-            memcpy((uint8_t *)fGuestFpu.va + amdhv::fpu::kMxcsrOffset, &mxcsr, sizeof(mxcsr));
+        } else {
+            /* FXSAVE has no XSTATE_BV init semantics; FCW/MXCSR must be initialized explicitly. */
+            amdhv::fpu::initFxSaveArea((uint8_t *)fGuestFpu.va, 4096);
         }
         /* Capture host MXCSR_MASK (FXSAVE bytes 28..31). Zero means default 0xFFBF (Intel SDM). */
         {

@@ -168,6 +168,18 @@ static inline void initArea(uint8_t *area, size_t size)
         memcpy(area + kMxcsrOffset, &mxcsr, sizeof(mxcsr));
     }
 }
+/** A fresh legacy FXSAVE image (512 bytes): x87 FCW 0x037F, MXCSR default.
+ * Unlike XSAVE, FXRSTOR reads register state directly (no XSTATE_BV init-state semantics). */
+static inline void initFxSaveArea(uint8_t *area, size_t size)
+{
+    if (!area || size < kLegacySize)
+        return;
+    memset(area, 0, size);
+    const uint16_t fcw = 0x037F;
+    const uint32_t mxcsr = kMxcsrDefault;
+    memcpy(area, &fcw, sizeof(fcw));
+    memcpy(area + kMxcsrOffset, &mxcsr, sizeof(mxcsr));
+}
 
 /**
  * @brief Check whether an XSAVE area has a valid header.
