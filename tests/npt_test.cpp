@@ -541,8 +541,9 @@ bool wideSegment(void *, uint64_t, uint64_t *pa, uint64_t *len)
 
 void test5LevelAllocationFailure()
 {
-    /* Force failures during 5-level mapping; rollback must leave no live pages/nodes. */
-    for (uint32_t failAfter = 1; failAfter <= 5; failAfter++) {
+    /* Force failures during 5-level mapping; rollback must leave no live pages/nodes.
+     * init() = 2 allocs (node+page); each extra level node = 2 allocs; 5-level map needs 4 nodes. */
+    for (uint32_t failAfter = 0; failAfter <= 10; failAfter++) {
         Fake f;
         f.failAfter = failAfter;
         Table t(allocatorFor(&f), 5);
