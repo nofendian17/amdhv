@@ -5,6 +5,23 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.7.2] — 2026-12-20
+### Fixed
+- **Pre-XSAVE SVM CPU compatibility:** the FPU state path now gates XSAVE/XRSTOR/XGETBV/XSETBV on
+  `CPUID.1:ECX.XSAVE && OSXSAVE`. CPUs without XSAVE (e.g. K10/Fam12/Bobcat SVM+NP+NRIPS cores)
+  use a legacy 512-byte `FXSAVE`/`FXRSTOR` image instead of faulting on `xgetbv`/`xsave`. The
+  existing XSAVE/XCR0 sizing path (including Zen lazy AVX-512) is unchanged for XSAVE-capable CPUs.
+- FXSAVE guest images initialize `FCW=0x037F` and default MXCSR; guest MXCSR is validated against
+  the host `MXCSR_MASK` (default `0xFFBF` when zero) before `FXRSTOR`/`XRSTOR` accepts state.
+- `xsaveBytes()` returns the 512-byte legacy FPU image size when XSAVE/OSXSAVE is unavailable.
+- **vCPU bootstrap lifetime hardening:** thread-trap vCPU pointers are validated against a
+  `gTargetLock`-protected live registry before dereferencing `vm/id`; registry registration is
+  fail-closed on capacity exhaustion, and destroyed vCPU objects are reclaimed after unregister.
+
+### Tests
+- Added FXSAVE init/round-trip and MXCSR-mask validation coverage in `fpu_state_test`
+  (`make test`: 24/24).
+
 ## [0.7.1] — 2026-12-11
 
 ### Fixed
