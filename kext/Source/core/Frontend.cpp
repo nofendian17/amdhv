@@ -369,7 +369,9 @@ void vmFree(HvVm *vm)
             IOLockUnlock(gTargetLock);
             if (v->cpu)
                 v->cpu->release();
-            IOFree(v, sizeof(HvVcpu));
+            /* Keep vCPU memory type-stable to avoid pointer ABA on stale thread targets. */
+            v->cpu = nullptr;
+            v->vm = nullptr;
         }
     }
     for (int i = 2; i >= 0; i--) {
@@ -748,7 +750,9 @@ kern_return_t tVcpuDestroy(void *target, uint64_t arg)
     IOLockLock(gTargetLock);
     vcpuUnregisterLocked(v);
     IOLockUnlock(gTargetLock);
-    IOFree(v, sizeof(HvVcpu));
+    /* Keep vCPU memory type-stable to avoid pointer ABA on stale thread targets. */
+    v->cpu = nullptr;
+    v->vm = nullptr;
     inFlightDec(vm);
     {
         static volatile SInt32 doneLogged;

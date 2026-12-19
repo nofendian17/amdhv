@@ -190,24 +190,21 @@ void testFxSaveInit()
 
 void testFxSaveRoundTrip()
 {
-    alignas(16) uint8_t a[512] = {};
-    alignas(16) uint8_t b[512] = {};
-    initFxSaveArea(a, sizeof(a));
-    /* dirty legacy state */
-    volatile double v = 1.25;
-    v = v * 3.0 + 2.0;
-    uint32_t mx = 0x1F80;
-    __asm__ volatile("ldmxcsr %0" : : "m"(mx) : "memory");
-    (void)v;
-    fxsave(a);
-    memset(b, 0, sizeof(b));
-    fxrstor(a);
-    fxsave(b);
-    CHECK(legacyEqual(a, b));
-    uint16_t fcwA = 0, fcwB = 0;
-    memcpy(&fcwA, a, sizeof(fcwA));
-    memcpy(&fcwB, b, sizeof(fcwB));
-    CHECK(fcwA == fcwB);
+    alignas(16) uint8_t host[512] = {};
+    alignas(16) uint8_t init[512] = {};
+    alignas(16) uint8_t out[512]  = {};
+    fxsave(host);
+    initFxSaveArea(init, sizeof(init));
+    fxrstor(init);                                              /* load initialized legacy image */
+    fxsave(out);
+    CHECK(legacyEqual(init, out));
+    uint16_t fcw = 0;
+    uint32_t mxcsr = 0;
+    memcpy(&fcw, out, sizeof(fcw));
+    memcpy(&mxcsr, out + kMxcsrOffset, sizeof(mxcsr));
+    CHECK(fcw == 0x037F);
+    CHECK(mxcsr == kMxcsrDefault);
+    fxrstor(host);                                              /* restore host FPU state */
 }
 
 void testRoundTrip()
