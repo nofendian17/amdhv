@@ -178,7 +178,7 @@ static inline void initArea(uint8_t *area, size_t size)
  *
  * @return The bool result.
  */
-static inline bool validArea(const uint8_t *area, size_t size, uint64_t xcr0)
+static inline bool validArea(const uint8_t *area, size_t size, uint64_t xcr0, uint32_t mxcsrMask = 0xFFFFu)
 {
     if (size < kHeaderEnd)
         return false;
@@ -197,6 +197,9 @@ static inline bool validArea(const uint8_t *area, size_t size, uint64_t xcr0)
     memcpy(&mxcsr, area + kMxcsrOffset, sizeof(mxcsr));
     if (mxcsr & ~0xFFFFu)
         return false;                              /* bits 31:16 are reserved on every CPU */
+    const uint32_t mask = (mxcsrMask == 0) ? 0xFFBFu : mxcsrMask;
+    if (mxcsr & ~mask)
+        return false;                              /* unsupported MXCSR bits fault on XRSTOR/FXRSTOR */
     return true;
 }
 

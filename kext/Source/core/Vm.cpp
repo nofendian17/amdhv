@@ -241,6 +241,7 @@ bool com_amdhv_AMDHVVm::init()
     fXcr0Supported = 0;
     fXcr0Allowed   = 0;
     fHasXsave      = false;
+    fMxcsrMask     = 0xFFBF;       /* default when FXSAVE image reports 0 */
     fFpuSize       = 0;
     __atomic_store_n(&fKick, 0, __ATOMIC_RELAXED);
     fHasTscAux     = false;
@@ -354,6 +355,23 @@ bool com_amdhv_AMDHVVm::setup()
             /* Initialize legacy MXCSR for both XSAVE and FXSAVE images. */
             uint32_t mxcsr = amdhv::fpu::kMxcsrDefault;
             memcpy((uint8_t *)fGuestFpu.va + amdhv::fpu::kMxcsrOffset, &mxcsr, sizeof(mxcsr));
+        }
+        /* Capture host MXCSR_MASK (FXSAVE bytes 28..31). Zero means default 0xFFBF (Intel SDM). */
+        {
+            const bool wasTs = amdhv::fpu::clearTs();
+            if (fHasXsave)
+                amdhv::fpu::xsave(fScratchFpu.va, amdhv::fpu::xgetbv0());
+            else
+                amdhv::fpu::fxsave(fScratchFpu.va);
+            memcpy(&fMxcsrMask, (uint8_t *)fScratchFpu.va + 28, sizeof(fMxcsrMask));
+            if (fMxcsrMask == 0)
+                fMxcsrMask = 0xFFBF;
+            /* Restore host state (identity save/restore). */
+            if (fHasXsave)
+                amdhv::fpu::xrstor(fScratchFpu.va, amdhv::fpu::xgetbv0());
+            else
+                amdhv::fpu::fxrstor(fScratchFpu.va);
+            amdhv::fpu::restoreTs(wasTs);
         }
         fGuestXcr0 = amdhv::fpu::XCR0_X87;
     }
@@ -722,7 +740,8 @@ IOReturn com_amdhv_AMDHVVm::setFpu(const AMDHVFpuState *in)
             return kIOReturnBadArgument;
         uint32_t mxcsr;
         memcpy(&mxcsr, in->area + amdhv::fpu::kMxcsrOffset, sizeof(mxcsr));
-        if (mxcsr & ~0xFFFFu)
+        const uint32_t mxcsrMask = (fMxcsrMask == 0) ? 0xFFBFu : fMxcsrMask;
+        if ((mxcsr & ~0xFFFFu) || (mxcsr & ~mxcsrMask))
             return kIOReturnBadArgument;
         IOLockLock(fLock);
         fGuestXcr0 = amdhv::fpu::XCR0_X87;
@@ -733,7 +752,7 @@ IOReturn com_amdhv_AMDHVVm::setFpu(const AMDHVFpuState *in)
     const uint64_t hostX = amdhv::fpu::xgetbv0();
     const uint64_t allowedX = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, hostX) & fXcr0Allowed;
     if (!amdhv::fpu::validXcr0(in->xcr0, fXcr0Supported) || (in->xcr0 & ~allowedX) ||
-        !amdhv::fpu::validArea(in->area, fFpuSize, in->xcr0 | amdhv::fpu::XCR0_X87 | amdhv::fpu::XCR0_SSE))
+        !amdhv::fpu::validArea(in->area, fFpuSize, in->xcr0 | amdhv::fpu::XCR0_X87 | amdhv::fpu::XCR0_SSE, fMxcsrMask))
         return kIOReturnBadArgument;
     IOLockLock(fLock);
     fGuestXcr0 = in->xcr0;

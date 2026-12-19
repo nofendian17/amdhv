@@ -261,10 +261,12 @@ inline bool vcpuLiveLocked(HvVcpu *v)
             return true;
     return false;
 }
-inline void vcpuRegisterLocked(HvVcpu *v)
+inline bool vcpuRegisterLocked(HvVcpu *v)
 {
-    if (gLiveVcpuCount < (16 * 64))
-        gLiveVcpus[gLiveVcpuCount++] = v;
+    if (gLiveVcpuCount >= (16 * 64))
+        return false;
+    gLiveVcpus[gLiveVcpuCount++] = v;
+    return true;
 }
 inline void vcpuUnregisterLocked(HvVcpu *v)
 {
@@ -664,7 +666,14 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
     memset(v->ro + kRoMsrPos, 0xff, amdhv::hv::kMsrCacheMax + 1);               /* no MSR is managed yet */
     v->msrPage = vm->kva[1] + vm->roArrOff + id * 0x1000u;
     bzero(v->msrPage, 0x1000);
-    vcpuRegisterLocked(v);
+    if (!vcpuRegisterLocked(v)) {
+        IOLockUnlock(vm->lock);
+        IOLockUnlock(gTargetLock);
+        v->cpu->release();
+        IOFree(v, sizeof(HvVcpu));
+        vmUnpin(vm);
+        return kHvNoRes;
+    }
     vm->vcpu[id] = v;
     vm->nVcpus++;
     IOLockUnlock(vm->lock);

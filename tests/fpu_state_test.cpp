@@ -130,6 +130,13 @@ void testArea()
     mxcsr = 0x1F80 | (1u << 20);                                        /* reserved MXCSR bit */
     memcpy(a + 24, &mxcsr, 4);
     CHECK(!validArea(a, sizeof(a), 7));
+    mxcsr = 0x1F80 | (1u << 6);                                         /* DAZ bit set */
+    memcpy(a + 24, &mxcsr, 4);
+    CHECK(!validArea(a, sizeof(a), 7, 0xFFBFu));                       /* mask disallows DAZ */
+    CHECK(validArea(a, sizeof(a), 7, 0xFFFFu));                        /* but allowed when mask supports it */
+    mxcsr = 0x1F80;
+    memcpy(a + 24, &mxcsr, 4);
+    CHECK(validArea(a, sizeof(a), 7, 0));                              /* zero mask => default 0xFFBF */
 
     /* AVX-512 XSTATE_BV validation, clearXstateBv, trimXstateBv, and all-zero header validity. */
     initArea(a, sizeof(a));
