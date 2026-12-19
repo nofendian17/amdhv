@@ -47,7 +47,12 @@ enum : uint32_t {
 };
 
 const uint64_t kPageSize = 4096;
-const uint64_t kGpaLimit = 1ull << 48;   /* 4-level walk */
+const unsigned kMaxLevels = 5;
+static inline uint64_t gpaLimitForLevels(unsigned levels)
+{
+    return (levels >= 5) ? (1ull << 57) : (1ull << 48); /* 4 or 5-level walk */
+}
+const uint64_t kGpaLimit = gpaLimitForLevels(4);   /* legacy default (4-level) */
 
 const uint64_t E_P         = 1ull << 0;
 const uint64_t E_RW        = 1ull << 1;
@@ -145,21 +150,21 @@ typedef bool (*SegmentFn)(void *ctx, uint64_t offset, uint64_t *pa, uint64_t *le
 
 class Table {
 public:
-    Table() : fA(), fRoot(nullptr), fPages(0), fMapped(0) {}
-    explicit Table(const Allocator &a) : fA(a), fRoot(nullptr), fPages(0), fMapped(0) {}
+    Table() : fA(), fRoot(nullptr), fPages(0), fMapped(0), fLevels(4) {}
+    explicit Table(const Allocator &a, unsigned levels = 4) : fA(a), fRoot(nullptr), fPages(0), fMapped(0), fLevels(levels) {}
     ~Table() { shutdown(nullptr, nullptr); }
     Table(const Table &) = delete;
     Table &operator=(const Table &) = delete;
-
     /* Allocates the root. Must succeed before anything else is called. */
     bool init()
     {
         if (fRoot)
             return true;
+        if (fLevels != 4 && fLevels != 5)
+            return false;
         fRoot = newNode();
         return fRoot != nullptr;
     }
-
     bool init(const Allocator &a)
     {
         if (fRoot)
@@ -167,29 +172,37 @@ public:
         fA = a;
         return init();
     }
-
+    bool init(const Allocator &a, unsigned levels)
+    {
+        if (fRoot)
+            return fLevels == levels;
+        fA = a;
+        fLevels = levels;
+        return init();
+    }
     uint64_t rootPa() const { return fRoot ? fRoot->page.pa : 0; }
     size_t   tablePages() const { return fPages; }      /* hardware table pages incl. the root */
     uint64_t mappedPages() const { return fMapped; }
-
+    unsigned levels() const { return fLevels; }
+    uint64_t gpaLimit() const { return gpaLimitForLevels(fLevels); }
     Status map(uint64_t gpa, uint64_t hpa, uint32_t perm, void *owner)
     {
-        if (!fRoot || !owner || (gpa & 0xFFF) || (hpa & 0xFFF) || gpa >= kGpaLimit ||
+        const uint64_t limit = gpaLimit();
+        if (!fRoot || !owner || (gpa & 0xFFF) || (hpa & 0xFFF) || gpa >= limit ||
             (hpa & ~E_ADDR_MASK) || !normalizePerm(&perm))
             return BAD_ARG;
-
-        Node *path[4];
-        unsigned idx[4];
+        Node *path[5] = {};
+        unsigned idx[5] = {};
         Node *n = fRoot;
-        for (int lvl = 4; lvl > 1; lvl--) {
-            int k = 4 - lvl;
+        for (int lvl = static_cast<int>(fLevels); lvl > 1; lvl--) {
+            const unsigned k = fLevels - static_cast<unsigned>(lvl);
             path[k] = n;
             idx[k]  = indexAt(gpa, lvl);
             Node *c = static_cast<Node *>(n->slot[idx[k]]);
             if (!c) {
                 c = newNode();
                 if (!c) {
-                    prune(path, idx, k);
+                    prune(path, idx, static_cast<int>(k));
                     return NO_MEMORY;
                 }
                 n->slot[idx[k]]  = c;
@@ -198,18 +211,17 @@ public:
             }
             n = c;
         }
-        path[3] = n;
-        idx[3]  = indexAt(gpa, 1);
-        if (n->slot[idx[3]])
+        const unsigned leaf = fLevels - 1;
+        path[leaf] = n;
+        idx[leaf]  = indexAt(gpa, 1);
+        if (n->slot[idx[leaf]])
             return BUSY;            /* the leaf existed, so every level above did too */
-
-        n->slot[idx[3]]  = owner;
-        n->table[idx[3]] = encodeLeaf(hpa, perm);
+        n->slot[idx[leaf]]  = owner;
+        n->table[idx[leaf]] = encodeLeaf(hpa, perm);
         n->used++;
         fMapped++;
         return OK;
     }
-
     /*
      * Maps `size` bytes of a buffer (offset 0 .. size) at guest physical `gpa`, one page at a time, following
      * the buffer's physical segments. The range must be free. On any failure the pages mapped so far are left in
@@ -230,7 +242,8 @@ public:
             return BAD_ARG;
         if (!normalizePerm(&perm))
             return BAD_ARG;
-        if ((gpa & 0xFFF) || (size & 0xFFF) || size == 0 || gpa >= kGpaLimit || size > kGpaLimit - gpa)
+        const uint64_t limit = gpaLimit();
+        if ((gpa & 0xFFF) || (size & 0xFFF) || size == 0 || gpa >= limit || size > limit - gpa)
             return BAD_ARG;
         if (nextMapped(gpa, gpa + size) != gpa + size)
             return BUSY;
@@ -257,48 +270,48 @@ public:
     /* Returns the owner the page was mapped with, or nullptr if it was not mapped. */
     void *unmap(uint64_t gpa)
     {
-        Node *path[4];
-        unsigned idx[4];
+        Node *path[5] = {};
+        unsigned idx[5] = {};
         Node *leaf = walk(gpa, path, idx);
-        if (!leaf || !leaf->slot[idx[3]])
+        const unsigned leafIdx = fLevels - 1;
+        if (!leaf || !leaf->slot[idx[leafIdx]])
             return nullptr;
-        void *owner       = leaf->slot[idx[3]];
-        leaf->slot[idx[3]]  = nullptr;
-        leaf->table[idx[3]] = 0;
+        void *owner       = leaf->slot[idx[leafIdx]];
+        leaf->slot[idx[leafIdx]]  = nullptr;
+        leaf->table[idx[leafIdx]] = 0;
         leaf->used--;
         fMapped--;
-        prune(path, idx, 3);
+        prune(path, idx, static_cast<int>(leafIdx));
         return owner;
     }
-
     Status protect(uint64_t gpa, uint32_t perm)
     {
         if (!normalizePerm(&perm))
             return BAD_ARG;
-        Node *path[4];
-        unsigned idx[4];
+        Node *path[5] = {};
+        unsigned idx[5] = {};
         Node *leaf = walk(gpa, path, idx);
-        if (!leaf || !leaf->slot[idx[3]])
+        const unsigned leafIdx = fLevels - 1;
+        if (!leaf || !leaf->slot[idx[leafIdx]])
             return NOT_MAPPED;
-        leaf->table[idx[3]] = encodeLeaf(leaf->table[idx[3]], perm);
+        leaf->table[idx[leafIdx]] = encodeLeaf(leaf->table[idx[leafIdx]], perm);
         return OK;
     }
-
     /* Owner of the page, or nullptr when unmapped. hpa/perm are optional outputs. */
     void *lookup(uint64_t gpa, uint64_t *hpa, uint32_t *perm) const
     {
-        Node *path[4];
-        unsigned idx[4];
+        Node *path[5] = {};
+        unsigned idx[5] = {};
         Node *leaf = const_cast<Table *>(this)->walk(gpa, path, idx);
-        if (!leaf || !leaf->slot[idx[3]])
+        const unsigned leafIdx = fLevels - 1;
+        if (!leaf || !leaf->slot[idx[leafIdx]])
             return nullptr;
         if (hpa)
-            *hpa = leaf->table[idx[3]] & E_ADDR_MASK;
+            *hpa = leaf->table[idx[leafIdx]] & E_ADDR_MASK;
         if (perm)
-            *perm = decodeLeaf(leaf->table[idx[3]]);
-        return leaf->slot[idx[3]];
+            *perm = decodeLeaf(leaf->table[idx[leafIdx]]);
+        return leaf->slot[idx[leafIdx]];
     }
-
     bool isMapped(uint64_t gpa) const { return lookup(gpa, nullptr, nullptr) != nullptr; }
 
     /*
@@ -307,23 +320,25 @@ public:
      */
     uint64_t nextMapped(uint64_t from, uint64_t limit) const
     {
-        if (limit > kGpaLimit)
-            limit = kGpaLimit;
+        const uint64_t lim = (limit > gpaLimit()) ? gpaLimit() : limit;
         uint64_t gpa = from & ~(kPageSize - 1);
-        while (fRoot && gpa < limit) {
+        while (fRoot && gpa < lim) {
             const Node *n = fRoot;
-            int lvl = 4;
+            int lvl = static_cast<int>(fLevels);
             while (lvl > 1 && n->slot[indexAt(gpa, lvl)]) {
                 n = static_cast<const Node *>(n->slot[indexAt(gpa, lvl)]);
                 lvl--;
             }
             if (lvl == 1 && n->slot[indexAt(gpa, 1)])
                 return gpa;
-            gpa = (gpa | (entrySpan(lvl) - 1)) + 1;
+            const uint64_t span = entrySpan(lvl);
+            const uint64_t next = (gpa | (span - 1)) + 1;
+            if (next <= gpa)    /* overflow at end of address space */
+                break;
+            gpa = next;
         }
-        return limit;
+        return lim;
     }
-
     /*
      * Drops everything. `release` is called once per still-mapped page with its
      * owner, so the kext can unpin buffers. The root is kept (and emptied).
@@ -332,7 +347,7 @@ public:
     {
         if (!fRoot)
             return;
-        freeChildren(fRoot, 4, release, ctx);
+        freeChildren(fRoot, static_cast<int>(fLevels), release, ctx);
         fRoot->used = 0;
         memset(fRoot->table, 0, kPageSize);
     }
@@ -380,22 +395,21 @@ private:
     /* Follows the existing tables. path/idx are filled as far as the walk got; returns the leaf node or nullptr. */
     Node *walk(uint64_t gpa, Node **path, unsigned *idx)
     {
-        if (!fRoot || gpa >= kGpaLimit)
+        if (!fRoot || gpa >= gpaLimit())
             return nullptr;
         Node *n = fRoot;
-        for (int lvl = 4; lvl > 1; lvl--) {
-            int k = 4 - lvl;
+        for (int lvl = static_cast<int>(fLevels); lvl > 1; lvl--) {
+            const unsigned k = fLevels - static_cast<unsigned>(lvl);
             path[k] = n;
             idx[k]  = indexAt(gpa, lvl);
             n = static_cast<Node *>(n->slot[idx[k]]);
             if (!n)
                 return nullptr;
         }
-        path[3] = n;
-        idx[3]  = indexAt(gpa, 1);
+        path[fLevels - 1] = n;
+        idx[fLevels - 1]  = indexAt(gpa, 1);
         return n;
     }
-
     /* Frees empty tables from path[depth] upwards (never the root) and unhooks them from their parent. */
     void prune(Node **path, const unsigned *idx, int depth)
     {
@@ -434,6 +448,7 @@ private:
     Node     *fRoot;
     size_t    fPages;
     uint64_t  fMapped;
+    unsigned  fLevels;
 };
 
 } // namespace npt

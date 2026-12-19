@@ -68,10 +68,10 @@ Allocator allocatorFor(Fake *f)
 }
 
 /* What the hardware would do: returns false (fault) or the host physical address and rights. */
-bool hwWalk(uint64_t rootPa, uint64_t gpa, uint64_t *hpa, uint32_t *perm)
+bool hwWalk(uint64_t rootPa, uint64_t gpa, uint64_t *hpa, uint32_t *perm, unsigned levels = 4)
 {
     uint64_t table = rootPa;
-    for (int lvl = 4; lvl >= 1; lvl--) {
+    for (int lvl = static_cast<int>(levels); lvl >= 1; lvl--) {
         if (!table)
             return false;   /* no root / dangling level: the walk faults */
         uint64_t e = ((const uint64_t *)(uintptr_t)table)[indexAt(gpa, lvl)];
@@ -99,9 +99,11 @@ int fails = 0;
         }                                                                        \
     } while (0)
 
-int dummy1, dummy2;
+int dummy1, dummy2, dummy3, dummy4;
 void *const OWN1 = &dummy1;
 void *const OWN2 = &dummy2;
+void *const OWN3 = &dummy3;
+void *const OWN4 = &dummy4;
 
 void testEncoding()
 {
@@ -537,6 +539,56 @@ bool wideSegment(void *, uint64_t, uint64_t *pa, uint64_t *len)
     return true;
 }
 
+void test5Level()
+{
+    Fake f;
+    {
+        Table t(allocatorFor(&f), 5);
+        CHECK(t.init());
+        CHECK(t.levels() == 5);
+        CHECK(t.gpaLimit() == (1ull << 57));
+
+        const uint64_t lim = t.gpaLimit();
+        CHECK(t.map(lim - 0x1000, 0x1000, PERM_R | PERM_W, OWN1) == OK);
+        CHECK(t.map(lim, 0x2000, PERM_R, OWN2) == BAD_ARG);
+        CHECK(!t.isMapped(lim));
+
+        uint64_t h = 0; uint32_t p = 0;
+        CHECK(hwWalk(t.rootPa(), lim - 0x1000, &h, &p, 5) && h == 0x1000 && p == (PERM_R | PERM_W));
+
+        /* Addresses that differ at PML5 index. */
+        const uint64_t a = (1ull << 48);      /* PML4 index 0, but PML5 index 1 */
+        const uint64_t b = (2ull << 48);      /* PML5 index 2 */
+        const uint64_t c = a + 0x7000;
+        CHECK(t.map(a, 0x3000, PERM_R | PERM_X, OWN2) == OK);
+        CHECK(t.map(b, 0x4000, PERM_R, OWN3) == OK);
+        CHECK(t.map(c, 0x8000, PERM_R | PERM_W, OWN4) == OK);
+
+        CHECK(t.lookup(a, &h, &p) == OWN2 && h == 0x3000 && p == (PERM_R | PERM_X));
+        CHECK(t.lookup(b, &h, &p) == OWN3 && h == 0x4000 && p == PERM_R);
+        CHECK(t.lookup(c, &h, &p) == OWN4 && h == 0x8000 && p == (PERM_R | PERM_W));
+        CHECK(hwWalk(t.rootPa(), a, &h, &p, 5) && h == 0x3000);
+        CHECK(hwWalk(t.rootPa(), b, &h, &p, 5) && h == 0x4000);
+        CHECK(hwWalk(t.rootPa(), c, &h, &p, 5) && h == 0x8000);
+
+        /* nextMapped across 5-level ranges. */
+        CHECK(t.nextMapped(0, lim) == a);
+        CHECK(t.nextMapped(a + 0x1000, lim) == c);
+        CHECK(t.nextMapped(c + 0x1000, b) == b);
+        CHECK(t.nextMapped(b + 0x1000, lim) == lim - 0x1000);
+
+        /* unmap/prune */
+        CHECK(t.unmap(c) == OWN4);
+        CHECK(!t.isMapped(c));
+        CHECK(t.unmap(a) == OWN2);
+        CHECK(t.unmap(b) == OWN3);
+        CHECK(t.unmap(lim - 0x1000) == OWN1);
+        CHECK(t.mappedPages() == 0);
+        CHECK(t.tablePages() == 1); /* root kept, empty children pruned */
+    }
+    CHECK(f.pagesLive == 0 && f.memLive == 0);
+}
+
 void testDefensivePaths()
 {
     Fake f;
@@ -597,6 +649,7 @@ int main()
     testMapRangeRandom();
     testMapRangeFailureAccounting();
     testDefensivePaths();
+    test5Level();
     if (fails) {
         printf("npt_test: %d FAILED\n", fails);
         return 1;

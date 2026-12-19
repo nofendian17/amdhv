@@ -225,10 +225,17 @@ void com_amdhv_AMDHVVmShared::free()
     OSObject::free();
 }
 
+static inline unsigned hostNptLevels()
+{
+    uint64_t cr4 = 0;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ull << 12)) ? 5u : 4u; /* CR4.LA57 */
+}
+
 bool com_amdhv_AMDHVVmShared::setup(task_t owner)
 {
     fOwner = owner;
-    if (!fNpt.init(kNptAllocator))
+    if (!fNpt.init(kNptAllocator, hostNptLevels()))
         return false;
     /* xnu owns the notifier entries and the send rights; the VM only owns the group. */
     return hv_io_notifier_grp_alloc(&fIon) == KERN_SUCCESS;
@@ -589,7 +596,7 @@ IOReturn com_amdhv_AMDHVVmShared::spaceCreate(uint32_t *id)
     IOReturn rc = kIOReturnSuccess;
     if (!fSpaceIds.create(&sid, &slot)) {
         rc = kIOReturnNoResources;      /* 64 spaces are already alive */
-    } else if (!fSpaces[slot].init(kNptAllocator)) {
+    } else if (!fSpaces[slot].init(kNptAllocator, fNpt.levels())) {
         fSpaceIds.release(sid);
         rc = kIOReturnNoMemory;
     } else {
