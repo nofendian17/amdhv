@@ -273,6 +273,19 @@ static inline void xrstor(const void *area, uint64_t mask)
     __asm__ volatile("xrstor64 (%0)" : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32)) : "memory");
 }
 
+
+/** 512-byte legacy FXSAVE/FXRSTOR image (no XSAVE header/XCR0). */
+static const size_t kFxSaveSize = 512;
+/** `area` must be 16-byte aligned and 512 bytes. */
+static inline void fxsave(void *area)
+{
+    __asm__ volatile("fxsave64 (%0)" : : "r"(area) : "memory");
+}
+/** `area` must be 16-byte aligned and 512 bytes. */
+static inline void fxrstor(const void *area)
+{
+    __asm__ volatile("fxrstor64 (%0)" : : "r"(area) : "memory");
+}
 } // namespace fpu
 } // namespace amdhv
 

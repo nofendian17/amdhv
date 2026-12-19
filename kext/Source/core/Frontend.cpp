@@ -163,13 +163,21 @@ com_amdhv_AMDHV *gSvc = nullptr;     /* for the CPU info a vCPU object needs; se
 inline uint32_t roundPage(uint32_t v) { return (v + 0xfffu) & ~0xfffu; }
 
 /**
- * @brief Return the maximum XSAVE area size reported by CPUID(0xD,0).ECX.
+ * @brief Return the maximum XSAVE/FXSAVE area size for shared-page FPU state.
+ *
+ * Uses CPUID(0xD,0).ECX when XSAVE+OSXSAVE are available. Falls back to the 512-byte
+ * legacy FXSAVE image for pre-XSAVE CPUs (e.g. K10/Fam12/Bobcat SVM-capable cores).
  *
  * @return The uint32_t result.
  */
 uint32_t xsaveBytes()
 {
-    uint32_t a = 0xd, b, c = 0, d;
+    uint32_t a = 1, b = 0, c = 0, d = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    const bool hasXsave = ((c & (1u << 26)) != 0) && ((c & (1u << 27)) != 0); /* XSAVE && OSXSAVE */
+    if (!hasXsave)
+        return 512;                                 /* FXSAVE/FXRSTOR legacy image */
+    a = 0xd; b = 0; c = 0; d = 0;
     __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
     if (c < 0x240 || c > 0x4000)
         c = 0x340;                                  /* a size every AVX-capable CPU fits in; the framework only reads it */

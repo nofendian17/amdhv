@@ -240,6 +240,7 @@ bool com_amdhv_AMDHVVm::init()
     fGuestXcr0     = amdhv::fpu::XCR0_X87;
     fXcr0Supported = 0;
     fXcr0Allowed   = 0;
+    fHasXsave      = false;
     fFpuSize       = 0;
     __atomic_store_n(&fKick, 0, __ATOMIC_RELAXED);
     fHasTscAux     = false;
@@ -315,28 +316,45 @@ bool com_amdhv_AMDHVVm::setup()
 
     /* Extended state areas. Size for the guest XCR0 subset allowed on this host (including lazy
      * AVX-512 on Zen 4/5) without inflating for disabled features such as PKRU on Zen 3 or failing
-     * on future CPUs whose full CPUID(0xD,0).ECX exceeds AMDHV_FPU_AREA_MAX. */
+     * on future CPUs whose full CPUID(0xD,0).ECX exceeds AMDHV_FPU_AREA_MAX. Pre-XSAVE CPUs
+     * (e.g. K10/Fam12/Bobcat with SVM+NP+NRIPS) fall back to legacy FXSAVE/FXRSTOR (512 bytes). */
     {
         uint32_t r[4];
-        amdhv_cpuid(0xD, 0, r);
-        fXcr0Supported = ((uint64_t)r[3] << 32) | r[0];
-        fXcr0Allowed   = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, amdhv::fpu::xgetbv0());
-        fFpuSize       = amdhv::fpu::xsaveSizeForMask(r[1], fXcr0Allowed, [](uint32_t subleaf, uint32_t &sz, uint32_t &off) {
-            uint32_t leaf[4];
-            amdhv_cpuid(0xD, subleaf, leaf);
-            if (leaf[2] & 1u)                      /* IA32_XSS supervisor component, not XCR0 */
+        amdhv_cpuid(1, 0, r);
+        fHasXsave = ((r[2] & (1u << 26)) != 0) && ((r[2] & (1u << 27)) != 0); /* XSAVE && OSXSAVE */
+        if (fHasXsave) {
+            amdhv_cpuid(0xD, 0, r);
+            fXcr0Supported = ((uint64_t)r[3] << 32) | r[0];
+            fXcr0Allowed   = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, amdhv::fpu::xgetbv0());
+            fFpuSize       = amdhv::fpu::xsaveSizeForMask(r[1], fXcr0Allowed, [](uint32_t subleaf, uint32_t &sz, uint32_t &off) {
+                uint32_t leaf[4];
+                amdhv_cpuid(0xD, subleaf, leaf);
+                if (leaf[2] & 1u)                      /* IA32_XSS supervisor component, not XCR0 */
+                    return false;
+                sz  = leaf[0];
+                off = leaf[1];
+                return true;
+            });
+            if (fFpuSize < amdhv::fpu::kHeaderEnd || fFpuSize > AMDHV_FPU_AREA_MAX) {
+                AMDHV_ERR("VM: XSAVE area of %u bytes is not supported (limit %u)", fFpuSize, AMDHV_FPU_AREA_MAX);
                 return false;
-            sz  = leaf[0];
-            off = leaf[1];
-            return true;
-        });
-        if (fFpuSize < amdhv::fpu::kHeaderEnd || fFpuSize > AMDHV_FPU_AREA_MAX) {
-            AMDHV_ERR("VM: XSAVE area of %u bytes is not supported (limit %u)", fFpuSize, AMDHV_FPU_AREA_MAX);
-            return false;
+            }
+        } else {
+            fXcr0Supported = amdhv::fpu::XCR0_X87;    /* legacy x87 only; no XCR0 */
+            fXcr0Allowed   = amdhv::fpu::XCR0_X87;
+            fFpuSize       = static_cast<uint32_t>(amdhv::fpu::kFxSaveSize);
         }
         if (!physAlloc(&fHostFpu, 4096) || !physAlloc(&fGuestFpu, 4096) || !physAlloc(&fScratchFpu, 4096))
             return false;
-        amdhv::fpu::initArea((uint8_t *)fGuestFpu.va, 4096);
+        if (fHasXsave)
+            amdhv::fpu::initArea((uint8_t *)fGuestFpu.va, 4096);
+        else
+            bzero(fGuestFpu.va, 4096);                /* FXSAVE image starts zeroed; MXCSR default set below */
+        {
+            /* Initialize legacy MXCSR for both XSAVE and FXSAVE images. */
+            uint32_t mxcsr = amdhv::fpu::kMxcsrDefault;
+            memcpy((uint8_t *)fGuestFpu.va + amdhv::fpu::kMxcsrOffset, &mxcsr, sizeof(mxcsr));
+        }
         fGuestXcr0 = amdhv::fpu::XCR0_X87;
     }
 
@@ -696,10 +714,25 @@ IOReturn com_amdhv_AMDHVVm::getFpu(AMDHVFpuState *out)
 
 IOReturn com_amdhv_AMDHVVm::setFpu(const AMDHVFpuState *in)
 {
-    /* Everything XRSTOR or XSETBV would fault on is refused here: a fault in the kernel is a panic. */
+    /* Everything XRSTOR/FXRSTOR or XSETBV would fault on is refused here: a fault in the kernel is a panic. */
+    if (in->size != fFpuSize)
+        return kIOReturnBadArgument;
+    if (!fHasXsave) {
+        if (in->xcr0 != amdhv::fpu::XCR0_X87)
+            return kIOReturnBadArgument;
+        uint32_t mxcsr;
+        memcpy(&mxcsr, in->area + amdhv::fpu::kMxcsrOffset, sizeof(mxcsr));
+        if (mxcsr & ~0xFFFFu)
+            return kIOReturnBadArgument;
+        IOLockLock(fLock);
+        fGuestXcr0 = amdhv::fpu::XCR0_X87;
+        bcopy(in->area, fGuestFpu.va, fFpuSize);
+        IOLockUnlock(fLock);
+        return kIOReturnSuccess;
+    }
     const uint64_t hostX = amdhv::fpu::xgetbv0();
     const uint64_t allowedX = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, hostX) & fXcr0Allowed;
-    if (in->size != fFpuSize || !amdhv::fpu::validXcr0(in->xcr0, fXcr0Supported) || (in->xcr0 & ~allowedX) ||
+    if (!amdhv::fpu::validXcr0(in->xcr0, fXcr0Supported) || (in->xcr0 & ~allowedX) ||
         !amdhv::fpu::validArea(in->area, fFpuSize, in->xcr0 | amdhv::fpu::XCR0_X87 | amdhv::fpu::XCR0_SSE))
         return kIOReturnBadArgument;
     IOLockLock(fLock);
