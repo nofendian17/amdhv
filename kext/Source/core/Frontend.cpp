@@ -748,9 +748,7 @@ kern_return_t tVcpuDestroy(void *target, uint64_t arg)
     IOLockLock(gTargetLock);
     vcpuUnregisterLocked(v);
     IOLockUnlock(gTargetLock);
-    /* Keep vCPU memory type-stable to avoid pointer ABA on stale thread targets. */
-    v->cpu = nullptr;
-    v->vm = nullptr;
+    IOFree(v, sizeof(HvVcpu));
     inFlightDec(vm);
     {
         static volatile SInt32 doneLogged;
