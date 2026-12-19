@@ -195,7 +195,7 @@ public:
     IOReturn vmcsRead(uint32_t field, uint64_t *value);
     IOReturn vmcsWrite(uint32_t field, uint64_t value);
 
-    /* Guest x87/SSE/AVX state and XCR0. */
+    /* Guest x87/SSE/AVX/AVX-512 state and XCR0. */
     IOReturn msrOp(uint32_t op, uint32_t msr, uint64_t value, uint64_t *out);
     /*
      * hv_vcpu_interrupt: no lock, called while another thread sits in run(). Besides raising the flag it sends an IPI to
@@ -252,6 +252,7 @@ private:
     amdhv::PhysMem              fHostFpu, fGuestFpu, fScratchFpu;   /* XSAVE areas, 4 KiB aligned */
     uint64_t                  fGuestXcr0;
     uint64_t                  fXcr0Supported;    /* CPUID.0xD.0 EDX:EAX */
+    uint64_t                  fXcr0Allowed;      /* guest XCR0 cap covered by fFpuSize */
     bool                      fHasTscAux;        /* the CPU has RDTSCP, so IA32_TSC_AUX */
     bool                      fTscNative;        /* the client asked for native MSR 0x10: run() emulates it in-kernel */
     bool                      fApicAccel;        /* HV_VM_ACCEL_APIC: emulate APIC MMIO exits in-kernel */

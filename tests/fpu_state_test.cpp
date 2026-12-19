@@ -39,6 +39,48 @@ void testXcr0()
     CHECK(!validXcr0(7 | XCR0_OPMASK | XCR0_ZMM_HI256, avx512cpu));
     CHECK(!validXcr0(3 | XCR0_AVX512, avx512cpu));                      /* AVX-512 needs AVX */
     CHECK(validXcr0(7 | XCR0_PKRU, avx512cpu));
+
+    /* guestXcr0Allowed: Zen 2/3 (0x7), Zen 4/5 lazy AVX-512 (supported=0x2e7, host=0x7 -> 0xe7),
+     * Zen 4/5 promoted AVX-512 (0x2e7, 0xe7 -> 0xe7), PKRU stays blocked unless host enables it,
+     * non-AVX host threads do not unlock AVX-512, and result is clamped to hardware `supported`. */
+    CHECK(guestXcr0Allowed(avx2cpu, 0x7) == 0x7);
+    CHECK(guestXcr0Allowed(avx2cpu, 0xe7) == 0x7);
+    CHECK(guestXcr0Allowed(0, 0x7) == 0);
+    CHECK(guestXcr0Allowed(avx512cpu, 0x7) == 0xe7);
+    CHECK(guestXcr0Allowed(avx512cpu, 0xe7) == 0xe7);
+    CHECK((guestXcr0Allowed(avx512cpu, 0x7) & XCR0_PKRU) == 0);
+    CHECK((guestXcr0Allowed(avx512cpu, 0xe7) & XCR0_PKRU) == 0);
+    CHECK(guestXcr0Allowed(avx512cpu, 0x3) == 0x3);
+    CHECK(guestXcr0Allowed(avx2cpu | XCR0_OPMASK, 0x7) == 0x7);         /* partial AVX-512 support ignored */
+    CHECK(guestXcr0Allowed(avx512cpu, 0x2e7) == 0x2e7);
+
+    /* xsaveSizeForMask: Zen 3 with PKU keeps 832 B, Zen 4/5 lazy AVX-512 gets 2432 B (excluding PKRU),
+     * and future CPUs with huge unallowed components stay within 2432 B. */
+    auto zen5Leaves = [](uint32_t bit, uint32_t &sz, uint32_t &off) {
+        switch (bit) {
+        case 2:  sz = 256;  off = 576;  return true;                    /* AVX */
+        case 5:  sz = 64;   off = 832;  return true;                    /* opmask */
+        case 6:  sz = 512;  off = 896;  return true;                    /* ZMM_Hi256 */
+        case 7:  sz = 1024; off = 1408; return true;                    /* Hi16_ZMM */
+        case 9:  sz = 8;    off = 2432; return true;                    /* PKRU */
+        case 18: sz = 8192; off = 2688; return true;                    /* hypothetical huge future feature */
+        default: return false;
+        }
+    };
+    CHECK(xsaveSizeForMask(832, guestXcr0Allowed(avx2cpu | XCR0_PKRU, 0x7), zen5Leaves) == 832);
+    CHECK(xsaveSizeForMask(832, guestXcr0Allowed(avx512cpu, 0x7), zen5Leaves) == 2432);
+    CHECK(xsaveSizeForMask(832, guestXcr0Allowed(avx512cpu | (1ull << 18), 0x7), zen5Leaves) == 2432);
+    CHECK(xsaveSizeForMask(832, 0x2e7, zen5Leaves) == 2440);
+    CHECK(xsaveSizeForMask(0, 0x3, zen5Leaves) == kHeaderEnd);
+    /* Supervisor / unsupported (queryLeaf -> false) and zero-size leaves are skipped cleanly. */
+    auto edgeLeaves = [](uint32_t bit, uint32_t &sz, uint32_t &off) {
+        if (bit == 2) { sz = 0; off = 576; return true; }               /* zero-size component */
+        if (bit == 5) { sz = 64; off = 832; return false; }             /* IA32_XSS / non-XCR0 leaf */
+        if (bit == 6) { sz = 16; off = UINT32_MAX - 8; return true; }   /* offset + size overflows uint32_t */
+        return false;
+    };
+    CHECK(xsaveSizeForMask(576, XCR0_X87 | XCR0_SSE | XCR0_AVX | XCR0_OPMASK, edgeLeaves) == kHeaderEnd);
+    CHECK(xsaveSizeForMask(576, XCR0_X87 | XCR0_SSE | XCR0_ZMM_HI256, edgeLeaves) == UINT32_MAX);
 }
 
 void testLegacyEqual()
@@ -88,6 +130,38 @@ void testArea()
     mxcsr = 0x1F80 | (1u << 20);                                        /* reserved MXCSR bit */
     memcpy(a + 24, &mxcsr, 4);
     CHECK(!validArea(a, sizeof(a), 7));
+
+    /* AVX-512 XSTATE_BV validation, clearXstateBv, trimXstateBv, and all-zero header validity. */
+    initArea(a, sizeof(a));
+    bv = 0xe7;
+    memcpy(a + kXstateBvOffset, &bv, 8);
+    CHECK(validArea(a, sizeof(a), 0xe7));
+    CHECK(!validArea(a, sizeof(a), 7));                                 /* AVX-512 bits rejected under XCR0=0x7 */
+
+    trimXstateBv(a, sizeof(a), 7);
+    memcpy(&bv, a + kXstateBvOffset, 8);
+    CHECK(bv == 7);
+    CHECK(validArea(a, sizeof(a), 7));
+
+    trimXstateBv(a, sizeof(a), 1);                                      /* x87|SSE stay allowed on XCR0=1 */
+    memcpy(&bv, a + kXstateBvOffset, 8);
+    CHECK(bv == 3);
+
+    bv = 0xe7;
+    memcpy(a + kXstateBvOffset, &bv, 8);
+    trimXstateBv(a, 519, 7);                                            /* too small: must not touch memory */
+    memcpy(&bv, a + kXstateBvOffset, 8);
+    CHECK(bv == 0xe7);
+    trimXstateBv(nullptr, sizeof(a), 7);
+
+    clearXstateBv(nullptr);
+    clearXstateBv(a);
+    memcpy(&bv, a + kXstateBvOffset, 8);
+    CHECK(bv == 0);
+
+    alignas(64) uint8_t zeroHdr[kHeaderEnd] = {};
+    CHECK(validArea(zeroHdr, sizeof(zeroHdr), 0xe7));
+    CHECK(validArea(zeroHdr, sizeof(zeroHdr), 7));
 }
 
 /* Real instructions: save the registers, wreck them, restore, compare. */
@@ -143,6 +217,33 @@ void testRoundTrip()
     xsave(again, xcr0);
     CHECK(memcmp(area + 160 + 16 * 3, again + 160 + 16 * 3, 16) == 0);
     CHECK(memcmp(area + 24, again + 24, 4) == 0);
+
+    /* clearXstateBv prevents stale high XSTATE_BV bits from surviving XSAVE on a narrower XCR0. */
+    const uint64_t staleBv = xcr0 | XCR0_AVX512 | XCR0_PKRU;
+    memcpy(again + kXstateBvOffset, &staleBv, sizeof(staleBv));
+    clearXstateBv(again);
+    xsave(again, xcr0);
+    CHECK(validArea(again, size, xcr0));
+
+    /* A 576-byte init-state header resets a selected upper component (AVX) without disturbing XMM.
+     * Note: XRSTOR loads MXCSR whenever RFBM[1] (SSE) or RFBM[2] (AVX) is set, so kZeroXsave sets
+     * MXCSR to kMxcsrDefault (0x1F80). */
+    if (avx) {
+        alignas(64) uint8_t zeroHdr[kHeaderEnd];
+        initArea(zeroHdr, sizeof(zeroHdr));
+        __asm__ volatile("movdqu %0, %%xmm3" : : "m"(*(uint8_t(*)[16])pat) : "xmm3");
+        __asm__ volatile("ldmxcsr %0" : : "m"(mx));
+        __asm__ volatile("vmovdqu %0, %%ymm5" : : "m"(*(uint8_t(*)[32])ypat) : "xmm5");
+        xrstor(zeroHdr, XCR0_AVX);
+        __asm__ volatile("movdqu %%xmm3, %0" : "=m"(*(uint8_t(*)[16])got));
+        __asm__ volatile("vmovdqu %%ymm5, %0" : "=m"(*(uint8_t(*)[32])ygot));
+        __asm__ volatile("stmxcsr %0" : "=m"(mxback));
+        uint8_t zero16[16] = {};
+        CHECK(memcmp(ygot, ypat, 16) == 0);                             /* lower XMM5 lane untouched */
+        CHECK(memcmp(ygot + 16, zero16, 16) == 0);                      /* upper YMM5 lane cleared */
+        CHECK(memcmp(got, pat, 16) == 0);                               /* XMM3 untouched */
+        CHECK(mxback == kMxcsrDefault);                                 /* MXCSR loaded from header */
+    }
 
     /* The init-state area is accepted by XRSTOR with the host's XCR0 and resets the registers. */
     initArea(area, size);
