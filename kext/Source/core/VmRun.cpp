@@ -338,30 +338,36 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
          * XSAVE only manages the components XCR0 enables, and an OS that has not run XSETBV yet (XCR0 = 1) can
          * still use SSE. So while the guest runs, the hardware XCR0 always includes x87 and SSE; the value the
          * client sees (and a later XSETBV sets) is fGuestXcr0. The only visible difference is that XGETBV in
-         * such a guest reads 3 instead of 1.
+         * such a guest reads 3 instead of 1. Pre-XSAVE CPUs use legacy FXSAVE/FXRSTOR (no XCR0).
          */
         const uint64_t guestX = fGuestXcr0 | amdhv::fpu::XCR0_X87 | amdhv::fpu::XCR0_SSE;
         const bool wasTs = amdhv::fpu::clearTs();
-        const uint64_t hostX = amdhv::fpu::xgetbv0();
-        const uint64_t allowedX = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, hostX) & fXcr0Allowed;
-        if (guestX & ~allowedX) {
-            __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
-            amdhv::fpu::restoreTs(wasTs);
-            ml_set_interrupts_enabled(ints);
-            AMDHV_ERR("VmRun: guest XCR0 0x%llx exceeds allowed mask 0x%llx (host 0x%llx)",
-                    (unsigned long long)guestX, (unsigned long long)allowedX, (unsigned long long)hostX);
-            rc = kIOReturnUnsupported;
-            break;
+        uint64_t hostX = 0;
+        if (fHasXsave) {
+            hostX = amdhv::fpu::xgetbv0();
+            const uint64_t allowedX = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, hostX) & fXcr0Allowed;
+            if (guestX & ~allowedX) {
+                __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
+                amdhv::fpu::restoreTs(wasTs);
+                ml_set_interrupts_enabled(ints);
+                AMDHV_ERR("VmRun: guest XCR0 0x%llx exceeds allowed mask 0x%llx (host 0x%llx)",
+                        (unsigned long long)guestX, (unsigned long long)allowedX, (unsigned long long)hostX);
+                rc = kIOReturnUnsupported;
+                break;
+            }
+            /* Clear XSTATE_BV before saving host state: XSAVE read-modify-writes XSTATE_BV, so stale high
+             * bits left by a wider hostX run (e.g. 0xe7) would otherwise #GP XRSTOR on a narrower hostX.
+             * Widening XCR0 for guestX runs with IF=0 and relies on XNU -mkernel NMI handlers not using
+             * XSAVE/XRSTOR or context-switching threads. */
+            amdhv::fpu::clearXstateBv(fHostFpu.va);
+            amdhv::fpu::xsave(fHostFpu.va, hostX);
+            if (guestX != hostX)
+                amdhv::fpu::xsetbv0(guestX);
+            amdhv::fpu::xrstor(fGuestFpu.va, guestX);
+        } else {
+            amdhv::fpu::fxsave(fHostFpu.va);
+            amdhv::fpu::fxrstor(fGuestFpu.va);
         }
-        /* Clear XSTATE_BV before saving host state: XSAVE read-modify-writes XSTATE_BV, so stale high
-         * bits left by a wider hostX run (e.g. 0xe7) would otherwise #GP XRSTOR on a narrower hostX.
-         * Widening XCR0 for guestX runs with IF=0 and relies on XNU -mkernel NMI handlers not using
-         * XSAVE/XRSTOR or context-switching threads. */
-        amdhv::fpu::clearXstateBv(fHostFpu.va);
-        amdhv::fpu::xsave(fHostFpu.va, hostX);
-        if (guestX != hostX)
-            amdhv::fpu::xsetbv0(guestX);
-        amdhv::fpu::xrstor(fGuestFpu.va, guestX);
 
         /*
          * Debug registers: VMRUN swaps the guest's DR6/DR7 through the VMCB but neither DR0-DR3 nor the host's own
@@ -434,22 +440,30 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         amdhv_write_dr(0, hostDr[0]); amdhv_write_dr(1, hostDr[1]); amdhv_write_dr(2, hostDr[2]);
         amdhv_write_dr(3, hostDr[3]); amdhv_write_dr(6, hostDr[4]); amdhv_write_dr(7, hostDr[5]);
 
-        amdhv::fpu::xsave(fGuestFpu.va, guestX);
-        if (guestX != hostX) {
-            /* Reset any guest-only components (e.g. AVX-512 when hostX is 0x7) to hardware init state
-             * while XCR0 still enables them so no guest ZMM/opmask state leaks into XNU's lazy path. */
-            if (const uint64_t extra = guestX & ~hostX)
-                amdhv::fpu::xrstor(kZeroXsave.bytes, extra);
-            amdhv::fpu::xsetbv0(hostX);
+        if (fHasXsave) {
+            amdhv::fpu::xsave(fGuestFpu.va, guestX);
+            if (guestX != hostX) {
+                /* Reset any guest-only components (e.g. AVX-512 when hostX is 0x7) to hardware init state
+                 * while XCR0 still enables them so no guest ZMM/opmask state leaks into XNU's lazy path. */
+                if (const uint64_t extra = guestX & ~hostX)
+                    amdhv::fpu::xrstor(kZeroXsave.bytes, extra);
+                amdhv::fpu::xsetbv0(hostX);
+            }
+            amdhv::fpu::xrstor(fHostFpu.va, hostX);
+        } else {
+            amdhv::fpu::fxsave(fGuestFpu.va);
+            amdhv::fpu::fxrstor(fHostFpu.va);
         }
-        amdhv::fpu::xrstor(fHostFpu.va, hostX);
         /*
          * Self-check: the host state must be bit for bit what it was (this code uses no SSE of its own).
          * This is a diagnostic, not part of the swap: it costs a second XSAVE and a 512-byte compare on
          * every exit. Keep it opt-in (amdhv_fpu_check=1); the state swap above runs either way.
          */
         if (amdhv::hv::fpuCheck()) {
-            amdhv::fpu::xsave(fScratchFpu.va, hostX);
+            if (fHasXsave)
+                amdhv::fpu::xsave(fScratchFpu.va, hostX);
+            else
+                amdhv::fpu::fxsave(fScratchFpu.va);
             if (!amdhv::fpu::legacyEqual((const uint8_t *)fHostFpu.va, (const uint8_t *)fScratchFpu.va))
                 AMDHV_STAT_INC(vmFpuMismatches);
         }

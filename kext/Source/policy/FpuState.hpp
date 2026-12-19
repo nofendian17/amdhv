@@ -168,6 +168,18 @@ static inline void initArea(uint8_t *area, size_t size)
         memcpy(area + kMxcsrOffset, &mxcsr, sizeof(mxcsr));
     }
 }
+/** A fresh legacy FXSAVE image (512 bytes): x87 FCW 0x037F, MXCSR default.
+ * Unlike XSAVE, FXRSTOR reads register state directly (no XSTATE_BV init-state semantics). */
+static inline void initFxSaveArea(uint8_t *area, size_t size)
+{
+    if (!area || size < kLegacySize)
+        return;
+    memset(area, 0, size);
+    const uint16_t fcw = 0x037F;
+    const uint32_t mxcsr = kMxcsrDefault;
+    memcpy(area, &fcw, sizeof(fcw));
+    memcpy(area + kMxcsrOffset, &mxcsr, sizeof(mxcsr));
+}
 
 /**
  * @brief Check whether an XSAVE area has a valid header.
@@ -178,7 +190,7 @@ static inline void initArea(uint8_t *area, size_t size)
  *
  * @return The bool result.
  */
-static inline bool validArea(const uint8_t *area, size_t size, uint64_t xcr0)
+static inline bool validArea(const uint8_t *area, size_t size, uint64_t xcr0, uint32_t mxcsrMask = 0xFFFFu)
 {
     if (size < kHeaderEnd)
         return false;
@@ -197,6 +209,9 @@ static inline bool validArea(const uint8_t *area, size_t size, uint64_t xcr0)
     memcpy(&mxcsr, area + kMxcsrOffset, sizeof(mxcsr));
     if (mxcsr & ~0xFFFFu)
         return false;                              /* bits 31:16 are reserved on every CPU */
+    const uint32_t mask = (mxcsrMask == 0) ? 0xFFBFu : mxcsrMask;
+    if (mxcsr & ~mask)
+        return false;                              /* unsupported MXCSR bits fault on XRSTOR/FXRSTOR */
     return true;
 }
 
@@ -273,6 +288,19 @@ static inline void xrstor(const void *area, uint64_t mask)
     __asm__ volatile("xrstor64 (%0)" : : "r"(area), "a"((uint32_t)mask), "d"((uint32_t)(mask >> 32)) : "memory");
 }
 
+
+/** 512-byte legacy FXSAVE/FXRSTOR image (no XSAVE header/XCR0). */
+static const size_t kFxSaveSize = 512;
+/** `area` must be 16-byte aligned and 512 bytes. */
+static inline void fxsave(void *area)
+{
+    __asm__ volatile("fxsave64 (%0)" : : "r"(area) : "memory");
+}
+/** `area` must be 16-byte aligned and 512 bytes. */
+static inline void fxrstor(const void *area)
+{
+    __asm__ volatile("fxrstor64 (%0)" : : "r"(area) : "memory");
+}
 } // namespace fpu
 } // namespace amdhv
 

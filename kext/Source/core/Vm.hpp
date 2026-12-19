@@ -249,10 +249,12 @@ private:
     amdhv::PhysMem              fIopm;     /* 12 KiB, all ones: intercept every port */
     amdhv::PhysMem              fMsrpm;    /*  8 KiB, all ones: intercept every MSR  */
     amdhv::vmx::VmcsState       fVmcs;
-    amdhv::PhysMem              fHostFpu, fGuestFpu, fScratchFpu;   /* XSAVE areas, 4 KiB aligned */
+    amdhv::PhysMem              fHostFpu, fGuestFpu, fScratchFpu;   /* XSAVE/FXSAVE areas, 4 KiB aligned */
     uint64_t                  fGuestXcr0;
     uint64_t                  fXcr0Supported;    /* CPUID.0xD.0 EDX:EAX */
     uint64_t                  fXcr0Allowed;      /* guest XCR0 cap covered by fFpuSize */
+    bool                      fHasXsave;         /* CPU+OS support XSAVE/XRSTOR/XGETBV/XSETBV */
+    uint32_t                  fMxcsrMask;        /* MXCSR bits supported by host FPU (0xFFBF default) */
     bool                      fHasTscAux;        /* the CPU has RDTSCP, so IA32_TSC_AUX */
     bool                      fTscNative;        /* the client asked for native MSR 0x10: run() emulates it in-kernel */
     bool                      fApicAccel;        /* HV_VM_ACCEL_APIC: emulate APIC MMIO exits in-kernel */

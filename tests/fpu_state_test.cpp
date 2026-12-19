@@ -130,6 +130,13 @@ void testArea()
     mxcsr = 0x1F80 | (1u << 20);                                        /* reserved MXCSR bit */
     memcpy(a + 24, &mxcsr, 4);
     CHECK(!validArea(a, sizeof(a), 7));
+    mxcsr = 0x1F80 | (1u << 6);                                         /* DAZ bit set */
+    memcpy(a + 24, &mxcsr, 4);
+    CHECK(!validArea(a, sizeof(a), 7, 0xFFBFu));                       /* mask disallows DAZ */
+    CHECK(validArea(a, sizeof(a), 7, 0xFFFFu));                        /* but allowed when mask supports it */
+    mxcsr = 0x1F80;
+    memcpy(a + 24, &mxcsr, 4);
+    CHECK(validArea(a, sizeof(a), 7, 0));                              /* zero mask => default 0xFFBF */
 
     /* AVX-512 XSTATE_BV validation, clearXstateBv, trimXstateBv, and all-zero header validity. */
     initArea(a, sizeof(a));
@@ -165,6 +172,41 @@ void testArea()
 }
 
 /* Real instructions: save the registers, wreck them, restore, compare. */
+void testFxSaveInit()
+{
+    alignas(64) uint8_t a[512];
+    memset(a, 0xAA, sizeof(a));
+    initFxSaveArea(a, sizeof(a));
+    uint16_t fcw = 0;
+    uint32_t mxcsr = 0;
+    memcpy(&fcw, a, sizeof(fcw));
+    memcpy(&mxcsr, a + kMxcsrOffset, sizeof(mxcsr));
+    CHECK(fcw == 0x037F);
+    CHECK(mxcsr == kMxcsrDefault);
+    uint8_t zeros[512] = {};
+    CHECK(memcmp(a + 2, zeros, 22) == 0);                              /* FCW..MXCSR gap zeroed */
+    CHECK(memcmp(a + 32, zeros, sizeof(a) - 32) == 0);
+}
+
+void testFxSaveRoundTrip()
+{
+    alignas(16) uint8_t host[512] = {};
+    alignas(16) uint8_t init[512] = {};
+    alignas(16) uint8_t out[512]  = {};
+    fxsave(host);
+    initFxSaveArea(init, sizeof(init));
+    fxrstor(init);                                              /* load initialized legacy image */
+    fxsave(out);
+    CHECK(legacyEqual(init, out));
+    uint16_t fcw = 0;
+    uint32_t mxcsr = 0;
+    memcpy(&fcw, out, sizeof(fcw));
+    memcpy(&mxcsr, out + kMxcsrOffset, sizeof(mxcsr));
+    CHECK(fcw == 0x037F);
+    CHECK(mxcsr == kMxcsrDefault);
+    fxrstor(host);                                              /* restore host FPU state */
+}
+
 void testRoundTrip()
 {
     uint32_t eax, ebx, ecx, edx;
@@ -290,6 +332,8 @@ int main()
     testLegacyEqual();
     testArea();
     testInitAreaBounds();
+    testFxSaveInit();
+    testFxSaveRoundTrip();
     testRoundTrip();
     if (fails) {
         printf("fpu_state_test: %d FAILED\n", fails);
