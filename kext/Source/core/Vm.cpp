@@ -239,6 +239,7 @@ bool com_amdhv_AMDHVVm::init()
     bzero(&fScratchFpu, sizeof(fScratchFpu));
     fGuestXcr0     = amdhv::fpu::XCR0_X87;
     fXcr0Supported = 0;
+    fXcr0Allowed   = 0;
     fFpuSize       = 0;
     __atomic_store_n(&fKick, 0, __ATOMIC_RELAXED);
     fHasTscAux     = false;
@@ -312,12 +313,23 @@ bool com_amdhv_AMDHVVm::setup()
         fHasTscAux = (r[3] >> 27) & 1;           /* RDTSCP */
     }
 
-    /* Extended state areas. The size is what XSAVE needs for the XCR0 this thread has now. */
+    /* Extended state areas. Size for the guest XCR0 subset allowed on this host (including lazy
+     * AVX-512 on Zen 4/5) without inflating for disabled features such as PKRU on Zen 3 or failing
+     * on future CPUs whose full CPUID(0xD,0).ECX exceeds AMDHV_FPU_AREA_MAX. */
     {
         uint32_t r[4];
         amdhv_cpuid(0xD, 0, r);
         fXcr0Supported = ((uint64_t)r[3] << 32) | r[0];
-        fFpuSize       = r[1];
+        fXcr0Allowed   = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, amdhv::fpu::xgetbv0());
+        fFpuSize       = amdhv::fpu::xsaveSizeForMask(r[1], fXcr0Allowed, [](uint32_t subleaf, uint32_t &sz, uint32_t &off) {
+            uint32_t leaf[4];
+            amdhv_cpuid(0xD, subleaf, leaf);
+            if (leaf[2] & 1u)                      /* IA32_XSS supervisor component, not XCR0 */
+                return false;
+            sz  = leaf[0];
+            off = leaf[1];
+            return true;
+        });
         if (fFpuSize < amdhv::fpu::kHeaderEnd || fFpuSize > AMDHV_FPU_AREA_MAX) {
             AMDHV_ERR("VM: XSAVE area of %u bytes is not supported (limit %u)", fFpuSize, AMDHV_FPU_AREA_MAX);
             return false;
@@ -686,7 +698,8 @@ IOReturn com_amdhv_AMDHVVm::setFpu(const AMDHVFpuState *in)
 {
     /* Everything XRSTOR or XSETBV would fault on is refused here: a fault in the kernel is a panic. */
     const uint64_t hostX = amdhv::fpu::xgetbv0();
-    if (in->size != fFpuSize || !amdhv::fpu::validXcr0(in->xcr0, fXcr0Supported) || (in->xcr0 & ~hostX) ||
+    const uint64_t allowedX = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, hostX) & fXcr0Allowed;
+    if (in->size != fFpuSize || !amdhv::fpu::validXcr0(in->xcr0, fXcr0Supported) || (in->xcr0 & ~allowedX) ||
         !amdhv::fpu::validArea(in->area, fFpuSize, in->xcr0 | amdhv::fpu::XCR0_X87 | amdhv::fpu::XCR0_SSE))
         return kIOReturnBadArgument;
     IOLockLock(fLock);

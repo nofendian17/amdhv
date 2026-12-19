@@ -20,6 +20,7 @@
 #include "AMDHV.hpp"
 #include "KernelDecls.hpp"
 #include "Vm.hpp"
+#include "FpuState.hpp"
 #include "VmcsCaps.hpp"
 #include "VmTargetPolicy.hpp"
 #include "TscOffset.hpp"
@@ -162,7 +163,7 @@ com_amdhv_AMDHV *gSvc = nullptr;     /* for the CPU info a vCPU object needs; se
 inline uint32_t roundPage(uint32_t v) { return (v + 0xfffu) & ~0xfffu; }
 
 /**
- * @brief Return the XSAVE area size required by the current XCR0.
+ * @brief Return the maximum XSAVE area size reported by CPUID(0xD,0).ECX.
  *
  * @return The uint32_t result.
  */
@@ -1180,21 +1181,11 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
             uint32_t n = f->size < v->vm->fpStride ? f->size : v->vm->fpStride;
             bcopy(v->vm->kva[0] + kRwFpOff + v->id * v->vm->fpStride, f->area, n);
         }
-        /* The client's XCR0 first: the XSTATE_BV trim below must compare against the value the client is
-         * enabling in this same batch (it can write a wider XCR0 and an image using it together). */
+        /* The client's XCR0 first: trimXstateBv() must compare against the value being enabled in this
+         * batch (both wider FP-image writes and XCR0-only shrinks); clearing disabled XSTATE_BV bits
+         * resets those components to init state if later re-enabled. */
         f->xcr0 = *gprWord(v, R_XCR0);
-        if (flags & 0x80) {
-            /* A client can write XSTATE_BV bits that XCR0 (as it just wrote it) does not enable. XRSTOR with a component that
-             * XCR0 has not enabled faults, so the core refuses such an image; trim those bits. They are components still in
-             * their initial state. */
-            if (f->size >= 520) {
-                uint64_t bv;
-                __builtin_memcpy(&bv, f->area + 512, sizeof(bv));
-                const uint64_t keep = bv & (f->xcr0 | 3);          /* x87 and SSE are always allowed */
-                if (keep != bv)
-                    __builtin_memcpy(f->area + 512, &keep, sizeof(keep));
-            }
-        }
+        amdhv::fpu::trimXstateBv(f->area, f->size, f->xcr0);
         IOReturn fr = cpu->setFpu(f);
         if (fr != kIOReturnSuccess)
             AMDHV_INFO("hv front end: FP state/XCR0 refused by the core (0x%x), xcr0 %#llx", fr, (unsigned long long)f->xcr0);

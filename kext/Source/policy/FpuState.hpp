@@ -1,12 +1,12 @@
 /*
- * FpuState.hpp - extended processor state (x87, SSE, AVX) around VMRUN.
+ * FpuState.hpp - extended processor state (x87, SSE, AVX, AVX-512) around VMRUN.
  *
  * VMRUN saves and restores none of it. If the kernel does not do it, a guest that executes a single SSE
  * instruction silently corrupts the registers of whatever user process called VmRun. The kext therefore does,
  * with interrupts off right around VMRUN:
  *
- *      XSAVE host state -> XSETBV (guest XCR0) -> XRSTOR guest state -> VMRUN
- *      -> XSAVE guest state -> XSETBV (host XCR0) -> XRSTOR host state
+ *      clearXstateBv(host) -> XSAVE host state -> XSETBV (guest XCR0) -> XRSTOR guest state -> VMRUN
+ *      -> XSAVE guest state -> [XRSTOR(zero, guest & ~host)] -> XSETBV (host XCR0) -> XRSTOR host state
  *
  * The validation and layout helpers are pure and tested on the host (tests/fpu_state_test.cpp); the wrappers
  * around XGETBV/XSETBV/XSAVE/XRSTOR are inline assembly that is only executed in the kext.
@@ -36,8 +36,10 @@ enum : uint64_t {
 };
 constexpr uint64_t XCR0_AVX512 = XCR0_OPMASK | XCR0_ZMM_HI256 | XCR0_HI16_ZMM;
 
-static const size_t   kLegacySize = 512;
-static const size_t   kHeaderEnd  = 576;
+static const size_t   kLegacySize     = 512;
+static const size_t   kXstateBvOffset = 512;
+static const size_t   kXcompBvOffset  = 520;
+static const size_t   kHeaderEnd      = 576;
 constexpr uint32_t kMxcsrDefault = 0x1F80;
 constexpr uint32_t kMxcsrOffset  = 24;
 
@@ -56,6 +58,102 @@ static inline bool validXcr0(uint64_t value, uint64_t supported)
     if (k && !(value & XCR0_AVX))
         return false;                              /* ...and need AVX */
     return true;
+}
+
+/**
+ * @brief Return the XCR0 bits a guest may enable on this host thread.
+ *
+ * macOS enables AVX-512 lazily per thread, so a default thread enters with hostX = 0x7 (x87|SSE|AVX)
+ * even on CPUs whose CPUID(0xD,0) supports AVX-512 (e.g. Zen 4/5, supported = 0x2e7). The VMRUN window
+ * saves/restores the host with hostX and runs the guest with guestX while interrupts are off, so
+ * hardware-supported AVX-512 components are safe to allow whenever the host thread already has AVX.
+ * PKRU (bit 9) stays disallowed unless hostX enables it.
+ *
+ * @param supported Hardware-supported XCR0 mask from CPUID(0xD,0) EDX:EAX.
+ * @param hostX     Calling host thread's current XCR0 from XGETBV(0).
+ *
+ * @return Bitmask of XCR0 components the guest may enable.
+ */
+static inline uint64_t guestXcr0Allowed(uint64_t supported, uint64_t hostX)
+{
+    uint64_t allow = hostX;
+    constexpr uint64_t kAvxBase = XCR0_X87 | XCR0_SSE | XCR0_AVX;
+    if ((hostX & kAvxBase) == kAvxBase && (supported & XCR0_AVX512) == XCR0_AVX512)
+        allow |= XCR0_AVX512;
+    return allow & supported;
+}
+
+/**
+ * @brief Compute the standard-format XSAVE area size needed for every component in `mask`.
+ *
+ * Sizing from `mask` (typically `guestXcr0Allowed`) rather than CPUID(0xD,0).ECX avoids inflating
+ * the copy size for disabled features such as PKRU on Zen 3 and prevents failures on future CPUs
+ * whose full ECX exceeds AMDHV_FPU_AREA_MAX even though the allowed subset fits.
+ *
+ * @param minSize   Baseline size (e.g. CPUID(0xD,0).EBX for the current host XCR0).
+ * @param mask      XCR0 component bitmask to cover.
+ * @param queryLeaf Callable `(uint32_t subleaf, uint32_t &compSize, uint32_t &compOffset) -> bool`
+ *                  returning true when `subleaf` is a valid user (XCR0) component.
+ *
+ * @return Required XSAVE area size in bytes (at least `kHeaderEnd`).
+ */
+template <typename QueryLeaf>
+static inline uint32_t xsaveSizeForMask(uint32_t minSize, uint64_t mask, QueryLeaf queryLeaf)
+{
+    uint32_t need = minSize < kHeaderEnd ? static_cast<uint32_t>(kHeaderEnd) : minSize;
+    for (uint32_t bit = 2; bit < 63; bit++) {
+        if (!(mask & (1ull << bit)))
+            continue;
+        uint32_t compSize = 0, compOffset = 0;
+        if (!queryLeaf(bit, compSize, compOffset) || compSize == 0)
+            continue;
+        if (compOffset > UINT32_MAX - compSize)
+            return UINT32_MAX;                     /* fail closed on malformed/overflowing subleaf */
+        const uint32_t end = compOffset + compSize;
+        if (end > need)
+            need = end;
+    }
+    return need;
+}
+
+/**
+ * @brief Clear XSTATE_BV in an XSAVE area header before XSAVE.
+ *
+ * XSAVE performs a read-modify-write on XSTATE_BV: bits outside the instruction mask retain their
+ * previous memory value, and a later XRSTOR faults (#GP) if any XSTATE_BV bit is not set in XCR0.
+ * Zeroing XSTATE_BV before saving host state prevents stale high bits from a wider hostX run
+ * (e.g. 0xe7) from faulting a subsequent narrower hostX run (e.g. 0x7).
+ *
+ * @param area XSAVE area of at least `kHeaderEnd` bytes.
+ */
+static inline void clearXstateBv(void *area)
+{
+    if (!area)
+        return;
+    uint64_t zero = 0;
+    memcpy(static_cast<uint8_t *>(area) + kXstateBvOffset, &zero, sizeof(zero));
+}
+
+/**
+ * @brief Mask out XSTATE_BV bits that `xcr0` (plus x87|SSE) does not enable.
+ *
+ * XRSTOR faults if XSTATE_BV names a component disabled in XCR0. Trimming on both FP-image writes
+ * and XCR0-only shrinks keeps the area valid; clearing disabled XSTATE_BV bits resets those
+ * components to their architectural init state if later re-enabled.
+ *
+ * @param area XSAVE area.
+ * @param size Size of `area` in bytes.
+ * @param xcr0 Guest XCR0 value being applied.
+ */
+static inline void trimXstateBv(uint8_t *area, size_t size, uint64_t xcr0)
+{
+    if (!area || size < kXstateBvOffset + sizeof(uint64_t))
+        return;
+    uint64_t bv;
+    memcpy(&bv, area + kXstateBvOffset, sizeof(bv));
+    const uint64_t keep = bv & (xcr0 | XCR0_X87 | XCR0_SSE);
+    if (keep != bv)
+        memcpy(area + kXstateBvOffset, &keep, sizeof(keep));
 }
 
 /** A fresh state: everything in its init state, MXCSR at its power-on value.
@@ -85,13 +183,13 @@ static inline bool validArea(const uint8_t *area, size_t size, uint64_t xcr0)
     if (size < kHeaderEnd)
         return false;
     uint64_t xstateBv, xcompBv;
-    memcpy(&xstateBv, area + 512, 8);
-    memcpy(&xcompBv, area + 520, 8);
+    memcpy(&xstateBv, area + kXstateBvOffset, sizeof(xstateBv));
+    memcpy(&xcompBv, area + kXcompBvOffset, sizeof(xcompBv));
     if (xstateBv & ~xcr0)
         return false;
     if (xcompBv != 0)
         return false;                              /* we use the standard format only */
-    for (size_t i = 528; i < kHeaderEnd; i++) {
+    for (size_t i = kXcompBvOffset + sizeof(xcompBv); i < kHeaderEnd; i++) {
         if (area[i])
             return false;
     }

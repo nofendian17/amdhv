@@ -29,6 +29,23 @@ namespace {
 const uint64_t kTimesliceNs = 10ull * 1000 * 1000;   /* return to userland at least every ~10 ms */
 const unsigned kExcGeneralProtection = 13;
 
+/* Zeroed 576-byte XSAVE header (XSTATE_BV = 0, XCOMP_BV = 0, MXCSR = 0x1F80) used to architecturally
+ * reset extra guest XCR0 components (e.g. AVX-512 on lazy-AVX-512 macOS threads) before restoring a
+ * narrower host XCR0. With XSTATE_BV = 0 and XCOMP_BV = 0, XRSTOR only reads the header (512..575)
+ * for high components, and setting MXCSR = 0x1F80 keeps it safe even if AVX/SSE were ever masked. */
+struct alignas(64) ZeroXsaveHeader {
+    uint8_t bytes[amdhv::fpu::kHeaderEnd];
+};
+static_assert(alignof(ZeroXsaveHeader) == 64, "XRSTOR requires 64-byte alignment");
+constexpr ZeroXsaveHeader makeZeroXsaveHeader()
+{
+    ZeroXsaveHeader h = {};
+    h.bytes[amdhv::fpu::kMxcsrOffset]     = static_cast<uint8_t>(amdhv::fpu::kMxcsrDefault & 0xFFu);
+    h.bytes[amdhv::fpu::kMxcsrOffset + 1] = static_cast<uint8_t>((amdhv::fpu::kMxcsrDefault >> 8) & 0xFFu);
+    return h;
+}
+constexpr ZeroXsaveHeader kZeroXsave = makeZeroXsaveHeader();
+
 uint64_t gLastVmOnCpu[AMDHV_MAX_CPUS];
 
 void flushPredictorsOnVmSwitch(int cpu, uint64_t vmId)
@@ -326,15 +343,21 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         const uint64_t guestX = fGuestXcr0 | amdhv::fpu::XCR0_X87 | amdhv::fpu::XCR0_SSE;
         const bool wasTs = amdhv::fpu::clearTs();
         const uint64_t hostX = amdhv::fpu::xgetbv0();
-        if (guestX & ~hostX) {
+        const uint64_t allowedX = amdhv::fpu::guestXcr0Allowed(fXcr0Supported, hostX) & fXcr0Allowed;
+        if (guestX & ~allowedX) {
             __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
             amdhv::fpu::restoreTs(wasTs);
             ml_set_interrupts_enabled(ints);
-            AMDHV_ERR("VmRun: guest XCR0 0x%llx needs state this thread has not enabled (0x%llx)",
-                    (unsigned long long)guestX, (unsigned long long)hostX);
+            AMDHV_ERR("VmRun: guest XCR0 0x%llx exceeds allowed mask 0x%llx (host 0x%llx)",
+                    (unsigned long long)guestX, (unsigned long long)allowedX, (unsigned long long)hostX);
             rc = kIOReturnUnsupported;
             break;
         }
+        /* Clear XSTATE_BV before saving host state: XSAVE read-modify-writes XSTATE_BV, so stale high
+         * bits left by a wider hostX run (e.g. 0xe7) would otherwise #GP XRSTOR on a narrower hostX.
+         * Widening XCR0 for guestX runs with IF=0 and relies on XNU -mkernel NMI handlers not using
+         * XSAVE/XRSTOR or context-switching threads. */
+        amdhv::fpu::clearXstateBv(fHostFpu.va);
         amdhv::fpu::xsave(fHostFpu.va, hostX);
         if (guestX != hostX)
             amdhv::fpu::xsetbv0(guestX);
@@ -412,8 +435,13 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         amdhv_write_dr(3, hostDr[3]); amdhv_write_dr(6, hostDr[4]); amdhv_write_dr(7, hostDr[5]);
 
         amdhv::fpu::xsave(fGuestFpu.va, guestX);
-        if (guestX != hostX)
+        if (guestX != hostX) {
+            /* Reset any guest-only components (e.g. AVX-512 when hostX is 0x7) to hardware init state
+             * while XCR0 still enables them so no guest ZMM/opmask state leaks into XNU's lazy path. */
+            if (const uint64_t extra = guestX & ~hostX)
+                amdhv::fpu::xrstor(kZeroXsave.bytes, extra);
             amdhv::fpu::xsetbv0(hostX);
+        }
         amdhv::fpu::xrstor(fHostFpu.va, hostX);
         /*
          * Self-check: the host state must be bit for bit what it was (this code uses no SSE of its own).

@@ -161,7 +161,7 @@ enum {
     AMDHV_MSR_NATIVE_DISABLE = 3
 };
 
-/* Guest extended state. The area is the XSAVE standard format; `size` is the host's XSAVE size for its XCR0. */
+/* Guest extended state. The area is the XSAVE standard format; `size` covers the guest XCR0 states allowed on this host. */
 #define AMDHV_FPU_AREA_MAX 3072
 typedef struct AMDHVFpuState {
     uint64_t xcr0;
