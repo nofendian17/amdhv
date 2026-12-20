@@ -16,15 +16,13 @@ int fails;
 #define CHECK(c)                                                          \
     do {                                                                  \
         if (!(c)) {                                                       \
-            printf("FAIL line %d: %s\n", __LINE__, #c);                   \
+            printf("FAIL line %d: %s\\n", __LINE__, #c);                \
             fails++;                                                      \
         }                                                                 \
     } while (0)
 
 void testFramePointerBuild()
 {
-    /* Both the synthetic code and its target live in this frame: the 32-bit displacement
-     * must be able to span the distance (a global would be too far away under PIE). */
     int target = 7;
     uint8_t code[16] = {0x55, 0x48, 0x89, 0xe5, 0x8b, 0x05, 0, 0, 0, 0, 0x5d, 0xc3, 0, 0, 0, 0};
     int32_t disp = (int32_t)((intptr_t)&target - (intptr_t)(code + 10));
@@ -41,6 +39,29 @@ void testNoFramePointerBuild()
     CHECK(amdhv::hv::decodeSupportPtr(code) == &target);
 }
 
+void testPositiveAndNegativeDisplacements()
+{
+    alignas(4) uint8_t region[64] = {};
+
+    /* Positive disp32 from a no-frame-pointer accessor. */
+    uint8_t *positiveFunction = region + 8;
+    positiveFunction[0] = 0x8b;
+    positiveFunction[1] = 0x05;
+    positiveFunction[6] = 0xc3;
+    int32_t positive = (int32_t)((intptr_t)(region + 40) - (intptr_t)(positiveFunction + 6));
+    memcpy(positiveFunction + 2, &positive, sizeof(positive));
+    CHECK(amdhv::hv::decodeSupportPtr(positiveFunction) == region + 40);
+
+    /* Negative disp32 from a no-frame-pointer accessor. */
+    uint8_t *negativeFunction = region + 24;
+    negativeFunction[0] = 0x8b;
+    negativeFunction[1] = 0x05;
+    negativeFunction[6] = 0xc3;
+    int32_t negative = (int32_t)((intptr_t)(region + 4) - (intptr_t)(negativeFunction + 6));
+    memcpy(negativeFunction + 2, &negative, sizeof(negative));
+    CHECK(amdhv::hv::decodeSupportPtr(negativeFunction) == region + 4);
+}
+
 void testRejectsUnknownCode()
 {
     uint8_t other[16] = {0x55, 0x48, 0x89, 0xe5, 0x8b, 0x0d, 0, 0, 0, 0, 0x5d, 0xc3, 0, 0, 0, 0};
@@ -50,6 +71,7 @@ void testRejectsUnknownCode()
     CHECK(amdhv::hv::decodeSupportPtr(other) == nullptr);   /* no ret where expected */
     uint8_t plain[16] = {0x8b, 0x05, 0, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     CHECK(amdhv::hv::decodeSupportPtr(plain) == nullptr);
+    CHECK(amdhv::hv::decodeSupportPtr(nullptr) == nullptr);
 }
 
 } // namespace
@@ -58,11 +80,12 @@ int main()
 {
     testFramePointerBuild();
     testNoFramePointerBuild();
+    testPositiveAndNegativeDisplacements();
     testRejectsUnknownCode();
     if (fails) {
-        printf("hv_support_decode_test: %d failure(s)\n", fails);
+        printf("hv_support_decode_test: %d failure(s)\\n", fails);
         return 1;
     }
-    printf("hv_support_decode_test: OK\n");
+    printf("hv_support_decode_test: OK\\n");
     return 0;
 }
