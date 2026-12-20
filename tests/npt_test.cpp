@@ -594,7 +594,7 @@ void test5LevelGuestWidth()
         CHECK(t.map(limit - 0x1000, 0x1000, PERM_R | PERM_W, OWN1) == OK);
         CHECK(t.map(limit, 0x2000, PERM_R, OWN2) == BAD_ARG);
         CHECK(!t.isMapped(limit));
-        CHECK(t.unmap(limit - 0x1000, nullptr, nullptr) == OK);
+        CHECK(t.unmap(limit - 0x1000) == OWN1);
         t.shutdown(nullptr, nullptr);
     }
     CHECK(f.pagesLive == 0 && f.memLive == 0);
