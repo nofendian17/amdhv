@@ -13,6 +13,8 @@ All commands are shown relative to the repo root. Build output lives in `build/`
   evidence and the open-work register.
 - [XNU_COMPATIBILITY_MATRIX.md](XNU_COMPATIBILITY_MATRIX.md) — exact macOS/XNU identity capture,
   source-review evidence and per-build approval criteria.
+- [PROVIDER_LIFECYCLE_AUDIT.md](PROVIDER_LIFECYCLE_AUDIT.md) — trap/callback takeover, dispatch,
+  unregister and teardown race findings.
 
 ## Run a VM client
 
