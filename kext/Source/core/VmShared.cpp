@@ -225,10 +225,17 @@ void com_amdhv_AMDHVVmShared::free()
     OSObject::free();
 }
 
+static inline unsigned hostNptLevels()
+{
+    uint64_t cr4 = 0;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    return (cr4 & (1ull << 12)) ? 5u : 4u; /* CR4.LA57 */
+}
+
 bool com_amdhv_AMDHVVmShared::setup(task_t owner)
 {
     fOwner = owner;
-    if (!fNpt.init(kNptAllocator))
+    if (!fNpt.init(kNptAllocator, hostNptLevels()))
         return false;
     /* xnu owns the notifier entries and the send rights; the VM only owns the group. */
     return hv_io_notifier_grp_alloc(&fIon) == KERN_SUCCESS;
@@ -589,7 +596,7 @@ IOReturn com_amdhv_AMDHVVmShared::spaceCreate(uint32_t *id)
     IOReturn rc = kIOReturnSuccess;
     if (!fSpaceIds.create(&sid, &slot)) {
         rc = kIOReturnNoResources;      /* 64 spaces are already alive */
-    } else if (!fSpaces[slot].init(kNptAllocator)) {
+    } else if (!fSpaces[slot].init(kNptAllocator, fNpt.levels())) {
         fSpaceIds.release(sid);
         rc = kIOReturnNoMemory;
     } else {
@@ -726,9 +733,10 @@ IOReturn com_amdhv_AMDHVVmShared::map(task_t task, uint32_t space, uint64_t uva,
     if (task != fOwner)
         return kIOReturnNotPermitted;
     uint32_t perm = flags;
+    const uint64_t limit = fNpt.gpaLimit();
     if (!amdhv::npt::normalizePerm(&perm) || size == 0 ||
-        ((uva | gpa | size) & 0xFFF) || gpa >= amdhv::npt::kGpaLimit ||
-        size > amdhv::npt::kGpaLimit - gpa || uva + size < uva)
+        ((uva | gpa | size) & 0xFFF) || gpa >= limit ||
+        size > limit - gpa || uva + size < uva)
         return kIOReturnBadArgument;
 
     /* Lazy registration only: no descriptor is prepared and no NPT entry is installed here;
@@ -756,8 +764,9 @@ IOReturn com_amdhv_AMDHVVmShared::map(task_t task, uint32_t space, uint64_t uva,
 
 IOReturn com_amdhv_AMDHVVmShared::unmap(uint32_t space, uint64_t gpa, uint64_t size)
 {
-    if (size == 0 || gpa >= amdhv::npt::kGpaLimit ||
-        size > amdhv::npt::kGpaLimit - gpa)
+    const uint64_t limit = fNpt.gpaLimit();
+    if (size == 0 || gpa >= limit ||
+        size > limit - gpa)
         return kIOReturnBadArgument;
 
     /*
@@ -798,8 +807,9 @@ IOReturn com_amdhv_AMDHVVmShared::unmap(uint32_t space, uint64_t gpa, uint64_t s
 IOReturn com_amdhv_AMDHVVmShared::protect(uint32_t space, uint64_t gpa, uint64_t size, uint32_t flags)
 {
     uint32_t perm = flags;
+    const uint64_t limit = fNpt.gpaLimit();
     if (!amdhv::npt::normalizePerm(&perm) || size == 0 || ((gpa | size) & 0xFFF) ||
-        gpa >= amdhv::npt::kGpaLimit || size > amdhv::npt::kGpaLimit - gpa)
+        gpa >= limit || size > limit - gpa)
         return kIOReturnBadArgument;
 
     kickAll();
