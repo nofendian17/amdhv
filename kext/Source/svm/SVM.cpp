@@ -18,6 +18,7 @@ struct CpuProbe {
     uint32_t svmRevision;
     uint32_t numAsids;
     uint32_t features;
+    uint32_t guestPhysBits;
     uint32_t svmDisabled;
     uint32_t svmLocked;
     uint32_t eferSvme;
@@ -111,6 +112,15 @@ void probeThisCpu(int cpu)
 
     amdhv_cpuid(0x80000000u, 0, r);
     uint32_t maxExt = r[0];
+
+    if (maxExt >= 0x80000008u) {
+        amdhv_cpuid(0x80000008u, 0, r);
+        const uint32_t physBits = r[0] & 0xFFu;
+        const uint32_t guestBits = (r[0] >> 16) & 0xFFu;
+        p.guestPhysBits = guestBits ? guestBits : physBits;
+        if (p.guestPhysBits < 12 || p.guestPhysBits >= 64)
+            p.guestPhysBits = 0;
+    }
 
     if (maxExt >= 0x80000001u) {
         amdhv_cpuid(0x80000001u, 0, r);
@@ -755,6 +765,28 @@ uint32_t cpuCount()
 uint32_t usableCpuCount()
 {
     return usableCount();
+}
+
+/*
+ * Return the smallest nested-paging guest-physical width across all CPUs that
+ * can execute a guest. Zero means at least one usable CPU did not report a
+ * valid width; callers must fail closed rather than assume 48/57 bits.
+ */
+uint32_t guestPhysAddrBits()
+{
+    uint32_t minBits = 0xFFFFFFFFu;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < gNCpus; i++) {
+        const CpuProbe &p = gProbe[i];
+        if (!cpuUsable(p))
+            continue;
+        if (!p.guestPhysBits)
+            return 0;
+        if (p.guestPhysBits < minBits)
+            minBits = p.guestPhysBits;
+        count++;
+    }
+    return count ? minBits : 0;
 }
 
 /**
