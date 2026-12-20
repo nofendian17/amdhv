@@ -47,6 +47,7 @@ volatile SInt32           gMaxIndex;  /* highest cpu_number() seen */
 volatile bool             gReadMsrs = true;   /* set before the probe rendezvous */
 volatile bool             gSuspended;
 volatile bool             gStopping;           /* disableAll() rendezvous: no new guest entries */
+char                      gResumeEnableToken;  /* explicit enableAction() permission during resume */
 uint64_t                  gSleepEpoch;          /* bumped on suspend/resume: see SleepPolicy.hpp */
 uint64_t                  gTscBeforeSleep;
 volatile bool             gWakeTscPending;
@@ -520,7 +521,7 @@ static uint32_t reenableAfterSuspend(const char *why)
     AMDHV_SYNC("%s: turning SVM back on", why);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
-    mp_rendezvous_no_intrs(enableAction, (void *)1);
+    mp_rendezvous_no_intrs(enableAction, &gResumeEnableToken);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     /* Clear "suspended" even when the re-enable was partial: rescan() can finish it, and
