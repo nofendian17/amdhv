@@ -2381,6 +2381,21 @@ void start(com_amdhv_AMDHV *service)
         AMDHV_WARN("could not read kern.osversion (sysctl result %d)", osBuildResult);
     }
 
+    /*
+     * kern.version normally carries the Darwin/XNU source version in its
+     * kernel build string. Keep it as diagnostic evidence, not as an ABI
+     * compatibility decision: downstream Apple builds can differ from tags.
+     */
+    char kernelVersion[512] = {};
+    size_t kernelVersionLength = sizeof(kernelVersion);
+    const int kernelVersionResult = sysctlbyname("kern.version", kernelVersion, &kernelVersionLength, nullptr, 0);
+    if (kernelVersionResult == 0 && kernelVersionLength > 0) {
+        kernelVersion[sizeof(kernelVersion) - 1] = '\\0';
+        AMDHV_INFO("kernel version: %s", kernelVersion);
+    } else {
+        AMDHV_WARN("could not read kern.version (sysctl result %d)", kernelVersionResult);
+    }
+
     gSvc = service;
     if (!gTargetLock)
         gTargetLock = IOLockAlloc();
