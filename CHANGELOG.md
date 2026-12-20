@@ -5,6 +5,41 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.7.3] — 2026-12-20
+
+### Fixed
+
+- **SVM lifecycle race hardening:** serialized CPU lifecycle transitions with the rescan/lifecycle
+  lock, guarded enable paths against suspend/stop, published suspend state during in-flight enable,
+  used an explicit resume enable token, and preserved `gWantEnabled` when suspend preempts an
+  in-flight `enableAll()` so `resume()`/`cancelSuspend()` can restore SVM.
+- **Conservative VM capability contract across usable CPUs:** intersected common SVM features, exposed
+  the minimum common ASID capacity, and tracked the minimum guest-physical address width across CPUs
+  allowed to execute guests. Late CPUs below the published contract are rejected from the usable SVM
+  set instead of weakening VM assumptions.
+- **NPT guest-physical width bounds:** applied CPUID `8000_0008` guest-physical width (with AMD
+  fallback semantics) to NPT/GPA limits, failed closed on invalid/unknown widths, and validated
+  5-level guest GPA width handling.
+- **`hv_support` accessor decode hardening:** made RIP-relative decode arithmetic overflow-safe,
+  rejected null/unaligned/unknown decode targets, and validated decoded pointers against an explicit
+  XNU kernel/kext virtual-address range before use.
+- **Provider lifecycle safety:** documented XNU hv_support provider ABI/lifecycle limits and refused
+  unsafe runtime unregister/stop while the provider is registered (XNU provides no provider-dispatch
+  quiescence barrier).
+
+### Added
+
+- Kernel identity diagnostics before HV provider takeover (`kern.osversion` and `kern.version`
+  logging).
+- Evidence-based XNU compatibility matrix and provider lifecycle audit docs.
+- Developer-facing Zen CPU support map (`docs/CPU_SUPPORT.md`) referencing InstLatx64 AuthenticAMD
+  CPUID tables.
+
+### Tests
+
+- Added signed/unaligned/range coverage for `hv_support_decode_test`.
+- Added NPT GPA width/5-level width coverage in `npt_test`.
+
 ## [0.7.2] — 2026-12-20
 ### Fixed
 - **Pre-XSAVE SVM CPU compatibility:** the FPU state path now gates XSAVE/XRSTOR/XGETBV/XSETBV on
