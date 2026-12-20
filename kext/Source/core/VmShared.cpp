@@ -232,10 +232,24 @@ static inline unsigned hostNptLevels()
     return (cr4 & (1ull << 12)) ? 5u : 4u; /* CR4.LA57 */
 }
 
+static inline unsigned hostGuestPhysBits()
+{
+    uint32_t r[4];
+    amdhv_cpuid(0x80000000u, 0, r);
+    if (r[0] < 0x80000008u)
+        return 0;                     /* preserve the legacy level-based fallback */
+    amdhv_cpuid(0x80000008u, 0, r);
+    const unsigned physBits = r[0] & 0xFFu;
+    const unsigned guestBits = (r[0] >> 16) & 0xFFu;
+    return guestBits ? guestBits : physBits;
+}
+
 bool com_amdhv_AMDHVVmShared::setup(task_t owner)
 {
     fOwner = owner;
-    if (!fNpt.init(kNptAllocator, hostNptLevels()))
+    const unsigned levels = hostNptLevels();
+    const unsigned guestPhysBits = hostGuestPhysBits();
+    if (!fNpt.init(kNptAllocator, levels, guestPhysBits))
         return false;
     /* xnu owns the notifier entries and the send rights; the VM only owns the group. */
     return hv_io_notifier_grp_alloc(&fIon) == KERN_SUCCESS;
@@ -596,7 +610,7 @@ IOReturn com_amdhv_AMDHVVmShared::spaceCreate(uint32_t *id)
     IOReturn rc = kIOReturnSuccess;
     if (!fSpaceIds.create(&sid, &slot)) {
         rc = kIOReturnNoResources;      /* 64 spaces are already alive */
-    } else if (!fSpaces[slot].init(kNptAllocator, fNpt.levels())) {
+    } else if (!fSpaces[slot].init(kNptAllocator, fNpt.levels(), fNpt.gpaBits())) {
         fSpaceIds.release(sid);
         rc = kIOReturnNoMemory;
     } else {
