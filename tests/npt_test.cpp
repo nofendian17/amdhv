@@ -582,6 +582,24 @@ void test5LevelAllocationFailure()
     }
 }
 
+void test5LevelGuestWidth()
+{
+    Fake f;
+    {
+        Table t;
+        CHECK(t.init(allocatorFor(&f), 5, 52));
+        CHECK(t.levels() == 5);
+        CHECK(t.gpaLimit() == (1ull << 52));
+        const uint64_t limit = t.gpaLimit();
+        CHECK(t.map(limit - 0x1000, 0x1000, PERM_R | PERM_W, OWN1) == OK);
+        CHECK(t.map(limit, 0x2000, PERM_R, OWN2) == BAD_ARG);
+        CHECK(!t.isMapped(limit));
+        CHECK(t.unmap(limit - 0x1000, nullptr, nullptr) == OK);
+        t.shutdown(nullptr, nullptr);
+    }
+    CHECK(f.pagesLive == 0 && f.memLive == 0);
+}
+
 void test5Level()
 {
     Fake f;
@@ -713,6 +731,7 @@ int main()
     testMapRangeFailureAccounting();
     testDefensivePaths();
     test5Level();
+    test5LevelGuestWidth();
     test5LevelAllocationFailure();
     if (fails) {
         printf("npt_test: %d FAILED\n", fails);
