@@ -384,6 +384,14 @@ void probe(AMDHVInfo *out, bool readMsrs)
 uint32_t enableAll()
 {
     AMDHV_STAT_INC(enableCalls);
+    if (!gRescanLock)
+        return 0;
+    IOLockLock(gRescanLock);
+    if (__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gRescanLock);
+        return (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    }
 
     const uint32_t before = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     if (before && before == usableCount())
@@ -394,6 +402,7 @@ uint32_t enableAll()
             AMDHV_ERR("enableAll: giving up, SVM stays off");
             AMDHV_STAT_INC(enableFailures);
             freeHostSave();
+            IOLockUnlock(gRescanLock);
             return 0;
         }
     }
@@ -412,6 +421,7 @@ uint32_t enableAll()
         AMDHV_INFO("SVM enabled on %u CPUs", active);
     }
     gWantEnabled = active > 0;
+    IOLockUnlock(gRescanLock);
     return active;
 }
 
@@ -426,6 +436,9 @@ void disableAll()
      * otherwise re-enable SVME in ensureThisCpu() after disableAction ran, then take #VMEXIT
      * into a host save page that freeHostSave() is about to release. */
     __atomic_store_n(&gStopping, true, __ATOMIC_SEQ_CST);
+    if (!gRescanLock)
+        return;
+    IOLockLock(gRescanLock);
 
     if (__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
         AMDHV_SYNC("disabling SVM on all CPUs");
@@ -437,6 +450,7 @@ void disableAll()
     __atomic_store_n(&gSuspended, false, __ATOMIC_RELEASE);
     freeHostSave();
     __atomic_store_n(&gStopping, false, __ATOMIC_RELEASE);
+    IOLockUnlock(gRescanLock);
 }
 
 /**
@@ -486,13 +500,19 @@ void suspend()
      * ensureThisCpu() must see the suspend and leave EFER.SVME alone. */
     noteSuspend();
 
-    if (!__atomic_load_n(&gActive, __ATOMIC_ACQUIRE))
+    if (!gRescanLock)
         return;
+    IOLockLock(gRescanLock);
+    if (!__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gRescanLock);
+        return;
+    }
 
     AMDHV_SYNC("sleep: turning SVM off, host save areas are kept");
     mp_rendezvous_no_intrs(disableAction, nullptr);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
+    IOLockUnlock(gRescanLock);
 }
 
 /**
@@ -509,12 +529,18 @@ void suspend()
 static uint32_t reenableAfterSuspend(const char *why)
 {
     recordWakeTsc();
-    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
+    if (!gRescanLock)
         return 0;
+    IOLockLock(gRescanLock);
+    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gRescanLock);
+        return 0;
+    }
     if (!gWantEnabled) {
         /* Defensive: a suspended flag with SVM never enabled (or already stopped) must not turn
          * SVM on at wake. */
         amdhv::svm::endResume(gSuspended, gSleepEpoch);
+        IOLockUnlock(gRescanLock);
         return 0;
     }
 
@@ -532,6 +558,7 @@ static uint32_t reenableAfterSuspend(const char *why)
         AMDHV_ERR("%s: only %u of %u CPUs re-enabled", why, active, usableCount());
     else
         AMDHV_INFO("%s: SVM re-enabled on %u CPUs", why, active);
+    IOLockUnlock(gRescanLock);
     return active;
 }
 
