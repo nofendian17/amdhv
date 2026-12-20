@@ -2375,7 +2375,7 @@ void start(com_amdhv_AMDHV *service)
     size_t osBuildLength = sizeof(osBuild);
     const int osBuildResult = sysctlbyname("kern.osversion", osBuild, &osBuildLength, nullptr, 0);
     if (osBuildResult == 0 && osBuildLength > 0) {
-        osBuild[sizeof(osBuild) - 1] = '\\0';
+        osBuild[sizeof(osBuild) - 1] = '\0';
         AMDHV_INFO("kernel build: kern.osversion=%s", osBuild);
     } else {
         AMDHV_WARN("could not read kern.osversion (sysctl result %d)", osBuildResult);
