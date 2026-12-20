@@ -185,7 +185,9 @@ are less tested than a single one.
 - Verified on this rewrite: **Zen 2** (Matisse, Ryzen 5 3600) with macOS Sequoia — `hvf-smoke`,
   `amd-info`, VZ/Docker (Kiri, Docker Desktop), VirtualBox and the Android emulator all work. The
   ported core was additionally tested on a Ryzen 7 5800H by the original RyzenHV project. Re-test
-  on yours with `hvf-smoke` and `./build/hvf-probe`. Also verified on **macOS 26.7.3 (Tahoe, SDK
+  on yours with `hvf-smoke` and `./build/hvf-probe`. See [docs/CPU_SUPPORT.md](docs/CPU_SUPPORT.md)
+  for the Zen 1–5 family coverage map (capability-based, not a model allowlist) and the InstLatx64
+  CPUID reference. Also verified on **macOS 26.7.3 (Tahoe, SDK
   26.5)** with 0.6.0 loaded (2026-12-06): `make test` 23/23, `hvf-smoke` PASS, `amd-info
   selftest` 12/12, and a live guest across a real S3 cycle; the x86
   Hypervisor.framework surface is unchanged from the 15.x SDK. Re-validated again with **v0.7.0**

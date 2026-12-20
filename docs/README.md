@@ -8,6 +8,8 @@ All commands are shown relative to the repo root. Build output lives in `build/`
 ## New to the project
 
 - [Root README](../README.md) — overview, requirements, build, install, boot-args, limits.
+- [CPU_SUPPORT.md](CPU_SUPPORT.md) — Zen family coverage (capability-based) mapped to the
+  InstLatx64 AuthenticAMD CPUID reference.
 - [INSTALL_TO_EFI.md](INSTALL_TO_EFI.md) — manual OpenCore install, verification and rollback.
 - [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — what the kext implements today, with
   evidence and the open-work register.
