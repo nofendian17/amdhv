@@ -6,6 +6,7 @@
 #include <sys/systm.h>
 #include <string.h>
 #include <mach/kern_return.h>
+#include <mach/i386/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <libkern/OSAtomic.h>
 
@@ -2292,8 +2293,20 @@ bool locateHvSupport(volatile int **out)
     bool codeOk = addressFromCode(&fromCode);
     AMDHV_INFO("hv front end: hv_support_available from hv_get_support's code %#llx (%s)", (unsigned long long)(uintptr_t)fromCode,
              codeOk ? "decoded" : "code not as expected");
-    if (!codeOk || ((uintptr_t)fromCode & 3))
+    if (!codeOk || ((uintptr_t)fromCode & (alignof(int) - 1)) != 0) {
+        AMDHV_WARN("hv front end: decoded hv_support_available address is not int-aligned");
         return false;
+    }
+    /*
+     * A malformed RIP displacement must not be allowed to turn into a user
+     * address or a non-canonical pointer before the first kernel dereference.
+     * VM_KERNEL_ADDRESS includes the kernel and kext address ranges for x86_64.
+     * This is a range check, not a proof that the page is mapped or writable.
+     */
+    if (!VM_KERNEL_ADDRESS((vm_address_t)(uintptr_t)fromCode)) {
+        AMDHV_WARN("hv front end: decoded hv_support_available address is outside the kernel address range");
+        return false;
+    }
     *out = fromCode;
     return true;
 }
