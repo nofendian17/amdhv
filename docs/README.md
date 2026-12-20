@@ -11,6 +11,8 @@ All commands are shown relative to the repo root. Build output lives in `build/`
 - [INSTALL_TO_EFI.md](INSTALL_TO_EFI.md) — manual OpenCore install, verification and rollback.
 - [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — what the kext implements today, with
   evidence and the open-work register.
+- [XNU_COMPATIBILITY_MATRIX.md](XNU_COMPATIBILITY_MATRIX.md) — exact macOS/XNU identity capture,
+  source-review evidence and per-build approval criteria.
 
 ## Run a VM client
 
