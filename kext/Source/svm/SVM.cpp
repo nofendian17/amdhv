@@ -165,8 +165,24 @@ void rescanProbeAction(void *)
 /**
  * @brief Enable a CPU feature during the rescan.
  */
-void enableAction(void *)
+void enableAction(void *arg)
 {
+    /*
+     * A rescan can overlap the sleep/stop transition at the lifecycle level. Check the
+     * state on the target CPU immediately before touching EFER/VM_HSAVE_PA:
+     *   - normal enableAll()/rescan() must not undo suspend() or disableAll();
+     *   - resume/cancelSuspend() explicitly pass a non-null argument because SVM
+     *     must be re-enabled while gSuspended is still set.
+     *
+     * The rendezvous which tears SVM down runs on every CPU after publishing the
+     * state flag, so a callback which started before that publication is followed
+     * by the teardown callback; callbacks which run afterwards are rejected here.
+     */
+    const bool resumePath = arg != nullptr;
+    if (__atomic_load_n(&gStopping, __ATOMIC_ACQUIRE) ||
+        (!resumePath && __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE)))
+        return;
+
     int cpu = cpu_number();
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
@@ -504,7 +520,7 @@ static uint32_t reenableAfterSuspend(const char *why)
     AMDHV_SYNC("%s: turning SVM back on", why);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
-    mp_rendezvous_no_intrs(enableAction, nullptr);
+    mp_rendezvous_no_intrs(enableAction, (void *)1);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     /* Clear "suspended" even when the re-enable was partial: rescan() can finish it, and
