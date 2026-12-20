@@ -460,10 +460,9 @@ void disableAll()
  */
 void noteSuspend()
 {
-    /* Probe-only and stopped kexts have nothing to tear down. Without this guard a suspend would
-     * set the flag and resume() would enable SVM on a machine that never asked for it. */
-    if (!gWantEnabled && __atomic_load_n(&gActive, __ATOMIC_ACQUIRE) == 0)
-        return;
+    /* Mark suspend even while enableAll() is in flight. The lifecycle lock serialises
+     * the actual teardown; reenableAfterSuspend() checks gWantEnabled before enabling,
+     * so probe-only instances remain a no-op on resume. */
     amdhv::svm::beginSuspend(gSuspended, gSleepEpoch);
     gTscBeforeSleep = readTsc();
     __atomic_store_n(&gWakeTscPending, true, __ATOMIC_RELEASE);
