@@ -352,8 +352,33 @@ void probe(AMDHVInfo *out, bool readMsrs)
     out->abiVersion = AMDHV_ABI_VERSION;
     out->nCpus      = gNCpus;
 
-    /* CPU 0 is the reference; the per-CPU usable count catches asymmetric setups. */
-    const CpuProbe &p = gProbe[0];
+    /*
+     * VM creation and VMRUN may execute on any CPU in the usable set. CPU 0 is
+     * therefore not a safe source for SVM capabilities on systems where the
+     * online CPUs do not expose an identical CPUID feature set. Advertise only
+     * capabilities common to every CPU that can run SVM, and the smallest ASID
+     * namespace available on that set.
+     *
+     * Keep the first usable CPU as the descriptive CPU identity. If no CPU is
+     * usable, retain CPU 0's diagnostic fields so GetInfo still explains why.
+     */
+    const CpuProbe *reference = &gProbe[0];
+    uint32_t commonFeatures = 0xFFFFFFFFu;
+    uint32_t minAsids = 0xFFFFFFFFu;
+    uint32_t usable = 0;
+    for (uint32_t i = 0; i < gNCpus; i++) {
+        const CpuProbe &c = gProbe[i];
+        if (!cpuUsable(c))
+            continue;
+        if (!usable)
+            reference = &c;
+        commonFeatures &= c.features;
+        if (c.numAsids < minAsids)
+            minAsids = c.numAsids;
+        usable++;
+    }
+
+    const CpuProbe &p = *reference;
     out->vendorIsAmd       = p.vendorAmd;
     out->cpuFamily         = p.family;
     out->cpuModel          = p.model;
@@ -362,10 +387,12 @@ void probe(AMDHVInfo *out, bool readMsrs)
     out->svmDisabledByBios = p.svmDisabled;
     out->svmLocked         = p.svmLocked;
     out->svmRevision       = p.svmRevision;
-    out->numAsids          = p.numAsids;
-    out->svmFeatures       = p.features;
-    out->nCpusSvmUsable    = usableCount();
+    out->numAsids          = usable ? minAsids : p.numAsids;
+    out->svmFeatures       = usable ? commonFeatures : p.features;
+    out->nCpusSvmUsable    = usable;
     out->nCpusSvmActive    = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    AMDHV_INFO("SVM capability intersection: %u usable CPUs, common features=0x%x, minimum ASIDs=%u",
+               usable, out->svmFeatures, out->numAsids);
 
     for (uint32_t i = 0; i < gNCpus; i++) {
         const CpuProbe &c = gProbe[i];
