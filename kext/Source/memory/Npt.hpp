@@ -60,9 +60,11 @@ static inline uint64_t gpaLimitForLevels(unsigned levels)
  */
 static inline uint64_t gpaLimitForLevels(unsigned levels, unsigned guestPhysBits)
 {
+    if (guestPhysBits < 12 || guestPhysBits >= 64)
+        return 0;
     const unsigned walkBits = levels >= 5 ? 57u : 48u;
     const unsigned bits = guestPhysBits < walkBits ? guestPhysBits : walkBits;
-    return (bits >= 12 && bits < 64) ? (1ull << bits) : 0;
+    return 1ull << bits;
 }
 const uint64_t kGpaLimit = gpaLimitForLevels(4);   /* legacy default (4-level) */
 
