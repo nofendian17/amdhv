@@ -2442,9 +2442,20 @@ void start(com_amdhv_AMDHV *service)
  */
 bool stop()
 {
+    /*
+     * A registered provider cannot be safely detached: XNU release operations
+     * do not wait for trap/callback dispatch already in flight. In particular,
+     * do not clear kern.hv_support or free gTargetLock while XNU may still call
+     * this provider. This is a conservative refusal, not proof that IOKit's
+     * service/module lifetime is pinned; the caller must not interpret it as
+     * making KEXT unload safe.
+     */
+    if (registered()) {
+        AMDHV_WARN("hv front end: stop refused while provider is registered; provider state must remain resident");
+        return false;
+    }
     setSysctl(false);
     const bool ok = setMode(0);
-    /* setMode(0) refuses to unregister while live VMs exist; their traps still need the lock. */
     if (ok && gTargetLock) {
         IOLockFree(gTargetLock);
         gTargetLock = nullptr;
