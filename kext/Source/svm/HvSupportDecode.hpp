@@ -17,6 +17,19 @@
 namespace amdhv {
 namespace hv {
 
+/*
+ * x86_64 XNU virtual-address bounds from osfmk/mach/i386/vm_param.h:
+ * VM_MIN_KERNEL_ADDRESS = 0xffffff8000000000,
+ * VM_MIN_KERNEL_AND_KEXT_ADDRESS = VM_MIN_KERNEL_ADDRESS - 0x80000000,
+ * VM_MAX_KERNEL_ADDRESS = 0xffffffffffffefff.
+ */
+inline bool isXnuKernelOrKextAddress(uintptr_t address)
+{
+    constexpr uintptr_t kMinKernelAndKextAddress = 0xFFFFFF7F80000000ULL;
+    constexpr uintptr_t kMaxKernelAddress = 0xFFFFFFFFFFFFEFFFULL;
+    return address >= kMinKernelAndKextAddress && address <= kMaxKernelAddress;
+}
+
 /**
  * @brief Locate the kern.hv_support variable in hv_get_support machine code.
  *
