@@ -483,13 +483,20 @@ uint32_t enableAll()
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     AMDHV_STAT_ADD(enableCpusOk, active - before);   /* CPUs added by this call, not a recount */
+    const bool suspended = __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE);
     if (active != usableCount()) {
         AMDHV_ERR("enableAll: only %u of %u CPUs took the enable path", active, usableCount());
         AMDHV_STAT_INC(enableFailures);
     } else {
         AMDHV_INFO("SVM enabled on %u CPUs", active);
     }
-    gWantEnabled = active > 0;
+    /*
+     * noteSuspend() can publish gSuspended without gRescanLock while we hold
+     * the lock; enableAction() will then refuse to touch EFER/HSAVE for this
+     * non-resume rendezvous. Preserve the caller's intent in that case so
+     * resume/cancelSuspend() can re-enable SVM instead of leaving it off.
+     */
+    gWantEnabled = (active > 0) || suspended;
     IOLockUnlock(gRescanLock);
     return active;
 }
@@ -810,19 +817,7 @@ uint32_t commonAsidCount()
  */
 uint32_t guestPhysAddrBits()
 {
-    uint32_t minBits = 0xFFFFFFFFu;
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < gNCpus; i++) {
-        const CpuProbe &p = gProbe[i];
-        if (!cpuUsable(p))
-            continue;
-        if (!p.guestPhysBits)
-            return 0;
-        if (p.guestPhysBits < minBits)
-            minBits = p.guestPhysBits;
-        count++;
-    }
-    return count ? minBits : 0;
+    return gCapabilitiesReady ? gMinimumGuestPhysBits : 0;
 }
 
 /**
