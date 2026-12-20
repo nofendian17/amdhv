@@ -161,9 +161,11 @@ IOReturn com_amdhv_AMDHV::sleepWakeHandler(void *target, void *, UInt32 messageT
 void com_amdhv_AMDHV::getInfo(AMDHVInfo *out)
 {
     /* The CPUs are counted at start-up, and on some systems (macOS 26) only one is online then: keep the numbers live. */
-    fInfo.nCpus           = amdhv::svm::cpuCount();
-    fInfo.nCpusSvmUsable  = amdhv::svm::usableCpuCount();
-    fInfo.nCpusSvmActive  = amdhv::svm::activeCpuCount();
+    uint32_t cpus = 0, usable = 0, active = 0;
+    amdhv::svm::snapshotCounts(&cpus, &usable, &active);
+    fInfo.nCpus           = cpus;
+    fInfo.nCpusSvmUsable  = usable;
+    fInfo.nCpusSvmActive  = active;
     *out = fInfo;
 }
 

@@ -5,6 +5,19 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [Unreleased]
+### Fixed
+- **Late-online CPUs without manual rescan:** register an XNU `CPU_ACTIVE` callback during
+  `probe()`. Each CPU that comes online after kext start is probed through a targeted
+  `mp_cpus_call`, gets its host save area, and has `EFER.SVME`/`VM_HSAVE_PA` enabled
+  automatically when SVM was enabled at boot. `hv_vcpu_create` no longer runs a full
+  rendezvous, and `rescan()` remains only as an explicit fallback/repair command.
+  The callback is registered for the boot because XNU's `cpu_event_unregister_callback()`
+  is unimplemented and panics; the kext retains itself with `OSKextRetainKextWithLoadTag()`
+  before registering so its code cannot be unloaded while the callback is live (unload is
+  refused until reboot; if retention fails the callback is not registered and the rescan
+  fallback remains). `late_cpu_policy_test` covers the suspend/teardown gates.
+
 ## [0.7.2] — 2026-12-20
 ### Fixed
 - **Pre-XSAVE SVM CPU compatibility:** the FPU state path now gates XSAVE/XRSTOR/XGETBV/XSETBV on

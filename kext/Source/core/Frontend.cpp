@@ -628,7 +628,6 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
     }
     amdhv::apic::reset(v->lapic);
     {
-        amdhv::svm::rescan();       /* CPUs that came online after the kext started */
         AMDHVInfo info;
         gSvc->getInfo(&info);
         IOReturn err = kIOReturnSuccess;

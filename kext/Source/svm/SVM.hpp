@@ -11,6 +11,8 @@ namespace svm {
 
 /*
  * Reads CPUID, VM_CR and EFER on every logical CPU and fills `out`. Read-only.
+ * Also registers the CPU_ACTIVE callback so CPUs that online after start are
+ * probed and (once enableAll() has run) enabled automatically.
  * The readMsrs=false variant skips the MSR reads (the BIOS-disabled/locked flags
  * then read as 0); it only exists to bisect a boot crash by passing false from a
  * modified caller.
@@ -104,16 +106,22 @@ int ensureThisCpu();      /* also -2: this CPU was not known when SVM was enable
 uint32_t healedCount();
 
 /*
- * The CPUs are counted once, when the kext starts. On macOS 26 the other cores are not online yet at that moment (a Ryzen 9 5900X showed "cpus=1"), so
- * SVM was turned on for CPU 0 only and a VM thread on any other CPU stopped with "SVM cannot be used on cpu N". rescan() asks every CPU that is online now,
- * probes the ones it has not seen and, if enableAll() turned SVM on before, gives them a host save area and turns it on there too.
+ * The CPUs are counted once, when the kext starts. On macOS 26 the other cores are not online yet at that moment (a Ryzen 9 5900X showed "cpus=1").
+ * CPU_ACTIVE callbacks registered at probe() time probe every late CPU and, if enableAll() turned SVM on before, allocate its host save
+ * area and turn SVM on there too. rescan() remains as an explicit repair/fallback path (and for the amd-info CLI): it asks every CPU that
+ * is online now, probes any it has not seen and enables usable CPUs that are still off.
  * Thread context only, no spinlock and no page-table lock held (it allocates and runs a rendezvous, every call). Do not call it on a hot path. Returns how many CPUs were newly enabled.
  */
 uint32_t rescan();
 
-/* The CPUs the SVM code knows about, and how many of them can use SVM (what rescan() keeps up to date). */
+/* The CPUs the SVM code knows about, and how many of them can use SVM (kept live by the
+ * CPU_ACTIVE callback and rescan()). */
 uint32_t cpuCount();
 uint32_t usableCpuCount();
+
+/* Consistent snapshot of the three counts under the state lock, so a CPU being enabled
+ * automatically cannot be seen as usable but not yet active by vCPU creation. */
+void snapshotCounts(uint32_t *cpus, uint32_t *usable, uint32_t *active);
 
 } // namespace svm
 } // namespace amdhv

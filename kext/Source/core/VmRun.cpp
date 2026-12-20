@@ -180,7 +180,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
     unsigned deferrals = 0;
     auto injectionWaiting = [&]() { return (v->control.eventInj & (1u << 31)) != 0 && deferrals < 16; };
 
-    bool rescanned  = false;          /* CPUs that came online after the kext started: look for them once per run */
+    bool rescanned  = false;          /* fallback if a late CPU was missed by the CPU_ACTIVE path: look once per run */
     bool needRescan = false;
 
     for (;;) {
