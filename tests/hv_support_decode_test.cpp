@@ -16,7 +16,7 @@ int fails;
 #define CHECK(c)                                                          \
     do {                                                                  \
         if (!(c)) {                                                       \
-            printf("FAIL line %d: %s\\n", __LINE__, #c);                \
+            printf("FAIL line %d: %s\n", __LINE__, #c);                \
             fails++;                                                      \
         }                                                                 \
     } while (0)
@@ -83,9 +83,9 @@ int main()
     testPositiveAndNegativeDisplacements();
     testRejectsUnknownCode();
     if (fails) {
-        printf("hv_support_decode_test: %d failure(s)\\n", fails);
+        printf("hv_support_decode_test: %d failure(s)\n", fails);
         return 1;
     }
-    printf("hv_support_decode_test: OK\\n");
+    printf("hv_support_decode_test: OK\n");
     return 0;
 }
