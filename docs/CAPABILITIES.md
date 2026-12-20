@@ -469,7 +469,7 @@ again after the write and restores the original value if either check fails.
 
 The decoded pointer is checked for integer alignment and membership in XNU's x86_64
 kernel/kext virtual-address range before its first dereference. The OID and
-\`hv_get_support()\` read-back checks provide independent value witnesses before and after
+`hv_get_support()` read-back checks provide independent value witnesses before and after
 the write. These checks reduce risk, but the range test does **not** prove that the target
 page is mapped or writable; the decoder still depends on a small set of exact
 compiler-generated x86-64 encodings. A different prologue, instruction selection, thunk,
