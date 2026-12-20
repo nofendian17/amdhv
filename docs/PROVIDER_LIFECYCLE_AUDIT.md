@@ -66,6 +66,15 @@ During takeover, AMDHV releases the existing tables before installing its own. I
 
 These protections address object lifetime after AMDHV code is running. They do not solve XNU's provider dispatch-to-entry race.
 
+## Implementation follow-up (2026-12-20)
+
+The provider control path was hardened on `feat/zen-compatibility-hardening`:
+
+- `setMode(0)` now refuses runtime unregister whenever AMDHV is registered. It no longer treats `gLiveVms == 0` as sufficient evidence to release XNU trap/callback tables.
+- `hv::stop()` now refuses before clearing `kern.hv_support` or freeing `gTargetLock` when the provider is still registered.
+
+This is a conservative guard only. It does **not** prove that the owning `IOService` or the KEXT image remains resident after `com_amdhv_AMDHV::stop()` calls `super::stop(provider)`. That service/module lifetime problem remains P0 and must be resolved before claiming safe unload or termination. No quiescence guarantee is inferred from these changes.
+
 ## Recommended disposition
 
 1. Keep `amdhv_hv` provider takeover opt-in and experimental.
