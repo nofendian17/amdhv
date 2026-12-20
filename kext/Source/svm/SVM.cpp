@@ -438,8 +438,10 @@ void disableAll()
      * otherwise re-enable SVME in ensureThisCpu() after disableAction ran, then take #VMEXIT
      * into a host save page that freeHostSave() is about to release. */
     __atomic_store_n(&gStopping, true, __ATOMIC_SEQ_CST);
-    if (!gRescanLock)
+    if (!gRescanLock) {
+        __atomic_store_n(&gStopping, false, __ATOMIC_RELEASE);
         return;
+    }
     IOLockLock(gRescanLock);
 
     if (__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
@@ -460,6 +462,8 @@ void disableAll()
  */
 void noteSuspend()
 {
+    if (!gRescanLock)
+        return;                       /* probe could not initialise SVM lifecycle state */
     /* Mark suspend even while enableAll() is in flight. The lifecycle lock serialises
      * the actual teardown; reenableAfterSuspend() checks gWantEnabled before enabling,
      * so probe-only instances remain a no-op on resume. */
