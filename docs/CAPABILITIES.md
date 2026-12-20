@@ -467,11 +467,15 @@ checks alignment, the current value, the `kern.hv_support` sysctl value, and the
 returned by `hv_get_support()` before writing. It reads both the accessor and sysctl
 again after the write and restores the original value if either check fails.
 
-Those checks reduce the risk of writing to a wrongly decoded address, but the instruction
-decoder still depends on a small set of exact compiler-generated x86-64 encodings. A
-different prologue, instruction selection, thunk, or kernel build causes the feature to
-fail closed. This remains a version-sensitive implementation detail, not a supported
-public API. Keep the write opt-in and retain the fail-closed behavior.
+The decoded pointer is checked for integer alignment and membership in XNU's x86_64
+kernel/kext virtual-address range before its first dereference. The OID and
+\`hv_get_support()\` read-back checks provide independent value witnesses before and after
+the write. These checks reduce risk, but the range test does **not** prove that the target
+page is mapped or writable; the decoder still depends on a small set of exact
+compiler-generated x86-64 encodings. A different prologue, instruction selection, thunk,
+or kernel build causes the feature to fail closed. This remains a version-sensitive
+implementation detail, not a supported public API. Keep the write opt-in and retain the
+fail-closed behavior.
 
 AMDHV now logs `kern.osversion` (OS build identifier) and `kern.version` (kernel version/build string)
 during front-end startup before provider takeover. These values are diagnostic evidence only; they are
