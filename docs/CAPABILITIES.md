@@ -477,6 +477,25 @@ or kernel build causes the feature to fail closed. This remains a version-sensit
 implementation detail, not a supported public API. Keep the write opt-in and retain the
 fail-closed behavior.
 
+### Fault-safe access investigation (2026-12-20)
+
+The XNU x86_64 source declares `ml_nofault_copy()` and `ml_validate_nofault()` inside
+`#ifdef XNU_KERNEL_PRIVATE` in `osfmk/i386/machine_routines.h`. The corresponding
+`osfmk/i386/machine_routines.c` implementation describes `ml_validate_nofault()` as a
+kernel-pmap translation check and explicitly says it does not guarantee that the
+translation remains valid after the check. `ml_nofault_copy()` likewise assumes valid,
+wired translations and does not guarantee they remain valid for the duration of the copy.
+It is therefore not a general pinning or write-permission guarantee.
+
+For XNU `xnu-12377.121.6`, neither symbol appears in the reviewed x86_64 KPI export lists
+under `config/` (BSDKernel, IOKit, Libkern, MACFramework, Mach, Private, Unsupported, and
+Kasan). A declaration in an XNU-private header is not evidence that a third-party KEXT
+can link to or safely call the routine. The current investigation therefore does **not**
+establish a supported fault-safe read/write primitive for AMDHV. Do not add a local
+prototype, resolve the symbol dynamically, or treat a successful address-range check as
+a substitute. The `kern.hv_support` pointer dereference/write remains a documented
+unresolved risk; keep it opt-in and fail closed when the existing checks do not pass.
+
 AMDHV now logs `kern.osversion` (OS build identifier) and `kern.version` (kernel version/build string)
 during front-end startup before provider takeover. These values are diagnostic evidence only; they are
 **not** an allowlist and do not make an unreviewed XNU build supported. See
