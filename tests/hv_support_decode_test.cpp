@@ -71,6 +71,15 @@ void testPositiveAndNegativeDisplacements()
     CHECK(amdhv::hv::decodeSupportPtr(unalignedFunction) == nullptr);
 }
 
+void testKernelAddressRange()
+{
+    CHECK(amdhv::hv::isXnuKernelOrKextAddress(0xFFFFFF7F80000000ULL));
+    CHECK(amdhv::hv::isXnuKernelOrKextAddress(0xFFFFFFFFFFFFEFFFULL));
+    CHECK(!amdhv::hv::isXnuKernelOrKextAddress(0xFFFFFF7F7FFFFFFFULL));
+    CHECK(!amdhv::hv::isXnuKernelOrKextAddress(0xFFFFFFFFFFFFF000ULL));
+    CHECK(!amdhv::hv::isXnuKernelOrKextAddress(0x00007FFFFFFFFFFFULL));
+}
+
 void testRejectsUnknownCode()
 {
     uint8_t other[16] = {0x55, 0x48, 0x89, 0xe5, 0x8b, 0x0d, 0, 0, 0, 0, 0x5d, 0xc3, 0, 0, 0, 0};
@@ -90,6 +99,7 @@ int main()
     testFramePointerBuild();
     testNoFramePointerBuild();
     testPositiveAndNegativeDisplacements();
+    testKernelAddressRange();
     testRejectsUnknownCode();
     if (fails) {
         printf("hv_support_decode_test: %d failure(s)\n", fails);
