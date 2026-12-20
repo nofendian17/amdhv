@@ -2390,7 +2390,7 @@ void start(com_amdhv_AMDHV *service)
     size_t kernelVersionLength = sizeof(kernelVersion);
     const int kernelVersionResult = sysctlbyname("kern.version", kernelVersion, &kernelVersionLength, nullptr, 0);
     if (kernelVersionResult == 0 && kernelVersionLength > 0) {
-        kernelVersion[sizeof(kernelVersion) - 1] = '\\0';
+        kernelVersion[sizeof(kernelVersion) - 1] = '\0';
         AMDHV_INFO("kernel version: %s", kernelVersion);
     } else {
         AMDHV_WARN("could not read kern.version (sysctl result %d)", kernelVersionResult);
