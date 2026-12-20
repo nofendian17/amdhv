@@ -235,7 +235,13 @@ static inline unsigned hostNptLevels()
 bool com_amdhv_AMDHVVmShared::setup(task_t owner)
 {
     fOwner = owner;
-    if (!fNpt.init(kNptAllocator, hostNptLevels()))
+    const unsigned levels = hostNptLevels();
+    const unsigned guestPhysBits = amdhv::svm::guestPhysAddrBits();
+    if (guestPhysBits < 12 || guestPhysBits >= 64) {
+        AMDHV_ERR("VM setup: no valid common NPT guest-physical address width across usable CPUs");
+        return false;
+    }
+    if (!fNpt.init(kNptAllocator, levels, guestPhysBits))
         return false;
     /* xnu owns the notifier entries and the send rights; the VM only owns the group. */
     return hv_io_notifier_grp_alloc(&fIon) == KERN_SUCCESS;
@@ -596,7 +602,7 @@ IOReturn com_amdhv_AMDHVVmShared::spaceCreate(uint32_t *id)
     IOReturn rc = kIOReturnSuccess;
     if (!fSpaceIds.create(&sid, &slot)) {
         rc = kIOReturnNoResources;      /* 64 spaces are already alive */
-    } else if (!fSpaces[slot].init(kNptAllocator, fNpt.levels())) {
+    } else if (!fSpaces[slot].init(kNptAllocator, fNpt.levels(), fNpt.gpaBits())) {
         fSpaceIds.release(sid);
         rc = kIOReturnNoMemory;
     } else {

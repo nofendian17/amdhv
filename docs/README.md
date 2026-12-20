@@ -8,9 +8,15 @@ All commands are shown relative to the repo root. Build output lives in `build/`
 ## New to the project
 
 - [Root README](../README.md) — overview, requirements, build, install, boot-args, limits.
+- [CPU_SUPPORT.md](CPU_SUPPORT.md) — Zen family coverage (capability-based) mapped to the
+  InstLatx64 AuthenticAMD CPUID reference.
 - [INSTALL_TO_EFI.md](INSTALL_TO_EFI.md) — manual OpenCore install, verification and rollback.
 - [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — what the kext implements today, with
   evidence and the open-work register.
+- [XNU_COMPATIBILITY_MATRIX.md](XNU_COMPATIBILITY_MATRIX.md) — exact macOS/XNU identity capture,
+  source-review evidence and per-build approval criteria.
+- [PROVIDER_LIFECYCLE_AUDIT.md](PROVIDER_LIFECYCLE_AUDIT.md) — trap/callback takeover, dispatch,
+  unregister and teardown race findings.
 
 ## Run a VM client
 

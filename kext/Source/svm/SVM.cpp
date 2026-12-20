@@ -18,6 +18,7 @@ struct CpuProbe {
     uint32_t svmRevision;
     uint32_t numAsids;
     uint32_t features;
+    uint32_t guestPhysBits;
     uint32_t svmDisabled;
     uint32_t svmLocked;
     uint32_t eferSvme;
@@ -39,6 +40,10 @@ IOLock                   *gRescanLock;
 volatile SInt32           gNewCpus;                   /* CPUs a rescan found */
 volatile SInt32           gRescanSeen;                /* CPUs a rescan's rendezvous reached */
 bool                      gWantEnabled;               /* enableAll() succeeded: CPUs that show up later get SVM too */
+bool                      gCapabilitiesReady;
+uint32_t                  gCommonSvmFeatures;
+uint32_t                  gMinimumAsids;
+uint32_t                  gMinimumGuestPhysBits;
 uint32_t                  gNCpus;
 volatile SInt32           gActive;
 volatile SInt32           gHealed;    /* times ensureThisCpu() restored EFER.SVME or VM_HSAVE_PA */
@@ -47,6 +52,7 @@ volatile SInt32           gMaxIndex;  /* highest cpu_number() seen */
 volatile bool             gReadMsrs = true;   /* set before the probe rendezvous */
 volatile bool             gSuspended;
 volatile bool             gStopping;           /* disableAll() rendezvous: no new guest entries */
+char                      gResumeEnableToken;  /* explicit enableAction() permission during resume */
 uint64_t                  gSleepEpoch;          /* bumped on suspend/resume: see SleepPolicy.hpp */
 uint64_t                  gTscBeforeSleep;
 volatile bool             gWakeTscPending;
@@ -75,7 +81,19 @@ void recordWakeTsc()
  */
 bool cpuUsable(const CpuProbe &p)
 {
-    return p.vendorAmd && p.svmSupported && !p.svmDisabled;
+    if (!p.vendorAmd || !p.svmSupported || p.svmDisabled)
+        return false;
+    /*
+     * Once the initial VM capability contract has been published, a CPU that
+     * appears later may join only if it can safely execute every feature and
+     * address width already exposed to VMs. Otherwise it stays out of the SVM
+     * execution set; changing the contract underneath existing VMs is unsafe.
+     */
+    if (!gCapabilitiesReady)
+        return true;
+    return (p.features & gCommonSvmFeatures) == gCommonSvmFeatures &&
+           p.numAsids >= gMinimumAsids &&
+           p.guestPhysBits >= gMinimumGuestPhysBits;
 }
 
 /** gMaxIndex is raised by several CPUs at once, so a plain compare-and-store could lose the highest one. */
@@ -110,6 +128,15 @@ void probeThisCpu(int cpu)
 
     amdhv_cpuid(0x80000000u, 0, r);
     uint32_t maxExt = r[0];
+
+    if (maxExt >= 0x80000008u) {
+        amdhv_cpuid(0x80000008u, 0, r);
+        const uint32_t physBits = r[0] & 0xFFu;
+        const uint32_t guestBits = (r[0] >> 16) & 0xFFu;
+        p.guestPhysBits = guestBits ? guestBits : physBits;
+        if (p.guestPhysBits < 12 || p.guestPhysBits >= 64)
+            p.guestPhysBits = 0;
+    }
 
     if (maxExt >= 0x80000001u) {
         amdhv_cpuid(0x80000001u, 0, r);
@@ -165,8 +192,24 @@ void rescanProbeAction(void *)
 /**
  * @brief Enable a CPU feature during the rescan.
  */
-void enableAction(void *)
+void enableAction(void *arg)
 {
+    /*
+     * A rescan can overlap the sleep/stop transition at the lifecycle level. Check the
+     * state on the target CPU immediately before touching EFER/VM_HSAVE_PA:
+     *   - normal enableAll()/rescan() must not undo suspend() or disableAll();
+     *   - resume/cancelSuspend() explicitly pass a non-null argument because SVM
+     *     must be re-enabled while gSuspended is still set.
+     *
+     * The rendezvous which tears SVM down runs on every CPU after publishing the
+     * state flag, so a callback which started before that publication is followed
+     * by the teardown callback; callbacks which run afterwards are rejected here.
+     */
+    const bool resumePath = arg != nullptr;
+    if (__atomic_load_n(&gStopping, __ATOMIC_ACQUIRE) ||
+        (!resumePath && __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE)))
+        return;
+
     int cpu = cpu_number();
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
@@ -309,6 +352,10 @@ void probe(AMDHVInfo *out, bool readMsrs)
 {
     if (!gRescanLock)
         gRescanLock = IOLockAlloc();
+    gCapabilitiesReady = false;
+    gCommonSvmFeatures = 0;
+    gMinimumAsids = 0;
+    gMinimumGuestPhysBits = 0;
     bzero(gProbe, sizeof(gProbe));
     bzero(gSeenCpu, sizeof(gSeenCpu));
     gReadMsrs = readMsrs;
@@ -335,8 +382,43 @@ void probe(AMDHVInfo *out, bool readMsrs)
     out->abiVersion = AMDHV_ABI_VERSION;
     out->nCpus      = gNCpus;
 
-    /* CPU 0 is the reference; the per-CPU usable count catches asymmetric setups. */
-    const CpuProbe &p = gProbe[0];
+    /*
+     * VM creation and VMRUN may execute on any CPU in the usable set. CPU 0 is
+     * therefore not a safe source for SVM capabilities on systems where the
+     * online CPUs do not expose an identical CPUID feature set. Advertise only
+     * capabilities common to every CPU that can run SVM, and the smallest ASID
+     * namespace available on that set.
+     *
+     * Keep the first usable CPU as the descriptive CPU identity. If no CPU is
+     * usable, retain CPU 0's diagnostic fields so GetInfo still explains why.
+     */
+    const CpuProbe *reference = &gProbe[0];
+    uint32_t commonFeatures = 0xFFFFFFFFu;
+    uint32_t minAsids = 0xFFFFFFFFu;
+    uint32_t minGuestPhysBits = 0xFFFFFFFFu;
+    uint32_t usable = 0;
+    for (uint32_t i = 0; i < gNCpus; i++) {
+        const CpuProbe &c = gProbe[i];
+        if (!cpuUsable(c))
+            continue;
+        if (!usable)
+            reference = &c;
+        commonFeatures &= c.features;
+        if (c.numAsids < minAsids)
+            minAsids = c.numAsids;
+        if (!c.guestPhysBits)
+            minGuestPhysBits = 0;
+        else if (minGuestPhysBits && c.guestPhysBits < minGuestPhysBits)
+            minGuestPhysBits = c.guestPhysBits;
+        usable++;
+    }
+
+    gCommonSvmFeatures = usable ? commonFeatures : 0;
+    gMinimumAsids = usable ? minAsids : 0;
+    gMinimumGuestPhysBits = usable ? minGuestPhysBits : 0;
+    gCapabilitiesReady = true;
+
+    const CpuProbe &p = *reference;
     out->vendorIsAmd       = p.vendorAmd;
     out->cpuFamily         = p.family;
     out->cpuModel          = p.model;
@@ -345,10 +427,12 @@ void probe(AMDHVInfo *out, bool readMsrs)
     out->svmDisabledByBios = p.svmDisabled;
     out->svmLocked         = p.svmLocked;
     out->svmRevision       = p.svmRevision;
-    out->numAsids          = p.numAsids;
-    out->svmFeatures       = p.features;
+    out->numAsids          = usable ? minAsids : p.numAsids;
+    out->svmFeatures       = usable ? commonFeatures : p.features;
     out->nCpusSvmUsable    = usableCount();
     out->nCpusSvmActive    = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    AMDHV_INFO("SVM capability intersection: %u usable CPUs, common features=0x%x, minimum ASIDs=%u",
+               usable, out->svmFeatures, out->numAsids);
 
     for (uint32_t i = 0; i < gNCpus; i++) {
         const CpuProbe &c = gProbe[i];
@@ -367,16 +451,27 @@ void probe(AMDHVInfo *out, bool readMsrs)
 uint32_t enableAll()
 {
     AMDHV_STAT_INC(enableCalls);
+    if (!gRescanLock)
+        return 0;
+    IOLockLock(gRescanLock);
+    if (__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gRescanLock);
+        return (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    }
 
     const uint32_t before = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
-    if (before && before == usableCount())
+    if (before && before == usableCount()) {
+        IOLockUnlock(gRescanLock);
         return before;                 /* fully enabled, nothing to retry */
+    }
 
     for (uint32_t i = 0; i < gNCpus; i++) {
         if (cpuUsable(gProbe[i]) && !allocHostSave(i)) {
             AMDHV_ERR("enableAll: giving up, SVM stays off");
             AMDHV_STAT_INC(enableFailures);
             freeHostSave();
+            IOLockUnlock(gRescanLock);
             return 0;
         }
     }
@@ -388,13 +483,21 @@ uint32_t enableAll()
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     AMDHV_STAT_ADD(enableCpusOk, active - before);   /* CPUs added by this call, not a recount */
+    const bool suspended = __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE);
     if (active != usableCount()) {
         AMDHV_ERR("enableAll: only %u of %u CPUs took the enable path", active, usableCount());
         AMDHV_STAT_INC(enableFailures);
     } else {
         AMDHV_INFO("SVM enabled on %u CPUs", active);
     }
-    gWantEnabled = active > 0;
+    /*
+     * noteSuspend() can publish gSuspended without gRescanLock while we hold
+     * the lock; enableAction() will then refuse to touch EFER/HSAVE for this
+     * non-resume rendezvous. Preserve the caller's intent in that case so
+     * resume/cancelSuspend() can re-enable SVM instead of leaving it off.
+     */
+    gWantEnabled = (active > 0) || suspended;
+    IOLockUnlock(gRescanLock);
     return active;
 }
 
@@ -409,6 +512,11 @@ void disableAll()
      * otherwise re-enable SVME in ensureThisCpu() after disableAction ran, then take #VMEXIT
      * into a host save page that freeHostSave() is about to release. */
     __atomic_store_n(&gStopping, true, __ATOMIC_SEQ_CST);
+    if (!gRescanLock) {
+        __atomic_store_n(&gStopping, false, __ATOMIC_RELEASE);
+        return;
+    }
+    IOLockLock(gRescanLock);
 
     if (__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
         AMDHV_SYNC("disabling SVM on all CPUs");
@@ -420,6 +528,7 @@ void disableAll()
     __atomic_store_n(&gSuspended, false, __ATOMIC_RELEASE);
     freeHostSave();
     __atomic_store_n(&gStopping, false, __ATOMIC_RELEASE);
+    IOLockUnlock(gRescanLock);
 }
 
 /**
@@ -427,10 +536,11 @@ void disableAll()
  */
 void noteSuspend()
 {
-    /* Probe-only and stopped kexts have nothing to tear down. Without this guard a suspend would
-     * set the flag and resume() would enable SVM on a machine that never asked for it. */
-    if (!gWantEnabled && __atomic_load_n(&gActive, __ATOMIC_ACQUIRE) == 0)
-        return;
+    if (!gRescanLock)
+        return;                       /* probe could not initialise SVM lifecycle state */
+    /* Mark suspend even while enableAll() is in flight. The lifecycle lock serialises
+     * the actual teardown; reenableAfterSuspend() checks gWantEnabled before enabling,
+     * so probe-only instances remain a no-op on resume. */
     amdhv::svm::beginSuspend(gSuspended, gSleepEpoch);
     gTscBeforeSleep = readTsc();
     __atomic_store_n(&gWakeTscPending, true, __ATOMIC_RELEASE);
@@ -469,13 +579,19 @@ void suspend()
      * ensureThisCpu() must see the suspend and leave EFER.SVME alone. */
     noteSuspend();
 
-    if (!__atomic_load_n(&gActive, __ATOMIC_ACQUIRE))
+    if (!gRescanLock)
         return;
+    IOLockLock(gRescanLock);
+    if (!__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gRescanLock);
+        return;
+    }
 
     AMDHV_SYNC("sleep: turning SVM off, host save areas are kept");
     mp_rendezvous_no_intrs(disableAction, nullptr);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
+    IOLockUnlock(gRescanLock);
 }
 
 /**
@@ -492,19 +608,25 @@ void suspend()
 static uint32_t reenableAfterSuspend(const char *why)
 {
     recordWakeTsc();
-    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
+    if (!gRescanLock)
         return 0;
+    IOLockLock(gRescanLock);
+    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gRescanLock);
+        return 0;
+    }
     if (!gWantEnabled) {
         /* Defensive: a suspended flag with SVM never enabled (or already stopped) must not turn
          * SVM on at wake. */
         amdhv::svm::endResume(gSuspended, gSleepEpoch);
+        IOLockUnlock(gRescanLock);
         return 0;
     }
 
     AMDHV_SYNC("%s: turning SVM back on", why);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
-    mp_rendezvous_no_intrs(enableAction, nullptr);
+    mp_rendezvous_no_intrs(enableAction, &gResumeEnableToken);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     /* Clear "suspended" even when the re-enable was partial: rescan() can finish it, and
@@ -515,6 +637,7 @@ static uint32_t reenableAfterSuspend(const char *why)
         AMDHV_ERR("%s: only %u of %u CPUs re-enabled", why, active, usableCount());
     else
         AMDHV_INFO("%s: SVM re-enabled on %u CPUs", why, active);
+    IOLockUnlock(gRescanLock);
     return active;
 }
 
@@ -679,6 +802,22 @@ uint32_t cpuCount()
 uint32_t usableCpuCount()
 {
     return usableCount();
+}
+
+/* CPUID 8000_000A:EBX minimum across CPUs allowed to execute guests. */
+uint32_t commonAsidCount()
+{
+    return gCapabilitiesReady ? gMinimumAsids : 0;
+}
+
+/*
+ * Return the smallest nested-paging guest-physical width across all CPUs that
+ * can execute a guest. Zero means at least one usable CPU did not report a
+ * valid width; callers must fail closed rather than assume 48/57 bits.
+ */
+uint32_t guestPhysAddrBits()
+{
+    return gCapabilitiesReady ? gMinimumGuestPhysBits : 0;
 }
 
 /**

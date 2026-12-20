@@ -35,7 +35,7 @@
  * the unmodified Hypervisor.framework talks to this kext. This is native mode only: no userspace
  * shim and no client patches, unlike the RyzenHV project this was ported from.
  *
- * The kernel side of the interface below is public (xnu osfmk/kern/hv_support_kext.h), the declarations are repeated
+ * The kernel side of the interface below is a private XNU provider interface (osfmk/kern/hv_support_kext.h), not a stable third-party KEXT ABI; declarations are repeated
  * here so that the build does not depend on which private headers the SDK ships.
  *
  * How to read this file (high level):
@@ -2219,17 +2219,16 @@ static bool registerTraps()
 bool setMode(uint32_t m)
 {
     if (m == 0) {
-        if (__atomic_load_n(&gRegistered, __ATOMIC_ACQUIRE) && gLiveVms > 0) {
-            AMDHV_WARN("hv front end: %d VM(s) exist, not unregistering (the kernel calls the callbacks without a NULL check)", (int)gLiveVms);
-            return false;
-        }
+        /*
+         * XNU's hv_release_* routines do not drain dispatch already in flight.
+         * A VM count (including zero) cannot prove that no trap or callback is
+         * executing or has been dispatched but not yet entered this provider.
+         * Keep the provider installed for the kernel lifetime rather than
+         * exposing a runtime unregister operation with an unproven safety case.
+         */
         if (__atomic_load_n(&gRegistered, __ATOMIC_ACQUIRE)) {
-            setSysctl(false);
-            hv_release_traps(HV_THREAD_TRAP);
-            hv_release_traps(HV_TASK_TRAP);
-            hv_release_callbacks();
-            __atomic_store_n(&gRegistered, false, __ATOMIC_RELEASE);
-            AMDHV_SYNC("AMDHV hv front end: unregistered (Apple's tables are not put back)");
+            AMDHV_WARN("hv front end: runtime unregister is disabled; XNU provides no provider-dispatch quiescence barrier");
+            return false;
         }
         return true;
     }
@@ -2292,8 +2291,20 @@ bool locateHvSupport(volatile int **out)
     bool codeOk = addressFromCode(&fromCode);
     AMDHV_INFO("hv front end: hv_support_available from hv_get_support's code %#llx (%s)", (unsigned long long)(uintptr_t)fromCode,
              codeOk ? "decoded" : "code not as expected");
-    if (!codeOk || ((uintptr_t)fromCode & 3))
+    if (!codeOk || ((uintptr_t)fromCode & (alignof(int) - 1)) != 0) {
+        AMDHV_WARN("hv front end: decoded hv_support_available address is not int-aligned");
         return false;
+    }
+    /*
+     * A malformed RIP displacement must not be allowed to turn into a user
+     * address or a non-canonical pointer before the first kernel dereference.
+     * VM_KERNEL_ADDRESS includes the kernel and kext address ranges for x86_64.
+     * This is a range check, not a proof that the page is mapped or writable.
+     */
+    if (!amdhv::hv::isXnuKernelOrKextAddress((uintptr_t)fromCode)) {
+        AMDHV_WARN("hv front end: decoded hv_support_available address is outside the kernel address range");
+        return false;
+    }
     *out = fromCode;
     return true;
 }
@@ -2365,6 +2376,37 @@ bool setSysctl(bool on)
  */
 void start(com_amdhv_AMDHV *service)
 {
+    /*
+     * Record the exact OS build before provider takeover. kern.osversion is the
+     * kernel's build identifier (for example, 24H241), not a compatibility
+     * guarantee; it makes field reports reproducible and supports an explicit
+     * XNU-build matrix.
+     */
+    char osBuild[32] = {};
+    size_t osBuildLength = sizeof(osBuild);
+    const int osBuildResult = sysctlbyname("kern.osversion", osBuild, &osBuildLength, nullptr, 0);
+    if (osBuildResult == 0 && osBuildLength > 0) {
+        osBuild[sizeof(osBuild) - 1] = '\0';
+        AMDHV_INFO("kernel build: kern.osversion=%s", osBuild);
+    } else {
+        AMDHV_WARN("could not read kern.osversion (sysctl result %d)", osBuildResult);
+    }
+
+    /*
+     * kern.version normally carries the Darwin/XNU source version in its
+     * kernel build string. Keep it as diagnostic evidence, not as an ABI
+     * compatibility decision: downstream Apple builds can differ from tags.
+     */
+    char kernelVersion[512] = {};
+    size_t kernelVersionLength = sizeof(kernelVersion);
+    const int kernelVersionResult = sysctlbyname("kern.version", kernelVersion, &kernelVersionLength, nullptr, 0);
+    if (kernelVersionResult == 0 && kernelVersionLength > 0) {
+        kernelVersion[sizeof(kernelVersion) - 1] = '\0';
+        AMDHV_INFO("kernel version: %s", kernelVersion);
+    } else {
+        AMDHV_WARN("could not read kern.version (sysctl result %d)", kernelVersionResult);
+    }
+
     gSvc = service;
     if (!gTargetLock)
         gTargetLock = IOLockAlloc();
@@ -2400,9 +2442,20 @@ void start(com_amdhv_AMDHV *service)
  */
 bool stop()
 {
+    /*
+     * A registered provider cannot be safely detached: XNU release operations
+     * do not wait for trap/callback dispatch already in flight. In particular,
+     * do not clear kern.hv_support or free gTargetLock while XNU may still call
+     * this provider. This is a conservative refusal, not proof that IOKit's
+     * service/module lifetime is pinned; the caller must not interpret it as
+     * making KEXT unload safe.
+     */
+    if (registered()) {
+        AMDHV_WARN("hv front end: stop refused while provider is registered; provider state must remain resident");
+        return false;
+    }
     setSysctl(false);
     const bool ok = setMode(0);
-    /* setMode(0) refuses to unregister while live VMs exist; their traps still need the lock. */
     if (ok && gTargetLock) {
         IOLockFree(gTargetLock);
         gTargetLock = nullptr;

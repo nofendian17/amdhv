@@ -19,8 +19,8 @@ namespace hv {
 
 /* Registers when boot-arg amdhv_hv is given; harmless otherwise. */
 void start(com_amdhv_AMDHV *service);
-/* Undoes everything (kext stop). */
-bool stop();   /* false when live VMs prevented the teardown */
+/* Refuses teardown while the provider is registered; XNU exposes no dispatch drain barrier. */
+bool stop();
 
 } // namespace hv
 } // namespace amdhv

@@ -114,6 +114,10 @@ uint32_t rescan();
 /* The CPUs the SVM code knows about, and how many of them can use SVM (what rescan() keeps up to date). */
 uint32_t cpuCount();
 uint32_t usableCpuCount();
+/* Minimum CPUID ASID count across CPUs allowed to execute guests; includes host ASID 0. */
+uint32_t commonAsidCount();
+/* Minimum CPUID-reported NPT guest-physical address width across usable CPUs; zero if unknown. */
+uint32_t guestPhysAddrBits();
 
 } // namespace svm
 } // namespace amdhv

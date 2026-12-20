@@ -50,7 +50,21 @@ const uint64_t kPageSize = 4096;
 const unsigned kMaxLevels = 5;
 static inline uint64_t gpaLimitForLevels(unsigned levels)
 {
-    return (levels >= 5) ? (1ull << 57) : (1ull << 48); /* 4 or 5-level walk */
+    return (levels >= 5) ? (1ull << 57) : (1ull << 48); /* page-table walk capacity */
+}
+
+/*
+ * CPUID 8000_0008:EAX[23:16] reports GuestPhysAddrSize for nested paging.
+ * AMD specifies zero as "use PhysAddrSize" (EAX[7:0]). The NPT walk itself
+ * may impose a lower limit than the CPU's guest-physical width.
+ */
+static inline uint64_t gpaLimitForLevels(unsigned levels, unsigned guestPhysBits)
+{
+    if (guestPhysBits < 12 || guestPhysBits >= 64)
+        return 0;
+    const unsigned walkBits = levels >= 5 ? 57u : 48u;
+    const unsigned bits = guestPhysBits < walkBits ? guestPhysBits : walkBits;
+    return 1ull << bits;
 }
 const uint64_t kGpaLimit = gpaLimitForLevels(4);   /* legacy default (4-level) */
 
@@ -150,8 +164,8 @@ typedef bool (*SegmentFn)(void *ctx, uint64_t offset, uint64_t *pa, uint64_t *le
 
 class Table {
 public:
-    Table() : fA(), fRoot(nullptr), fPages(0), fMapped(0), fLevels(4) {}
-    explicit Table(const Allocator &a, unsigned levels = 4) : fA(a), fRoot(nullptr), fPages(0), fMapped(0), fLevels(levels) {}
+    Table() : fA(), fRoot(nullptr), fPages(0), fMapped(0), fLevels(4), fGuestPhysBits(0) {}
+    explicit Table(const Allocator &a, unsigned levels = 4, unsigned guestPhysBits = 0) : fA(a), fRoot(nullptr), fPages(0), fMapped(0), fLevels(levels), fGuestPhysBits(guestPhysBits) {}
     ~Table() { shutdown(nullptr, nullptr); }
     Table(const Table &) = delete;
     Table &operator=(const Table &) = delete;
@@ -174,17 +188,29 @@ public:
     }
     bool init(const Allocator &a, unsigned levels)
     {
+        return init(a, levels, 0);
+    }
+    bool init(const Allocator &a, unsigned levels, unsigned guestPhysBits)
+    {
         if (fRoot)
-            return fLevels == levels;
+            return fLevels == levels && fGuestPhysBits == guestPhysBits;
         fA = a;
         fLevels = levels;
+        fGuestPhysBits = guestPhysBits;
         return init();
     }
     uint64_t rootPa() const { return fRoot ? fRoot->page.pa : 0; }
     size_t   tablePages() const { return fPages; }      /* hardware table pages incl. the root */
     uint64_t mappedPages() const { return fMapped; }
     unsigned levels() const { return fLevels; }
-    uint64_t gpaLimit() const { return gpaLimitForLevels(fLevels); }
+    uint64_t gpaLimit() const { return fGuestPhysBits ? gpaLimitForLevels(fLevels, fGuestPhysBits) : gpaLimitForLevels(fLevels); }
+    unsigned gpaBits() const
+    {
+        const uint64_t limit = gpaLimit();
+        unsigned bits = 0;
+        for (uint64_t v = limit; v > 1; v >>= 1) bits++;
+        return bits;
+    }
     Status map(uint64_t gpa, uint64_t hpa, uint32_t perm, void *owner)
     {
         const uint64_t limit = gpaLimit();
@@ -449,6 +475,7 @@ private:
     size_t    fPages;
     uint64_t  fMapped;
     unsigned  fLevels;
+    unsigned  fGuestPhysBits;
 };
 
 } // namespace npt
