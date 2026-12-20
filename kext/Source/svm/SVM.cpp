@@ -394,8 +394,10 @@ uint32_t enableAll()
     }
 
     const uint32_t before = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
-    if (before && before == usableCount())
+    if (before && before == usableCount()) {
+        IOLockUnlock(gRescanLock);
         return before;                 /* fully enabled, nothing to retry */
+    }
 
     for (uint32_t i = 0; i < gNCpus; i++) {
         if (cpuUsable(gProbe[i]) && !allocHostSave(i)) {
