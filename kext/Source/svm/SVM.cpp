@@ -34,6 +34,7 @@ CpuVerify                 gVerify[AMDHV_MAX_CPUS];
 IOBufferMemoryDescriptor *gHostSave[AMDHV_MAX_CPUS];
 uint64_t                  gHostSavePa[AMDHV_MAX_CPUS];
 uint8_t                   gSeenCpu[AMDHV_MAX_CPUS];     /* this CPU has been probed */
+uint8_t                   gRescanDiscovered[AMDHV_MAX_CPUS]; /* CPUs first seen by the current rescan */
 uint8_t                   gOn[AMDHV_MAX_CPUS];          /* SVM is on here (counted in gActive) */
 IOLock                   *gRescanLock;
 volatile SInt32           gNewCpus;                   /* CPUs a rescan found */
@@ -159,6 +160,7 @@ void rescanProbeAction(void *)
     noteIndex(cpu);
     OSIncrementAtomic(&gNewCpus);
     gSeenCpu[cpu] = 1;
+    gRescanDiscovered[cpu] = 1;
     probeThisCpu(cpu);
 }
 
@@ -696,6 +698,7 @@ uint32_t rescan()
 
     gNewCpus = 0;
     gRescanSeen = 0;
+    bzero(gRescanDiscovered, sizeof(gRescanDiscovered));
     mp_rendezvous_no_intrs(rescanProbeAction, nullptr);
     /* Logged the first time even when nothing is new: it tells whether the rendezvous reaches the late CPUs at all. */
     static bool sLoggedOnce;
@@ -708,6 +711,16 @@ uint32_t rescan()
         gNCpus = n > AMDHV_MAX_CPUS ? AMDHV_MAX_CPUS : n;
         AMDHV_INFO("rescan: %d CPUs came online after the start, %u known now, %u can use SVM",
                  (int)gNewCpus, gNCpus, usableCount());
+
+        /* Log the result after the rendezvous, not from its interrupt-disabled callbacks. */
+        for (uint32_t i = 0; i < gNCpus; i++) {
+            if (!gRescanDiscovered[i])
+                continue;
+            const CpuProbe &p = gProbe[i];
+            AMDHV_INFO("rescan: cpu=%u amd=%u svm=%u svmdis=%u vmcr_lock=%u usable=%u efer_svme_before=%u",
+                       i, p.vendorAmd, p.svmSupported, p.svmDisabled, p.svmLocked,
+                       cpuUsable(p) ? 1u : 0u, p.eferSvme);
+        }
     }
 
     if (gWantEnabled) {
@@ -728,6 +741,13 @@ uint32_t rescan()
             mp_rendezvous_no_intrs(enableAction, nullptr);
             enabled = (uint32_t)((int)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE) - before);
             AMDHV_INFO("rescan: SVM now on %d of %u CPUs", (int)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
+        }
+
+        /* Report per-CPU outcome for CPUs discovered by this pass. */
+        for (uint32_t i = 0; i < gNCpus; i++) {
+            if (!gRescanDiscovered[i] || !cpuUsable(gProbe[i]))
+                continue;
+            AMDHV_INFO("rescan: cpu=%u svm=%s", i, gOn[i] ? "ready" : "not-enabled");
         }
     }
 
