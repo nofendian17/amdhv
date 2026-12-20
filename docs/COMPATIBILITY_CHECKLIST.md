@@ -27,7 +27,7 @@ for the commands that reproduce each claim. The shorter, client-facing view is
 
 | Layer | Status | Meaning for a developer |
 | --- | --- | --- |
-| xnu provider ABI | **Yes** | `hv_set_traps`, `hv_set_callbacks`, task/thread targets and `hv_suspend`/`hv_resume` match `xnu-11417.140.69` and `xnu-12377.121.6`. |
+| xnu provider ABI | **Source-matched; private/unstable** | The declarations and callback layout match the two reviewed XNU tags. This is not a supported or stable third-party KEXT ABI; no runtime whitelist covers all macOS builds. Dispatch/callback release is not a quiescence barrier (see the P0 lifecycle item below). |
 | AMD SVM core on Ryzen | **Yes (subset)** | VMRUN/VMSAVE/VMLOAD, intercepts, NPT 4 KiB, ASID/TLB, clean bits, event injection, TSC and FPU state are real. Full AMD APM Ch.15 is **not** implemented. |
 | Hypervisor.framework API used by real clients | **Yes** | VZ, QEMU HVF, VirtualBox and the Android emulator use the implemented subset. |
 | Whole public Hypervisor.framework surface | **Partial** | 79 functions are probed and answered; not all are real. APIC is opt-in; PIO notifier and the exit-info page are real. Of the six exit-info helpers, `exit_info`, `apic_access_read` and `ioapic_eoi` are live-verified; INIT/SIPI/#GP publication is wired but has no live probe. |
@@ -307,6 +307,7 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 
 | Priority | Item | Status | Developer note |
 | --- | --- | --- | --- |
+| P0 | XNU provider dispatch quiescence / unload | **Open — static source finding** | In `hv_support_kext.c` for both reviewed XNU tags, trap dispatch and suspend/resume callbacks dereference registered function pointers without holding `hv_support_lck_mtx`; release functions take the mutex but do not wait for in-flight dispatch. `gLiveVms == 0` therefore does not prove quiescence. Runtime `setMode(0)` and KEXT unload are not established safe. Do not unload/reload after provider takeover; a supported resident-provider or XNU-side quiescence design is required. No race reproduction or hardware stress test has been run. |
 | P0 | `waitForSystemMapper` at boot | **Done** | All physical allocations pass `kIOMemoryMapperNone`. |
 | P0 | APIC get/put-state tag | **Done** | Decode the tag from the low byte of word 0. Host test covers the observed `0x9004` encoding; `hvf-probe --apic` answers `ok` for both calls on the post-reboot validation build. |
 | P0 | Direct LAPIC injection (`0x6a`/`0x73`, MSI trap 11) | **Done, verified 2026-11-26** | The two task-trap-10 opcodes were reversed: `0x6a` was a no-op and `0x73` read the vector from an opaque framework cookie; MSI was a separate no-op. Decoders live in `ApicState.hpp` with host tests in `apic_test.cpp` (a mutation of the destination shift fails the test); the new LAPIC APIC ID is the vCPU id so IOAPIC/MSI destinations route correctly. `hvf-probe --apic-inject` went from `MISSED` on the old kext (UUID `E359D76F`) to all three handlers reached on the installed build (UUID `A5468CB4`). A separate two-vCPU probe confirmed `lapic_set_intr(1, 0x30)` and MSI with physical destination 1 set IRR only on vCPU 1, while `send_ioapic_intr(0xff…)` and MSI with the redirection hint set it on both. Logical destinations match LDR/DFR in both flat and cluster modes (`logicalDestMatches()`/`logicalDestBitmap()` in `ApicState.hpp`, host-tested in `apic_test.cpp`); guest ICR INIT/SIPI in logical mode resolves its target bitmap the same way instead of falling through unserved. |
@@ -406,7 +407,7 @@ history of this file and in `docs/CLIENTS.md`, `docs/QEMU.md`, `docs/APIC_PENDIN
   value `1<<10` and `hv_vcpu_flush` deprecation from the macOS 15.5 SDK headers
   `hv_types.h` and `hv.h`.
 - Apple, *Virtualization*: <https://developer.apple.com/documentation/virtualization>.
-- Apple, xnu `hv_support_kext.h`: <https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/osfmk/kern/hv_support_kext.h>.
+- Apple, xnu `hv_support_kext.h` and `hv_support_kext.c` (reviewed tags): <https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/osfmk/kern/hv_support_kext.h>, <https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/osfmk/kern/hv_support_kext.c>, <https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/hv_support_kext.h>, <https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/hv_support_kext.c>. The ABI is source-matched only; release functions do not establish dispatch quiescence.
   Forward check: identical ABI at <https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/hv_support_kext.h>;
   that tag only changes `IKOT_UNKNOWN` → `IOT_ANY` in `hv_io_notifier.c`, which AMDHV does not call.
 - AMD, *AMD64 APM Vol.2*, pub. 24593, rev. 3.46 (Oct 2026), Ch.15 + App.B:
