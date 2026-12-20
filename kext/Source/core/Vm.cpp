@@ -87,9 +87,12 @@ uint32_t asidAlloc()
         return 0;
     IOLockLock(l);
     if (!gAsidReady) {
-        uint32_t r[4];
-        amdhv_cpuid(0x8000000Au, 0, r);    /* EBX = the number of ASIDs, including the host's */
-        gAsidPool.init(r[1]);
+        const uint32_t asidCount = amdhv::svm::commonAsidCount();
+        if (asidCount < 2) {
+            IOLockUnlock(l);
+            return 0;
+        }
+        gAsidPool.init(asidCount);
         gAsidReady = true;
     }
     const uint32_t id = gAsidPool.alloc();
