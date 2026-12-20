@@ -60,6 +60,15 @@ void testPositiveAndNegativeDisplacements()
     int32_t negative = (int32_t)((intptr_t)(region + 4) - (intptr_t)(negativeFunction + 6));
     memcpy(negativeFunction + 2, &negative, sizeof(negative));
     CHECK(amdhv::hv::decodeSupportPtr(negativeFunction) == region + 4);
+
+    /* The target is an int and must be naturally aligned. */
+    uint8_t *unalignedFunction = region + 8;
+    unalignedFunction[0] = 0x8b;
+    unalignedFunction[1] = 0x05;
+    unalignedFunction[6] = 0xc3;
+    int32_t unaligned = (int32_t)((intptr_t)(region + 33) - (intptr_t)(unalignedFunction + 6));
+    memcpy(unalignedFunction + 2, &unaligned, sizeof(unaligned));
+    CHECK(amdhv::hv::decodeSupportPtr(unalignedFunction) == nullptr);
 }
 
 void testRejectsUnknownCode()
