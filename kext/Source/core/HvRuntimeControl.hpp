@@ -11,7 +11,9 @@
 namespace amdhv {
 namespace hv {
 
-/* Mode 0 unregisters, 1 and 2 register (or just change the mode). */
+/* Mode 0 requests unregister; XNU release calls are not an in-flight dispatch barrier.
+ * Do not treat a successful return as proof that provider callbacks have quiesced.
+ * Modes 1 and 2 register (or just change the mode). */
 bool setMode(uint32_t mode);
 bool setSysctl(bool on);
 bool setTprShadow(bool on);      /* offer the TPR shadow to VMs created afterwards */
