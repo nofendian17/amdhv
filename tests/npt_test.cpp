@@ -105,6 +105,18 @@ void *const OWN2 = &dummy2;
 void *const OWN3 = &dummy3;
 void *const OWN4 = &dummy4;
 
+void testGpaLimits()
+{
+    CHECK(gpaLimitForLevels(4) == (1ull << 48));
+    CHECK(gpaLimitForLevels(5) == (1ull << 57));
+    CHECK(gpaLimitForLevels(4, 52) == (1ull << 48));
+    CHECK(gpaLimitForLevels(5, 52) == (1ull << 52));
+    CHECK(gpaLimitForLevels(5, 48) == (1ull << 48));
+    CHECK(gpaLimitForLevels(4, 46) == (1ull << 46));
+    CHECK(gpaLimitForLevels(5, 0) == 0);
+    CHECK(gpaLimitForLevels(5, 64) == 0);
+}
+
 void testEncoding()
 {
     uint32_t p = PERM_W;
@@ -687,6 +699,7 @@ void testDefensivePaths()
 
 int main()
 {
+    testGpaLimits();
     testEncoding();
     testMapLookupUnmap();
     testErrors();
