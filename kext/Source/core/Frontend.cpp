@@ -2286,23 +2286,6 @@ bool oidValue(int *v)
  *
  * @return The bool result.
  */
-/*
- * x86_64 XNU virtual-address bounds from osfmk/mach/i386/vm_param.h:
- * VM_MIN_KERNEL_ADDRESS = 0xffffff8000000000,
- * VM_MIN_KERNEL_AND_KEXT_ADDRESS = VM_MIN_KERNEL_ADDRESS - 0x80000000,
- * VM_MAX_KERNEL_ADDRESS = 0xffffffffffffefff.
- *
- * Keep this local because the bounds are hidden from third-party KEXT builds
- * in some SDK header variants. This is only a range sanity check.
- */
-constexpr uintptr_t kMinKernelAndKextAddress = 0xFFFFFF7F80000000ULL;
-constexpr uintptr_t kMaxKernelAddress = 0xFFFFFFFFFFFFEFFFULL;
-
-bool isKernelOrKextAddress(uintptr_t address)
-{
-    return address >= kMinKernelAndKextAddress && address <= kMaxKernelAddress;
-}
-
 bool locateHvSupport(volatile int **out)
 {
     volatile int *fromCode = nullptr;
@@ -2319,7 +2302,7 @@ bool locateHvSupport(volatile int **out)
      * VM_KERNEL_ADDRESS includes the kernel and kext address ranges for x86_64.
      * This is a range check, not a proof that the page is mapped or writable.
      */
-    if (!isKernelOrKextAddress((uintptr_t)fromCode)) {
+    if (!amdhv::hv::isXnuKernelOrKextAddress((uintptr_t)fromCode)) {
         AMDHV_WARN("hv front end: decoded hv_support_available address is outside the kernel address range");
         return false;
     }
