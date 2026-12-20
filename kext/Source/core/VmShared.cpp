@@ -232,23 +232,15 @@ static inline unsigned hostNptLevels()
     return (cr4 & (1ull << 12)) ? 5u : 4u; /* CR4.LA57 */
 }
 
-static inline unsigned hostGuestPhysBits()
-{
-    uint32_t r[4];
-    amdhv_cpuid(0x80000000u, 0, r);
-    if (r[0] < 0x80000008u)
-        return 0;                     /* preserve the legacy level-based fallback */
-    amdhv_cpuid(0x80000008u, 0, r);
-    const unsigned physBits = r[0] & 0xFFu;
-    const unsigned guestBits = (r[0] >> 16) & 0xFFu;
-    return guestBits ? guestBits : physBits;
-}
-
 bool com_amdhv_AMDHVVmShared::setup(task_t owner)
 {
     fOwner = owner;
     const unsigned levels = hostNptLevels();
-    const unsigned guestPhysBits = hostGuestPhysBits();
+    const unsigned guestPhysBits = amdhv::svm::guestPhysAddrBits();
+    if (guestPhysBits < 12 || guestPhysBits >= 64) {
+        AMDHV_ERR("VM setup: no valid common NPT guest-physical address width across usable CPUs");
+        return false;
+    }
     if (!fNpt.init(kNptAllocator, levels, guestPhysBits))
         return false;
     /* xnu owns the notifier entries and the send rights; the VM only owns the group. */
