@@ -2219,17 +2219,16 @@ static bool registerTraps()
 bool setMode(uint32_t m)
 {
     if (m == 0) {
-        if (__atomic_load_n(&gRegistered, __ATOMIC_ACQUIRE) && gLiveVms > 0) {
-            AMDHV_WARN("hv front end: %d VM(s) exist, not unregistering (the kernel calls the callbacks without a NULL check)", (int)gLiveVms);
-            return false;
-        }
+        /*
+         * XNU's hv_release_* routines do not drain dispatch already in flight.
+         * A VM count (including zero) cannot prove that no trap or callback is
+         * executing or has been dispatched but not yet entered this provider.
+         * Keep the provider installed for the kernel lifetime rather than
+         * exposing a runtime unregister operation with an unproven safety case.
+         */
         if (__atomic_load_n(&gRegistered, __ATOMIC_ACQUIRE)) {
-            setSysctl(false);
-            hv_release_traps(HV_THREAD_TRAP);
-            hv_release_traps(HV_TASK_TRAP);
-            hv_release_callbacks();
-            __atomic_store_n(&gRegistered, false, __ATOMIC_RELEASE);
-            AMDHV_SYNC("AMDHV hv front end: unregistered (Apple's tables are not put back)");
+            AMDHV_WARN("hv front end: runtime unregister is disabled; XNU provides no provider-dispatch quiescence barrier");
+            return false;
         }
         return true;
     }
