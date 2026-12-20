@@ -40,6 +40,10 @@ IOLock                   *gRescanLock;
 volatile SInt32           gNewCpus;                   /* CPUs a rescan found */
 volatile SInt32           gRescanSeen;                /* CPUs a rescan's rendezvous reached */
 bool                      gWantEnabled;               /* enableAll() succeeded: CPUs that show up later get SVM too */
+bool                      gCapabilitiesReady;
+uint32_t                  gCommonSvmFeatures;
+uint32_t                  gMinimumAsids;
+uint32_t                  gMinimumGuestPhysBits;
 uint32_t                  gNCpus;
 volatile SInt32           gActive;
 volatile SInt32           gHealed;    /* times ensureThisCpu() restored EFER.SVME or VM_HSAVE_PA */
@@ -77,7 +81,19 @@ void recordWakeTsc()
  */
 bool cpuUsable(const CpuProbe &p)
 {
-    return p.vendorAmd && p.svmSupported && !p.svmDisabled;
+    if (!p.vendorAmd || !p.svmSupported || p.svmDisabled)
+        return false;
+    /*
+     * Once the initial VM capability contract has been published, a CPU that
+     * appears later may join only if it can safely execute every feature and
+     * address width already exposed to VMs. Otherwise it stays out of the SVM
+     * execution set; changing the contract underneath existing VMs is unsafe.
+     */
+    if (!gCapabilitiesReady)
+        return true;
+    return (p.features & gCommonSvmFeatures) == gCommonSvmFeatures &&
+           p.numAsids >= gMinimumAsids &&
+           p.guestPhysBits >= gMinimumGuestPhysBits;
 }
 
 /** gMaxIndex is raised by several CPUs at once, so a plain compare-and-store could lose the highest one. */
@@ -336,6 +352,10 @@ void probe(AMDHVInfo *out, bool readMsrs)
 {
     if (!gRescanLock)
         gRescanLock = IOLockAlloc();
+    gCapabilitiesReady = false;
+    gCommonSvmFeatures = 0;
+    gMinimumAsids = 0;
+    gMinimumGuestPhysBits = 0;
     bzero(gProbe, sizeof(gProbe));
     bzero(gSeenCpu, sizeof(gSeenCpu));
     gReadMsrs = readMsrs;
@@ -375,6 +395,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
     const CpuProbe *reference = &gProbe[0];
     uint32_t commonFeatures = 0xFFFFFFFFu;
     uint32_t minAsids = 0xFFFFFFFFu;
+    uint32_t minGuestPhysBits = 0xFFFFFFFFu;
     uint32_t usable = 0;
     for (uint32_t i = 0; i < gNCpus; i++) {
         const CpuProbe &c = gProbe[i];
@@ -385,8 +406,17 @@ void probe(AMDHVInfo *out, bool readMsrs)
         commonFeatures &= c.features;
         if (c.numAsids < minAsids)
             minAsids = c.numAsids;
+        if (!c.guestPhysBits)
+            minGuestPhysBits = 0;
+        else if (minGuestPhysBits && c.guestPhysBits < minGuestPhysBits)
+            minGuestPhysBits = c.guestPhysBits;
         usable++;
     }
+
+    gCommonSvmFeatures = usable ? commonFeatures : 0;
+    gMinimumAsids = usable ? minAsids : 0;
+    gMinimumGuestPhysBits = usable ? minGuestPhysBits : 0;
+    gCapabilitiesReady = true;
 
     const CpuProbe &p = *reference;
     out->vendorIsAmd       = p.vendorAmd;
@@ -399,7 +429,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
     out->svmRevision       = p.svmRevision;
     out->numAsids          = usable ? minAsids : p.numAsids;
     out->svmFeatures       = usable ? commonFeatures : p.features;
-    out->nCpusSvmUsable    = usable;
+    out->nCpusSvmUsable    = usableCount();
     out->nCpusSvmActive    = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     AMDHV_INFO("SVM capability intersection: %u usable CPUs, common features=0x%x, minimum ASIDs=%u",
                usable, out->svmFeatures, out->numAsids);
