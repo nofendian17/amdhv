@@ -473,9 +473,10 @@ different prologue, instruction selection, thunk, or kernel build causes the fea
 fail closed. This remains a version-sensitive implementation detail, not a supported
 public API. Keep the write opt-in and retain the fail-closed behavior.
 
-AMDHV now logs `kern.osversion` during front-end startup before provider takeover. This is a
-build identifier for diagnostics and test reports only; it is **not** an allowlist and does not
-make an unreviewed XNU build supported.
+AMDHV now logs `kern.osversion` (OS build identifier) and `kern.version` (kernel version/build string)
+during front-end startup before provider takeover. These values are diagnostic evidence only; they are
+**not** an allowlist and do not make an unreviewed XNU build supported. See
+[`XNU_COMPATIBILITY_MATRIX.md`](XNU_COMPATIBILITY_MATRIX.md) for the evidence and approval criteria.
 
 ### Follow-up required before claiming broad macOS compatibility
 
