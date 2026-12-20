@@ -407,3 +407,80 @@ the one-VM-per-task rule.
 - [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — evidence and open-work register.
 - [APIC_PENDING.md](APIC_PENDING.md) — APIC wire format and remaining gaps.
 - [docs index](README.md) — the full documentation map.
+
+## XNU provider ABI audit (2026-12-20)
+
+This section distinguishes the public userspace Hypervisor.framework contract from the
+kernel-side provider interface used by AMDHV.
+
+### What was compared
+
+The project-local declaration in `kext/Source/core/HvKextAbi.hpp` was compared with
+Apple's `osfmk/kern/hv_support_kext.h` at:
+
+- [xnu-11417.140.69](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/osfmk/kern/hv_support_kext.h)
+- [xnu-12377.121.6](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/hv_support_kext.h)
+
+The declarations match for both revisions: `hv_trap_t`, trap type values, the two-field
+trap-table structure, the eight callback fields and their order, and the registration,
+release, target, and dispatch declarations. In particular, `memory_pressure` remains
+the eighth callback slot even though the XNU implementation does not invoke it in the
+reviewed source. The existing `tests/hv_kext_abi_test.cpp` checks the callback field
+offsets and total size; `tests/hv_support_decode_test.cpp` checks the two recognized
+x86-64 instruction encodings used by the `hv_get_support` decoder.
+
+This is a source comparison against two XNU tags, not a guarantee for every macOS build.
+The declarations are kernel-provider internals, not a stable public KEXT ABI contract.
+The public Hypervisor.framework documentation describes userspace VM/vCPU APIs and
+requires the platform's supported virtualization hardware; it does not promise that
+third-party KEXTs may replace Apple's provider or that these private declarations remain
+binary-compatible. See Apple's [Hypervisor overview](https://developer.apple.com/documentation/Hypervisor)
+and [kernel hv_set_traps reference](https://developer.apple.com/documentation/kernel/1507088-hv_set_traps).
+
+### Confirmed lifecycle hazard — unload is not proven safe
+
+The reviewed XNU implementation of `hv_release_traps()` and `hv_release_callbacks()`
+takes its internal mutex while clearing the tables/callbacks. However, the trap dispatch
+macro and suspend/resume callback paths read and invoke the registered function pointers
+without holding that mutex or waiting for in-flight invocations to finish. For example,
+`hv_task_trap()` dispatches through the table directly; `hv_suspend()` checks the
+enabled flag and then calls the suspend callback directly.
+
+Therefore, releasing the tables/callbacks is not, by itself, a quiescence barrier. A
+concurrent kernel path may already have observed a function pointer when AMDHV begins
+teardown. The current `gLiveVms` check protects VM-owned resources, but it does not
+prove that no trap or lifecycle callback is currently executing or about to enter the
+KEXT. The same concern applies to runtime `setMode(0)`, not only system unload.
+
+**Operational limitation:** do not treat successful `hv_release_*` calls or a zero live-VM
+count as proof that unloading the KEXT is safe. Until a supported XNU-side quiescence
+mechanism or a resident trampoline design is established, native-provider registration
+must be considered non-unload-safe. Do not attempt to unload/reload AMDHV after enabling
+`amdhv_hv` on a running system. This is a static source-level finding; no race reproduction
+or hardware unload stress test has been performed.
+
+### `kern.hv_support` discovery
+
+Apple's XNU source defines `hv_support_available` and implements `hv_get_support()`
+as its accessor. The project decodes the RIP-relative load in `hv_get_support()`, then
+checks alignment, the current value, the `kern.hv_support` sysctl value, and the value
+returned by `hv_get_support()` before writing. It reads both the accessor and sysctl
+again after the write and restores the original value if either check fails.
+
+Those checks reduce the risk of writing to a wrongly decoded address, but the instruction
+decoder still depends on a small set of exact compiler-generated x86-64 encodings. A
+different prologue, instruction selection, thunk, or kernel build causes the feature to
+fail closed. This remains a version-sensitive implementation detail, not a supported
+public API. Keep the write opt-in and retain the fail-closed behavior.
+
+### Follow-up required before claiming broad macOS compatibility
+
+- Define and enforce a supported XNU build/tag range at runtime, rather than assuming
+  that two reviewed tags represent every macOS release.
+- Capture the running kernel build identifier and compare it against an explicit
+  compatibility table before provider takeover.
+- Investigate whether a documented IOKit lifecycle mechanism can keep the provider
+  resident after registration. Do not add a best-effort in-KEXT reference counter and
+  call it safe: it cannot close the dispatch-before-entry window in XNU.
+- Test provider registration, suspend/resume, concurrent VM creation/destruction, and
+  system shutdown on each supported macOS build and real AMD hardware.
