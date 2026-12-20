@@ -38,7 +38,7 @@ COMMON  := -arch x86_64 -isysroot $(SDK) -mmacosx-version-min=10.15 \
            -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
            -Wall -Wextra $(OPT)
 
-CXXFLAGS := $(COMMON) -std=gnu++17 -fapple-kext -fno-exceptions -fno-rtti -fno-builtin -MMD -MP
+CXXFLAGS := $(COMMON) -std=gnu++17 -fapple-kext -fno-exceptions -fno-rtti -fno-builtin -MMD -MP -DAMDHV_VERSION=\"$(VERSION)\"
 CFLAGS   := $(COMMON) -fno-builtin -MMD -MP
 
 # Header dependencies: editing a .hpp/.h rebuilds every object that includes it.

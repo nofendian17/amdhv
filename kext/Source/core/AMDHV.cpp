@@ -9,7 +9,9 @@
 
 #define super IOService
 
-#define AMDHV_VERSION "0.2.0"
+#ifndef AMDHV_VERSION
+#define AMDHV_VERSION "0.0.0"
+#endif
 
 OSDefineMetaClassAndStructors(com_amdhv_AMDHV, IOService)
 
@@ -92,7 +94,6 @@ bool com_amdhv_AMDHV::start(IOService *provider)
         uint32_t enable = 0;
         bootArgValue("amdhv_enable_svm", &enable);
         if (enable) {
-            AMDHV_INFO("enabling SVM (EFER.SVME and VM_HSAVE_PA on every CPU)");
             uint32_t n = amdhv::svm::enableAll();
             if (n && fSelfTest) {
                 uint32_t ok, total;

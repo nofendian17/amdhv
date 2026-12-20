@@ -94,6 +94,9 @@ const char *const kThreadNames[kTraps] = {
  */
 void logTrap(unsigned type, unsigned index, uint64_t arg, SInt32 n)
 {
+    if (amdhv::log::level() < AMDHV_LOG_DEBUG)
+        return;
+
     const char *name = (type == HV_TASK_TRAP ? kTaskNames : kThreadNames)[index];
     uint64_t w[8] = {0};
     unsigned words = 0;
@@ -104,16 +107,16 @@ void logTrap(unsigned type, unsigned index, uint64_t arg, SInt32 n)
                 words = sizes[i] / 8;
     }
     if (words >= 5)
-        AMDHV_INFO("trap %s %u %s #%d pid %d arg=%#llx [%#llx %#llx %#llx %#llx %#llx%s]", type == HV_TASK_TRAP ? "task" : "thread", index,
+        AMDHV_DBG("trap %s %u %s #%d pid %d arg=%#llx [%#llx %#llx %#llx %#llx %#llx%s]", type == HV_TASK_TRAP ? "task" : "thread", index,
                  name, (int)n, proc_selfpid(), arg, w[0], w[1], w[2], w[3], w[4], words > 5 ? " ..." : "");
     else if (words >= 2)
-        AMDHV_INFO("trap %s %u %s #%d pid %d arg=%#llx [%#llx %#llx]", type == HV_TASK_TRAP ? "task" : "thread", index, name, (int)n,
+        AMDHV_DBG("trap %s %u %s #%d pid %d arg=%#llx [%#llx %#llx]", type == HV_TASK_TRAP ? "task" : "thread", index, name, (int)n,
                  proc_selfpid(), arg, w[0], w[1]);
     else if (words == 1)
-        AMDHV_INFO("trap %s %u %s #%d pid %d arg=%#llx [%#llx]", type == HV_TASK_TRAP ? "task" : "thread", index, name, (int)n,
+        AMDHV_DBG("trap %s %u %s #%d pid %d arg=%#llx [%#llx]", type == HV_TASK_TRAP ? "task" : "thread", index, name, (int)n,
                  proc_selfpid(), arg, w[0]);
     else
-        AMDHV_INFO("trap %s %u %s #%d pid %d arg=%#llx", type == HV_TASK_TRAP ? "task" : "thread", index, name, (int)n, proc_selfpid(),
+        AMDHV_DBG("trap %s %u %s #%d pid %d arg=%#llx", type == HV_TASK_TRAP ? "task" : "thread", index, name, (int)n, proc_selfpid(),
                  arg);
 }
 
@@ -1419,11 +1422,11 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
         __builtin_memcpy(v->ro + sizeof(execNs), &v->idleNs, sizeof(v->idleNs));
     }
 
-    /* What a client that is new to the native path does: the first exits, then one in 5000. Lets a stalled guest be read from amd-info log. */
+    /* Sampled run-exit log for debugging stalled guests without flooding the default INFO ring. */
     {
         static volatile SInt32 runs;
         SInt32 n = OSIncrementAtomic(&runs) + 1;
-        if (n <= 120 || (n % 5000) == 0) {
+        if ((n <= 120 || (n % 5000) == 0) && amdhv::log::level() >= AMDHV_LOG_DEBUG) {
             uint64_t reason = 0, qual = 0, ilen = 0, intr = 0, cr0 = 0;
             for (unsigned i = 0; i < AMDHV_RUN_NFIELDS; i++) {
                 const uint64_t f = v->out.fields[i];
@@ -1436,7 +1439,7 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
                 default: break;
                 }
             }
-            AMDHV_INFO("hv front end: run %d vcpu%u exit reason %llu qual %#llx ilen %llu rip %#llx rflags %#llx rax %#llx rcx %#llx rdx %#llx in rax %#llx rcx %#llx rdx %#llx intr %#llx cr0 %#llx",
+            AMDHV_DBG("hv front end: run #%d vcpu%u reason=%llu qual=%#llx ilen=%llu rip=%#llx rflags=%#llx rax=%#llx rcx=%#llx rdx=%#llx in_rax=%#llx in_rcx=%#llx in_rdx=%#llx intr=%#llx cr0=%#llx",
                      (int)n, v->id, (unsigned long long)(reason & 0xffff), (unsigned long long)qual, (unsigned long long)ilen,
                      (unsigned long long)v->out.regs.rip, (unsigned long long)v->out.regs.rflags, (unsigned long long)v->out.regs.rax,
                      (unsigned long long)v->out.regs.rcx, (unsigned long long)v->out.regs.rdx, (unsigned long long)inRax, (unsigned long long)inRcx,
@@ -2240,7 +2243,7 @@ bool setMode(uint32_t m)
             return false;
     }
     __atomic_store_n(&gMode, m, __ATOMIC_RELEASE);
-    AMDHV_INFO("hv front end: registered (mode %u: traps are logged and answered %s)", m,
+    AMDHV_INFO("hv front end: registered (mode %u: traps answered %s; trap/run tracing at debug log level)", m,
              m >= 2 ? "success" : "HV_UNSUPPORTED");
     return true;
 }
@@ -2385,11 +2388,11 @@ void start(com_amdhv_AMDHV *service)
     char osBuild[32] = {};
     size_t osBuildLength = sizeof(osBuild);
     const int osBuildResult = sysctlbyname("kern.osversion", osBuild, &osBuildLength, nullptr, 0);
-    if (osBuildResult == 0 && osBuildLength > 0) {
+    if (osBuildResult == 0 && osBuildLength > 0 && osBuild[0] != '\0') {
         osBuild[sizeof(osBuild) - 1] = '\0';
         AMDHV_INFO("kernel build: kern.osversion=%s", osBuild);
     } else {
-        AMDHV_WARN("could not read kern.osversion (sysctl result %d)", osBuildResult);
+        AMDHV_WARN("could not read kern.osversion (sysctl result %d, len %zu)", osBuildResult, osBuildLength);
     }
 
     /*
@@ -2400,11 +2403,11 @@ void start(com_amdhv_AMDHV *service)
     char kernelVersion[512] = {};
     size_t kernelVersionLength = sizeof(kernelVersion);
     const int kernelVersionResult = sysctlbyname("kern.version", kernelVersion, &kernelVersionLength, nullptr, 0);
-    if (kernelVersionResult == 0 && kernelVersionLength > 0) {
+    if (kernelVersionResult == 0 && kernelVersionLength > 0 && kernelVersion[0] != '\0') {
         kernelVersion[sizeof(kernelVersion) - 1] = '\0';
         AMDHV_INFO("kernel version: %s", kernelVersion);
     } else {
-        AMDHV_WARN("could not read kern.version (sysctl result %d)", kernelVersionResult);
+        AMDHV_WARN("could not read kern.version (sysctl result %d, len %zu)", kernelVersionResult, kernelVersionLength);
     }
 
     gSvc = service;
