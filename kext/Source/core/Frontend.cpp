@@ -2365,6 +2365,22 @@ bool setSysctl(bool on)
  */
 void start(com_amdhv_AMDHV *service)
 {
+    /*
+     * Record the exact OS build before provider takeover. kern.osversion is the
+     * kernel's build identifier (for example, 24H241), not a compatibility
+     * guarantee; it makes field reports reproducible and supports an explicit
+     * XNU-build matrix.
+     */
+    char osBuild[32] = {};
+    size_t osBuildLength = sizeof(osBuild);
+    const int osBuildResult = sysctlbyname("kern.osversion", osBuild, &osBuildLength, nullptr, 0);
+    if (osBuildResult == 0 && osBuildLength > 0) {
+        osBuild[sizeof(osBuild) - 1] = '\\0';
+        AMDHV_INFO("kernel build: kern.osversion=%s", osBuild);
+    } else {
+        AMDHV_WARN("could not read kern.osversion (sysctl result %d)", osBuildResult);
+    }
+
     gSvc = service;
     if (!gTargetLock)
         gTargetLock = IOLockAlloc();
