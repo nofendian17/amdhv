@@ -35,7 +35,7 @@
  * the unmodified Hypervisor.framework talks to this kext. This is native mode only: no userspace
  * shim and no client patches, unlike the RyzenHV project this was ported from.
  *
- * The kernel side of the interface below is public (xnu osfmk/kern/hv_support_kext.h), the declarations are repeated
+ * The kernel side of the interface below is a private XNU provider interface (osfmk/kern/hv_support_kext.h), not a stable third-party KEXT ABI; declarations are repeated
  * here so that the build does not depend on which private headers the SDK ships.
  *
  * How to read this file (high level):
