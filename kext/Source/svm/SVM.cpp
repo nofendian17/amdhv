@@ -797,6 +797,12 @@ uint32_t usableCpuCount()
     return usableCount();
 }
 
+/* CPUID 8000_000A:EBX minimum across CPUs allowed to execute guests. */
+uint32_t commonAsidCount()
+{
+    return gCapabilitiesReady ? gMinimumAsids : 0;
+}
+
 /*
  * Return the smallest nested-paging guest-physical width across all CPUs that
  * can execute a guest. Zero means at least one usable CPU did not report a
