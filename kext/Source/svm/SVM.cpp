@@ -516,6 +516,8 @@ uint32_t enableAll()
     /* If the next step panics, this is the last line you will see. */
     AMDHV_SYNC("enabling SVM on %u CPUs now (writing EFER and VM_HSAVE_PA)", usableCount());
 
+    /* Refresh the live CPU set: the probe inventory can outlive CPU hotplug. */
+    bzero(gOnlineCpu, sizeof(gOnlineCpu));
     mp_rendezvous_no_intrs(enableAction, nullptr);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
