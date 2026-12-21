@@ -59,6 +59,15 @@ int main()
     endResume(suspended, epoch);
     CHECK(epoch == before);
 
+    /* A kick that exits a suspended run must be consumed; a later kick must remain observable. */
+    volatile uint32_t kick = 1;
+    CHECK(consumeKick(kick));
+    CHECK(kick == 0);
+    CHECK(!consumeKick(kick));
+    __atomic_store_n(&kick, 1, __ATOMIC_RELEASE);
+    CHECK(consumeKick(kick));
+    CHECK(kick == 0);
+
     /* Inside hv_vcpu_run during a suspend the thread waits for the resume instead of returning
      * an error (the framework treats that as fatal and tears the VM down). A kick ends the wait
      * so destroy/interrupt stay responsive; unsuspended, a kick is the normal loop's business. */
