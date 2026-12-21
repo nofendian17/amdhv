@@ -195,9 +195,12 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         if (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) !=
             svm::SuspendWait::NotSuspended) {
             IOLockUnlock(fLock);
-            while (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
-                   svm::SuspendWait::Wait)
-                IOSleep(20);
+            if (!svm::waitWhileSuspended(&fKick)) {
+                /* Defensive fallback if the event lock could not be allocated at probe time. */
+                while (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
+                       svm::SuspendWait::Wait)
+                    IOSleep(20);
+            }
             IOLockLock(fLock);
             if (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
                 svm::SuspendWait::KickedOut) {    /* still asleep, but the client kicked this vCPU */
