@@ -500,7 +500,7 @@ uint32_t enableAll()
     const uint32_t before = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     if (onlineUsableCount() && onlineActiveCount() == onlineUsableCount()) {
         IOLockUnlock(gRescanLock);
-        return before;                 /* fully enabled, nothing to retry */
+        return onlineActiveCount();    /* fully enabled on the live CPU set */
     }
 
     for (uint32_t i = 0; i < gNCpus; i++) {
@@ -537,7 +537,7 @@ uint32_t enableAll()
      */
     gWantEnabled = (active > 0) || suspended;
     IOLockUnlock(gRescanLock);
-    return active;
+    return onlineActiveCount();
 }
 
 /**
@@ -795,7 +795,7 @@ bool verifyAll(uint32_t *ok, uint32_t *total)
  */
 uint32_t activeCpuCount()
 {
-    return (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    return onlineActiveCount();
 }
 
 /**
@@ -947,7 +947,7 @@ uint32_t rescan()
             AMDHV_SYNC("rescan: enabling SVM on the CPUs that came up late");
             mp_rendezvous_no_intrs(enableAction, nullptr);
             enabled = (uint32_t)((int)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE) - before);
-            AMDHV_INFO("rescan: SVM now on %d of %u CPUs", (int)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
+            AMDHV_INFO("rescan: SVM now on %u of %u online usable CPUs", onlineActiveCount(), onlineUsableCount());
         }
     }
 
