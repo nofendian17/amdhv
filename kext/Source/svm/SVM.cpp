@@ -36,6 +36,7 @@ IOBufferMemoryDescriptor *gHostSave[AMDHV_MAX_CPUS];
 uint64_t                  gHostSavePa[AMDHV_MAX_CPUS];
 uint8_t                   gSeenCpu[AMDHV_MAX_CPUS];     /* this CPU has been probed */
 uint8_t                   gOnlineCpu[AMDHV_MAX_CPUS];   /* present in the most recent CPU rendezvous */
+volatile bool             gOnlineCpuRefreshing;         /* gate VMRUN while that set is rebuilt */
 uint8_t                   gOn[AMDHV_MAX_CPUS];          /* SVM is on here (counted in gActive) */
 IOLock                   *gRescanLock;
 IOLock                   *gSuspendWaitLock;  /* event wait for vCPUs parked across host sleep */
@@ -409,7 +410,9 @@ void probe(AMDHVInfo *out, bool readMsrs)
      */
     gSeen     = 0;
     gMaxIndex = 0;
+    __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
     mp_rendezvous_no_intrs(probeAction, nullptr);
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
     AMDHV_STAT_INC(probeRuns);
 
     gNCpus = (uint32_t)gMaxIndex + 1;
@@ -523,8 +526,10 @@ uint32_t enableAll()
     AMDHV_SYNC("enabling SVM on %u CPUs now (writing EFER and VM_HSAVE_PA)", usableCount());
 
     /* Refresh the live CPU set: the probe inventory can outlive CPU hotplug. */
+    __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
     clearOnlineCpu();
     mp_rendezvous_no_intrs(enableAction, nullptr);
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     AMDHV_STAT_ADD(enableCpusOk, active - before);   /* CPUs added by this call, not a recount */
@@ -673,8 +678,10 @@ static uint32_t reenableAfterSuspend(const char *why)
     AMDHV_SYNC("%s: turning SVM back on", why);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
+    __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
     clearOnlineCpu();
     mp_rendezvous_no_intrs(enableAction, &gResumeEnableToken);
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     /* The rendezvous only visits CPUs currently online. Offline CPUs remain in the
@@ -811,6 +818,8 @@ uint32_t activeCpuCount()
  */
 bool activeOnAllUsable()
 {
+    if (__atomic_load_n(&gOnlineCpuRefreshing, __ATOMIC_ACQUIRE))
+        return false;
     return canEnterGuest(__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) ||
                          __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), onlineActiveCount(), onlineUsableCount());
 }
@@ -921,8 +930,10 @@ uint32_t rescan()
 
     gNewCpus = 0;
     gRescanSeen = 0;
+    __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
     clearOnlineCpu();
     mp_rendezvous_no_intrs(rescanProbeAction, nullptr);
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
     /* Logged the first time even when nothing is new: it tells whether the rendezvous reaches the late CPUs at all. */
     static bool sLoggedOnce;
     if (gNewCpus || !sLoggedOnce) {
