@@ -130,11 +130,22 @@ echo
 echo "sleeping now; wake the machine by hand (keyboard or power button)..."
 pmset sleepnow || { echo "pmset sleepnow failed" >&2; exit 1; }
 
-# pmset returns before the machine is down. The process freezes with the system
-# and resumes after the wake, so this is just a settle delay. It has to outlast
-# com.apple.powermanagement.darkwakelinger, which holds the transition ~15 s; a
-# shorter wait snapshots the state before S3 is reached.
-sleep "$SETTLE"
+# pmset returns before the machine is down, and com.apple.powermanagement.darkwakelinger
+# holds the transition for ~15 s. Declaring user activity before S3 is actually reached
+# aborts the sleep (the log then shows "DarkWake from Invalid"), so wait for the only
+# reliable signal that the host slept: kern.sleep_abs_time changing. This process is
+# frozen while the host is asleep, so the check runs right after the wake.
+before_abs_sleep=$(num "$(get sleep_abs_time "$BEFORE")")
+deadline=$((SECONDS + SETTLE + 60))
+while :; do
+    now_abs_sleep=$(num "$(sysctl -n kern.sleep_abs_time 2>/dev/null)")
+    [ "${now_abs_sleep:-0}" -ne 0 ] && [ "$now_abs_sleep" != "$before_abs_sleep" ] && break
+    if [ "$SECONDS" -ge "$deadline" ]; then
+        echo "note: the host did not enter S3 within $((SETTLE + 60))s; not promoting the wake" >&2
+        break
+    fi
+    sleep 1
+done
 
 # A dark wake does not deliver kIOMessageSystemHasPoweredOn, so declare chosen
 # user activity to make the framework do a full wake and move the wake counter.

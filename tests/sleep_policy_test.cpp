@@ -59,6 +59,15 @@ int main()
     endResume(suspended, epoch);
     CHECK(epoch == before);
 
+    /* A kick that exits a suspended run must be consumed; a later kick must remain observable. */
+    volatile uint32_t kick = 1;
+    CHECK(consumeKick(kick));
+    CHECK(kick == 0);
+    CHECK(!consumeKick(kick));
+    __atomic_store_n(&kick, 1, __ATOMIC_RELEASE);
+    CHECK(consumeKick(kick));
+    CHECK(kick == 0);
+
     /* Inside hv_vcpu_run during a suspend the thread waits for the resume instead of returning
      * an error (the framework treats that as fatal and tears the VM down). A kick ends the wait
      * so destroy/interrupt stay responsive; unsuspended, a kick is the normal loop's business. */
@@ -74,6 +83,75 @@ int main()
     CHECK(suspendWait(suspended, true)  == SuspendWait::KickedOut);
     endResume(suspended, epoch);
     CHECK(suspendWait(suspended, false) == SuspendWait::NotSuspended);
+
+    /* A vCPU that cannot enter the guest: only a real teardown may turn into a fatal
+     * error. A sleep in progress parks; a resume with CPUs still missing parks and
+     * retries; a stopped/never-enabled SVM reports the error. */
+    CHECK(cpuWait(true,  true,  false) == CpuWait::Suspended);
+    CHECK(cpuWait(true,  false, false) == CpuWait::Suspended);   /* probe-only instance */
+    CHECK(cpuWait(false, true,  false) == CpuWait::Rescan);      /* partial re-enable after wake */
+    CHECK(cpuWait(false, true,  true)  == CpuWait::None);        /* disableAll() in progress */
+    CHECK(cpuWait(false, false, false) == CpuWait::None);        /* SVM was never enabled */
+
+    /* ---- Apple's root-domain message sequences (IOPMrootDomain.cpp) ---- */
+
+    /* Normal S3 with a full wake: WillSleep -> [power off] -> WillPowerOn -> HasPoweredOn. */
+    {
+        bool s = false;
+        CHECK(pmAction(PmEvent::WillSleep, s) == PmAction::Suspend);
+        s = true;
+        CHECK(pmAction(PmEvent::WillPowerOn, s) == PmAction::NoteWake);
+        CHECK(pmAction(PmEvent::HasPoweredOn, s) == PmAction::Resume);
+        s = false;
+        CHECK(pmAction(PmEvent::HasPoweredOn, s) == PmAction::None);   /* nothing outstanding */
+    }
+
+    /* IOServicePM sends WillSleep twice for one sleep: the second must not tear down again. */
+    {
+        bool s = false;
+        CHECK(pmAction(PmEvent::WillSleep, s) == PmAction::Suspend);
+        s = true;
+        CHECK(pmAction(PmEvent::WillSleep, s) == PmAction::None);
+    }
+
+    /* Idle cancel after WillSleep: XNU balances it with WillPowerOn + HasPoweredOn. */
+    {
+        bool s = true;
+        CHECK(pmAction(PmEvent::WillPowerOn, s) == PmAction::NoteWake);
+        CHECK(pmAction(PmEvent::HasPoweredOn, s) == PmAction::Resume);
+    }
+
+    /* Vetoed idle sleep: CanSystemSleep -> WillNotSleep, and nothing was torn down. */
+    {
+        bool s = false;
+        CHECK(pmAction(PmEvent::CanSleep, s) == PmAction::None);
+        CHECK(pmAction(PmEvent::WillNotSleep, s) == PmAction::None);
+    }
+
+    /* Defensive: WillNotSleep after a teardown (XNU does not send this) undoes it. */
+    CHECK(pmAction(PmEvent::WillNotSleep, true) == PmAction::Cancel);
+
+    /* Dark wake, then back to sleep: the wake does not end the suspend and the next sleep
+     * does not tear down an already suspended system. */
+    {
+        bool s = false;
+        CHECK(pmAction(PmEvent::WillSleep, s) == PmAction::Suspend);
+        s = true;
+        CHECK(pmAction(PmEvent::WillPowerOn, s) == PmAction::NoteWake);
+        CHECK(pmAction(PmEvent::WillSleep, s) == PmAction::None);
+        CHECK(pmAction(PmEvent::WillPowerOn, s) == PmAction::NoteWake);
+        CHECK(pmAction(PmEvent::HasPoweredOn, s) == PmAction::Resume);
+    }
+
+    /* Shutdown/restart/paging and unknown messages do not touch the sleep state machine:
+     * the provider's stop() owns that teardown. */
+    {
+        bool s = false;
+        CHECK(pmAction(PmEvent::WillPowerOff, s) == PmAction::None);
+        CHECK(pmAction(PmEvent::WillRestart, s) == PmAction::None);
+        CHECK(pmAction(PmEvent::PagingOff, s) == PmAction::None);
+        CHECK(pmAction(PmEvent::Other, s) == PmAction::None);
+    }
 
     if (fails) { printf("sleep_policy_test: %d FAILED\n", fails); return 1; }
     printf("sleep_policy_test: OK\n");

@@ -156,14 +156,21 @@ void testShadowAndErrors()
 void testInterruptibility()
 {
     Fixture f;
-    CHECK(f.st.write(0x4824, 1) == R_OK);                      /* blocking by STI */
-    CHECK((f.vmcb.control.intState & 1) && rd(f, 0x4824) == 1);
-    CHECK(f.st.write(0x4824, 0) == R_OK);
+    /* STI/MOV-SS shadow is intentionally dropped: SVM HLT intercept + VZ restore deadlocks. */
+    CHECK(f.st.write(0x4824, 1) == R_OK);                      /* blocking by STI -> dropped */
+    CHECK(!(f.vmcb.control.intState & 1) && rd(f, 0x4824) == 0);
+    CHECK(f.st.write(0x4824, 2) == R_OK);                      /* blocking by MOV-SS -> dropped */
+    CHECK(!(f.vmcb.control.intState & 1) && rd(f, 0x4824) == 0);
+    CHECK(f.st.write(0x4824, 3) == R_OK);                      /* STI+MOVSS -> dropped */
     CHECK(!(f.vmcb.control.intState & 1) && rd(f, 0x4824) == 0);
     CHECK(f.st.write(0x4824, 8) == R_OK);                      /* NMI blocking is kept in the shadow */
     CHECK(rd(f, 0x4824) == 8);
-    f.vmcb.control.intState = 1;                               /* hardware set the shadow (after STI) */
-    CHECK(rd(f, 0x4824) == 8 + 1);
+    /* Hardware-set shadow is hidden from the client, but clearInterruptShadow() still clears VMCB. */
+    f.vmcb.control.intState = 1;
+    CHECK(rd(f, 0x4824) == 8);                                 /* shadow hidden from VMX view */
+    f.st.clearInterruptShadow();
+    CHECK(!(f.vmcb.control.intState & 1));
+    CHECK(rd(f, 0x4824) == 8);                                 /* NMI blocking preserved */
 }
 
 void testControls()

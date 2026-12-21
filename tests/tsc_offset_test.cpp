@@ -98,6 +98,17 @@ void testSleepLossOnlyWhenTheTscWentBackwards()
     CHECK(amdhv::tsc::sleepLoss(1000, 5000) == 0);
 }
 
+void testSleepDurationFromWallAndAwakeTime()
+{
+    /* Wall time advanced 100, the host was awake for 40 of it: 60 ticks were spent asleep. */
+    CHECK(amdhv::tsc::sleepDuration(100, 40) == 60);
+    /* No sleep (or a cancelled one): the two clocks agree. */
+    CHECK(amdhv::tsc::sleepDuration(40, 40) == 0);
+    /* RTC second granularity can make the wall reading look shorter than the awake time:
+     * never return a negative (wrapped) duration. */
+    CHECK(amdhv::tsc::sleepDuration(10, 40) == 0);
+}
+
 void testSyncIsRebasedOntoLaterSleepLoss()
 {
     const amdhv::tsc::Sync sync = { 0x5000, 100, 1 };
@@ -129,6 +140,7 @@ int main()
     testSyncTscConsumesTheRelativeRequest();
     testSyncBetweenRunsIsAppliedToAnExistingVcpu();
     testSleepLossOnlyWhenTheTscWentBackwards();
+    testSleepDurationFromWallAndAwakeTime();
     testSyncIsRebasedOntoLaterSleepLoss();
     testSyncCellGenerations();
     if (fails) {

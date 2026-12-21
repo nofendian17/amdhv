@@ -280,6 +280,30 @@ inline void vcpuUnregisterLocked(HvVcpu *v)
         }
     }
 }
+void foldHostTscLossIntoClockLocked(HvVm *vm);   /* defined with the TSC traps below */
+
+/* Live VMs, for the wake-time repair of every hv_tsc_clock() commpage copy. gTargetLock is the
+ * outermost lock of the VM lifetime; tscLock is only taken after it has been released elsewhere,
+ * so holding both here (target first) cannot invert with a vCPU or a sync trap. */
+HvVm *gClockVms;
+
+inline void clockRegisterLocked(HvVm *vm)
+{
+    vm->clockNext = gClockVms;
+    gClockVms     = vm;
+}
+
+inline void clockUnregisterLocked(HvVm *vm)
+{
+    for (HvVm **p = &gClockVms; *p; p = &(*p)->clockNext) {
+        if (*p == vm) {
+            *p = vm->clockNext;
+            vm->clockNext = nullptr;
+            return;
+        }
+    }
+}
+
 inline bool vcpuPin(HvVcpu *v)
 {
     if (!v)
@@ -302,6 +326,19 @@ inline bool vcpuPin(HvVcpu *v)
     }
     IOLockUnlock(vm->lock);
     IOLockUnlock(gTargetLock);
+    if (ok) {
+        /*
+         * hv_tsc_clock() is the VM's commpage copy of rdtsc + adjust - base and the
+         * client reads it without a trap. The host TSC restarts near zero at S3
+         * wake, so a copy that has not been folded yet steps backwards by the time
+         * since the previous wake; a client that turns that into a timer deadline
+         * can lose the timer entirely. Fold before the caller uses the vCPU, not
+         * only in the first hv_vcpu_run after the wake.
+         */
+        IOLockLock(vm->tscLock);
+        foldHostTscLossIntoClockLocked(vm);
+        IOLockUnlock(vm->tscLock);
+    }
     return ok;
 }
 
@@ -362,6 +399,9 @@ void vmFree(HvVm *vm)
 {
     if (!vm)
         return;
+    IOLockLock(gTargetLock);
+    clockUnregisterLocked(vm);
+    IOLockUnlock(gTargetLock);
     if (vm->shared)
         vm->shared->release();                       /* unpins everything that is still mapped */
     for (unsigned i = 0; i < kMaxVcpus; i++) {
@@ -471,6 +511,9 @@ HvVm *vmCreate(uint64_t *info, IOReturn *err)
     info[0x100 / 8] = vm->map[0]->getAddress();
     info[0x108 / 8] = vm->map[1]->getAddress();
     info[0x110 / 8] = vm->map[2]->getAddress();
+    IOLockLock(gTargetLock);
+    clockRegisterLocked(vm);
+    IOLockUnlock(gTargetLock);
     return vm;
 }
 
@@ -1241,13 +1284,21 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
         uint32_t field = amdhv::hv::kSlotField[slot];
         /* A field the SVM core does not model is skipped, not fatal: the framework accepts any write to a slot. */
         if (field) {
-            IOReturn wr = cpu->vmcsWrite(field, *slotWord(v, slot));
+            const uint64_t val = *slotWord(v, slot);
+            if (amdhv::log::level() >= AMDHV_LOG_DEBUG && (field == 0x4016 || field == 0x4002 || field == 0x4824)) {
+                static volatile SInt32 vmcsLogged;
+                SInt32 n = OSIncrementAtomic(&vmcsLogged) + 1;
+                if (n <= 200 || (n % 5000) == 0)
+                    AMDHV_DBG("hv front end: vmcs write #%d vcpu%u field=%#x value=%#llx", (int)n, v->id, field,
+                              (unsigned long long)val);
+            }
+            IOReturn wr = cpu->vmcsWrite(field, val);
             if (wr != kIOReturnSuccess) {
                 rejected++;
                 static volatile SInt32 logged;
                 if (OSIncrementAtomic(&logged) < 20)    /* the framework told the client at write time; here the write is dropped, so say so */
                     AMDHV_INFO("hv front end: VMCS write refused by the core: field %#x slot %u value %#llx (0x%x)", field, slot,
-                             *slotWord(v, slot), wr);
+                             (unsigned long long)val, wr);
             }
         }
     }
@@ -2370,6 +2421,26 @@ bool setSysctl(bool on)
     gSupportSet = true;
     AMDHV_INFO("hv front end: kern.hv_support was %d, now 1 (read back through hv_get_support and the OID)", cur);
     return true;
+}
+
+/**
+ * @brief Fold the current host TSC repair into every live VM's hv_tsc_clock() copy.
+ *
+ * The host TSC restarts near zero at S3 wake while XNU rebases its own clocks. The
+ * commpage copy the client reads directly must not step backwards (hv.h: "The clock
+ * value is monotonically increasing"), so it is repaired at wake for every VM before
+ * the vCPUs are allowed to run again -- not just for the first vCPU that happens to
+ * be pinned afterwards.
+ */
+void foldWakeClockAll()
+{
+    IOLockLock(gTargetLock);
+    for (HvVm *vm = gClockVms; vm; vm = vm->clockNext) {
+        IOLockLock(vm->tscLock);
+        foldHostTscLossIntoClockLocked(vm);
+        IOLockUnlock(vm->tscLock);
+    }
+    IOLockUnlock(gTargetLock);
 }
 
 /**
