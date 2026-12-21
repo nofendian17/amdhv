@@ -204,6 +204,10 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             IOLockLock(fLock);
             if (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
                 svm::SuspendWait::KickedOut) {    /* still asleep, but the client kicked this vCPU */
+                /* Match the normal kick exit path: consume the request before returning.
+                 * Otherwise a caller that immediately runs this vCPU again can repeatedly
+                 * take this branch without ever parking in waitWhileSuspended(). */
+                svm::consumeKick(fKick);
                 timeslice = true;
                 takePendingEvent();
                 break;
