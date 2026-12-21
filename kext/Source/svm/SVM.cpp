@@ -174,7 +174,7 @@ void probeAction(void *)
     noteIndex(cpu);
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
-    gOnlineCpu[cpu] = 1;
+    __atomic_store_n(&gOnlineCpu[cpu], 1, __ATOMIC_RELEASE);
     gSeenCpu[cpu] = 1;
     probeThisCpu(cpu);
 }
@@ -186,7 +186,7 @@ void rescanProbeAction(void *)
     OSIncrementAtomic(&gRescanSeen);
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
-    gOnlineCpu[cpu] = 1;
+    __atomic_store_n(&gOnlineCpu[cpu], 1, __ATOMIC_RELEASE);
     if (gSeenCpu[cpu])
         return;
     noteIndex(cpu);
@@ -219,7 +219,7 @@ void enableAction(void *arg)
     int cpu = cpu_number();
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
-    gOnlineCpu[cpu] = 1;
+    __atomic_store_n(&gOnlineCpu[cpu], 1, __ATOMIC_RELEASE);
     if (gOn[cpu])
         return;               /* counted already (a rescan runs this on every CPU again) */
     if (!cpuUsable(gProbe[cpu]) || !gHostSavePa[cpu])
@@ -351,11 +351,17 @@ uint32_t usableCount()
 /* mp_rendezvous_no_intrs() visits CPUs online at that instant, not every CPU ever
  * discovered. Keep the execution gate scoped to that live set; gNCpus/gProbe retain
  * the capability inventory so a CPU that comes online later can still be enabled. */
+void clearOnlineCpu()
+{
+    for (uint32_t i = 0; i < AMDHV_MAX_CPUS; i++)
+        __atomic_store_n(&gOnlineCpu[i], 0, __ATOMIC_RELEASE);
+}
+
 uint32_t onlineUsableCount()
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < gNCpus; i++) {
-        if (gOnlineCpu[i] && cpuUsable(gProbe[i]))
+        if (__atomic_load_n(&gOnlineCpu[i], __ATOMIC_ACQUIRE) && cpuUsable(gProbe[i]))
             n++;
     }
     return n;
@@ -365,7 +371,7 @@ uint32_t onlineActiveCount()
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < gNCpus; i++) {
-        if (gOnlineCpu[i] && gOn[i] && cpuUsable(gProbe[i]))
+        if (__atomic_load_n(&gOnlineCpu[i], __ATOMIC_ACQUIRE) && gOn[i] && cpuUsable(gProbe[i]))
             n++;
     }
     return n;
@@ -394,7 +400,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
     gMinimumGuestPhysBits = 0;
     bzero(gProbe, sizeof(gProbe));
     bzero(gSeenCpu, sizeof(gSeenCpu));
-    bzero(gOnlineCpu, sizeof(gOnlineCpu));
+    clearOnlineCpu();
     gReadMsrs = readMsrs;
 
     /*
@@ -517,7 +523,7 @@ uint32_t enableAll()
     AMDHV_SYNC("enabling SVM on %u CPUs now (writing EFER and VM_HSAVE_PA)", usableCount());
 
     /* Refresh the live CPU set: the probe inventory can outlive CPU hotplug. */
-    bzero(gOnlineCpu, sizeof(gOnlineCpu));
+    clearOnlineCpu();
     mp_rendezvous_no_intrs(enableAction, nullptr);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
@@ -667,7 +673,7 @@ static uint32_t reenableAfterSuspend(const char *why)
     AMDHV_SYNC("%s: turning SVM back on", why);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
-    bzero(gOnlineCpu, sizeof(gOnlineCpu));
+    clearOnlineCpu();
     mp_rendezvous_no_intrs(enableAction, &gResumeEnableToken);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
@@ -915,7 +921,7 @@ uint32_t rescan()
 
     gNewCpus = 0;
     gRescanSeen = 0;
-    bzero(gOnlineCpu, sizeof(gOnlineCpu));
+    clearOnlineCpu();
     mp_rendezvous_no_intrs(rescanProbeAction, nullptr);
     /* Logged the first time even when nothing is new: it tells whether the rendezvous reaches the late CPUs at all. */
     static bool sLoggedOnce;
@@ -939,7 +945,7 @@ uint32_t rescan()
              * page, and the allocation itself is safe with the host asleep. */
             if (!gHostSavePa[i] && !allocHostSave(i))
                 continue;
-            if (gOnlineCpu[i] && !__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
+            if (__atomic_load_n(&gOnlineCpu[i], __ATOMIC_ACQUIRE) && !__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
                 need = true;
         }
         if (need) {
