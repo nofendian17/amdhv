@@ -696,8 +696,7 @@ bool waitWhileSuspended(volatile uint32_t *kickRequested)
 /* Wake all parked vCPUs after resume/cancel, or when a client kicks one while asleep. */
 void wakeSuspendWaiters()
 {
-    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
-        return;
+    /* Resume calls this after clearing gSuspended, so do not gate the wake on the predicate. */
     IOLock *lock = gSuspendWaitLock;
     if (!lock)
         return;
