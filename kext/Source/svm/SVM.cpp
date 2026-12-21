@@ -412,7 +412,6 @@ void probe(AMDHVInfo *out, bool readMsrs)
     gMaxIndex = 0;
     __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
     mp_rendezvous_no_intrs(probeAction, nullptr);
-    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
     AMDHV_STAT_INC(probeRuns);
 
     gNCpus = (uint32_t)gMaxIndex + 1;
@@ -463,6 +462,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
     gMinimumAsids = usable ? minAsids : 0;
     gMinimumGuestPhysBits = usable ? minGuestPhysBits : 0;
     gCapabilitiesReady = true;
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
 
     const CpuProbe &p = *reference;
     out->vendorIsAmd       = p.vendorAmd;
@@ -933,7 +933,6 @@ uint32_t rescan()
     __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
     clearOnlineCpu();
     mp_rendezvous_no_intrs(rescanProbeAction, nullptr);
-    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
     /* Logged the first time even when nothing is new: it tells whether the rendezvous reaches the late CPUs at all. */
     static bool sLoggedOnce;
     if (gNewCpus || !sLoggedOnce) {
@@ -968,6 +967,7 @@ uint32_t rescan()
         }
     }
 
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
     IOLockUnlock(gRescanLock);
     return enabled;
 }
