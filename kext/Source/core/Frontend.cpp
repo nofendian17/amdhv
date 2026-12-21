@@ -1284,21 +1284,13 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
         uint32_t field = amdhv::hv::kSlotField[slot];
         /* A field the SVM core does not model is skipped, not fatal: the framework accepts any write to a slot. */
         if (field) {
-            const uint64_t val = *slotWord(v, slot);
-            if (amdhv::log::level() >= AMDHV_LOG_DEBUG && (field == 0x4016 || field == 0x4002 || field == 0x4824)) {
-                static volatile SInt32 vmcsLogged;
-                SInt32 n = OSIncrementAtomic(&vmcsLogged) + 1;
-                if (n <= 200 || (n % 5000) == 0)
-                    AMDHV_DBG("hv front end: vmcs write #%d vcpu%u field=%#x value=%#llx", (int)n, v->id, field,
-                              (unsigned long long)val);
-            }
-            IOReturn wr = cpu->vmcsWrite(field, val);
+            IOReturn wr = cpu->vmcsWrite(field, *slotWord(v, slot));
             if (wr != kIOReturnSuccess) {
                 rejected++;
                 static volatile SInt32 logged;
                 if (OSIncrementAtomic(&logged) < 20)    /* the framework told the client at write time; here the write is dropped, so say so */
                     AMDHV_INFO("hv front end: VMCS write refused by the core: field %#x slot %u value %#llx (0x%x)", field, slot,
-                             (unsigned long long)val, wr);
+                             *slotWord(v, slot), wr);
             }
         }
     }
