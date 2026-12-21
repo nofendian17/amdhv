@@ -35,6 +35,7 @@ CpuVerify                 gVerify[AMDHV_MAX_CPUS];
 IOBufferMemoryDescriptor *gHostSave[AMDHV_MAX_CPUS];
 uint64_t                  gHostSavePa[AMDHV_MAX_CPUS];
 uint8_t                   gSeenCpu[AMDHV_MAX_CPUS];     /* this CPU has been probed */
+uint8_t                   gOnlineCpu[AMDHV_MAX_CPUS];   /* present in the most recent CPU rendezvous */
 uint8_t                   gOn[AMDHV_MAX_CPUS];          /* SVM is on here (counted in gActive) */
 IOLock                   *gRescanLock;
 IOLock                   *gSuspendWaitLock;  /* event wait for vCPUs parked across host sleep */
@@ -173,6 +174,7 @@ void probeAction(void *)
     noteIndex(cpu);
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
+    gOnlineCpu[cpu] = 1;
     gSeenCpu[cpu] = 1;
     probeThisCpu(cpu);
 }
@@ -182,7 +184,10 @@ void rescanProbeAction(void *)
 {
     int cpu = cpu_number();
     OSIncrementAtomic(&gRescanSeen);
-    if (cpu < 0 || cpu >= AMDHV_MAX_CPUS || gSeenCpu[cpu])
+    if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
+        return;
+    gOnlineCpu[cpu] = 1;
+    if (gSeenCpu[cpu])
         return;
     noteIndex(cpu);
     OSIncrementAtomic(&gNewCpus);
@@ -214,6 +219,7 @@ void enableAction(void *arg)
     int cpu = cpu_number();
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
+    gOnlineCpu[cpu] = 1;
     if (gOn[cpu])
         return;               /* counted already (a rescan runs this on every CPU again) */
     if (!cpuUsable(gProbe[cpu]) || !gHostSavePa[cpu])
@@ -338,6 +344,29 @@ uint32_t usableCount()
     return n;
 }
 
+/* mp_rendezvous_no_intrs() visits CPUs online at that instant, not every CPU ever
+ * discovered. Keep the execution gate scoped to that live set; gNCpus/gProbe retain
+ * the capability inventory so a CPU that comes online later can still be enabled. */
+uint32_t onlineUsableCount()
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < gNCpus; i++) {
+        if (gOnlineCpu[i] && cpuUsable(gProbe[i]))
+            n++;
+    }
+    return n;
+}
+
+uint32_t onlineActiveCount()
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < gNCpus; i++) {
+        if (gOnlineCpu[i] && gOn[i] && cpuUsable(gProbe[i]))
+            n++;
+    }
+    return n;
+}
+
 } // namespace
 
 namespace amdhv {
@@ -361,6 +390,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
     gMinimumGuestPhysBits = 0;
     bzero(gProbe, sizeof(gProbe));
     bzero(gSeenCpu, sizeof(gSeenCpu));
+    bzero(gOnlineCpu, sizeof(gOnlineCpu));
     gReadMsrs = readMsrs;
 
     /*
@@ -464,7 +494,7 @@ uint32_t enableAll()
     }
 
     const uint32_t before = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
-    if (before && before == usableCount()) {
+    if (onlineUsableCount() && onlineActiveCount() == onlineUsableCount()) {
         IOLockUnlock(gRescanLock);
         return before;                 /* fully enabled, nothing to retry */
     }
@@ -487,8 +517,8 @@ uint32_t enableAll()
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     AMDHV_STAT_ADD(enableCpusOk, active - before);   /* CPUs added by this call, not a recount */
     const bool suspended = __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE);
-    if (active != usableCount()) {
-        AMDHV_ERR("enableAll: only %u of %u CPUs took the enable path", active, usableCount());
+    if (onlineActiveCount() != onlineUsableCount()) {
+        AMDHV_ERR("enableAll: only %u of %u online usable CPUs are active", onlineActiveCount(), onlineUsableCount());
         AMDHV_STAT_INC(enableFailures);
     } else {
         AMDHV_INFO("SVM enabled on %u CPUs", active);
@@ -631,15 +661,17 @@ static uint32_t reenableAfterSuspend(const char *why)
     AMDHV_SYNC("%s: turning SVM back on", why);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
+    bzero(gOnlineCpu, sizeof(gOnlineCpu));
     mp_rendezvous_no_intrs(enableAction, &gResumeEnableToken);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
-    /* Clear "suspended" even when the re-enable was partial: rescan() can finish it, and
-     * activeOnAllUsable() still refuses to run a guest until every usable CPU is back. */
+    /* The rendezvous only visits CPUs currently online. Offline CPUs remain in the
+     * capability inventory but must not block guest execution after wake; a later
+     * rescan adds them to the live set before they can run a vCPU. */
     amdhv::svm::endResume(gSuspended, gSleepEpoch);
 
-    if (active != usableCount())
-        AMDHV_ERR("%s: only %u of %u CPUs re-enabled", why, active, usableCount());
+    if (onlineActiveCount() != onlineUsableCount())
+        AMDHV_ERR("%s: only %u of %u online usable CPUs re-enabled", why, onlineActiveCount(), onlineUsableCount());
     else
         AMDHV_INFO("%s: SVM re-enabled on %u CPUs", why, active);
     IOLockUnlock(gRescanLock);
@@ -768,7 +800,7 @@ uint32_t activeCpuCount()
 bool activeOnAllUsable()
 {
     return canEnterGuest(__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) ||
-                         __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
+                         __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), onlineActiveCount(), onlineUsableCount());
 }
 
 /**
@@ -874,6 +906,7 @@ uint32_t rescan()
 
     gNewCpus = 0;
     gRescanSeen = 0;
+    bzero(gOnlineCpu, sizeof(gOnlineCpu));
     mp_rendezvous_no_intrs(rescanProbeAction, nullptr);
     /* Logged the first time even when nothing is new: it tells whether the rendezvous reaches the late CPUs at all. */
     static bool sLoggedOnce;
@@ -897,7 +930,7 @@ uint32_t rescan()
              * page, and the allocation itself is safe with the host asleep. */
             if (!gHostSavePa[i] && !allocHostSave(i))
                 continue;
-            if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
+            if (gOnlineCpu[i] && !__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
                 need = true;
         }
         if (need) {
