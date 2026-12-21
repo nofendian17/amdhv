@@ -47,6 +47,12 @@ static inline SuspendWait suspendWait(bool suspended, bool kickRequested)
     return kickRequested ? SuspendWait::KickedOut : SuspendWait::Wait;
 }
 
+/** Atomically consume one pending vCPU kick when returning a timeslice. */
+static inline bool consumeKick(volatile uint32_t &kick)
+{
+    return __atomic_exchange_n(&kick, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
 /** First step of a suspend: refuse new guest entries, then tear the CPUs down. Idempotent, because the
  * power-management notification and the kernel's hv_suspend() callback both report the same event. */
 static inline void beginSuspend(volatile bool &suspended, uint64_t &epoch)
