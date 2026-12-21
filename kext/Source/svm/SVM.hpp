@@ -45,6 +45,10 @@ uint32_t resume();
  */
 bool isSuspended();
 
+/* Wait without polling while SVM is suspended; kickRequested is the vCPU's atomic kick flag. */
+bool waitWhileSuspended(volatile uint32_t *kickRequested);
+void wakeSuspendWaiters();
+
 /*
  * The sleep was cancelled after suspend() (the PM layer sends kIOMessageSystemWillNotSleep).
  * Turn SVM back on and end the suspended state so vCPUs waiting in run() continue. No-op
