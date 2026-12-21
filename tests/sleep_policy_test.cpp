@@ -93,6 +93,19 @@ int main()
     CHECK(cpuWait(false, true,  true)  == CpuWait::None);        /* disableAll() in progress */
     CHECK(cpuWait(false, false, false) == CpuWait::None);        /* SVM was never enabled */
 
+    /* HLT intercept with latched STI shadow (SVM intState bit 0). */
+    {
+        const uint32_t extInt = (1u << 31) | (0u << 8) | 0xEC; /* valid external interrupt vector 0xEC */
+        CHECK(hltShadowAction(extInt, 0, 0x246) == HltShadowAction::None);          /* no shadow */
+        CHECK(hltShadowAction(extInt, 1, 0x246) == HltShadowAction::ReinjectExtInt); /* shadow + ext int + IF */
+        CHECK(hltShadowAction(extInt, 1, 0x046) == HltShadowAction::ReturnToClient); /* IF=0 */
+        CHECK(hltShadowAction(0, 1, 0x246) == HltShadowAction::ReturnToClient);      /* no pending event */
+        const uint32_t nmi = (1u << 31) | (2u << 8) | 2; /* NMI, not external interrupt */
+        CHECK(hltShadowAction(nmi, 1, 0x246) == HltShadowAction::ReturnToClient);
+        const uint32_t hwExc = (1u << 31) | (3u << 8) | 0xE; /* #PF */
+        CHECK(hltShadowAction(hwExc, 1, 0x246) == HltShadowAction::ReturnToClient);
+    }
+
     /* ---- Apple's root-domain message sequences (IOPMrootDomain.cpp) ---- */
 
     /* Normal S3 with a full wake: WillSleep -> [power off] -> WillPowerOn -> HasPoweredOn. */

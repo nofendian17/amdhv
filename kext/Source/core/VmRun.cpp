@@ -904,32 +904,30 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
          * Clear the shadow here; NMI blocking is unaffected.
          */
         if (code == EXIT_HLT) {
-            const bool stiShadow = (v->control.intState & 1) != 0;
-            if (stiShadow) {
-                const bool extIntPending = (savedEventInj & (1u << 31)) && (((savedEventInj >> 8) & 7) == 0);
-                const bool ifEnabled = (v->save.rflags & 0x200) != 0;
-                if (extIntPending && ifEnabled) {
-                    /*
-                     * Deadlock: VZ injected a valid external interrupt but SVM's latched STI shadow
-                     * blocks EVENTINJ delivery on the intercepted HLT. Emulate HLT completion and
-                     * requeue the event for the next VMRUN (no VZ exit), otherwise VZ spins forever.
-                     */
-                    static volatile SInt32 sHltReinject;
-                    const SInt32 n = OSIncrementAtomic(&sHltReinject) + 1;
-                    if ((n <= 10 || (n % 5000) == 0) && amdhv::log::level() >= AMDHV_LOG_INFO)
-                        AMDHV_INFO("HLT reinject break #%d vcpu%u rip=%#llx vec=%#x",
-                                   (int)n, fIndex, (unsigned long long)v->save.rip,
-                                   (unsigned)(savedEventInj & 0xff));
-                    fVmcs.clearInterruptShadow();
-                    v->control.intState &= ~1u;
-                    v->save.rip = v->control.nextRip ? v->control.nextRip
-                                          : amdhv::rip::advanceRip(v->save.rip, v->control.insnLen);
-                    fHaveNextRip = false;
-                    v->control.eventInj    = savedEventInj;
-                    v->control.eventInjErr = savedEventInjErr;
-                    AMDHV_STAT_INC(vmExits); /* handled inside AMDHV; no VZ exit */
-                    continue;
-                }
+            const auto action = amdhv::svm::hltShadowAction(savedEventInj, v->control.intState, v->save.rflags);
+            if (action == amdhv::svm::HltShadowAction::ReinjectExtInt) {
+                /*
+                 * Deadlock: VZ injected a valid external interrupt but SVM's latched STI shadow
+                 * blocks EVENTINJ delivery on the intercepted HLT. Emulate HLT completion and
+                 * requeue the event for the next VMRUN (no VZ exit), otherwise VZ spins forever.
+                 */
+                static volatile SInt32 sHltReinject;
+                const SInt32 n = OSIncrementAtomic(&sHltReinject) + 1;
+                if ((n <= 10 || (n % 5000) == 0) && amdhv::log::level() >= AMDHV_LOG_INFO)
+                    AMDHV_INFO("HLT reinject break #%d vcpu%u rip=%#llx vec=%#x",
+                               (int)n, fIndex, (unsigned long long)v->save.rip,
+                               (unsigned)(savedEventInj & 0xff));
+                fVmcs.clearInterruptShadow();
+                v->control.intState &= ~1u;
+                v->save.rip = v->control.nextRip ? v->control.nextRip
+                                      : amdhv::rip::advanceRip(v->save.rip, v->control.insnLen);
+                fHaveNextRip = false;
+                v->control.eventInj    = savedEventInj;
+                v->control.eventInjErr = savedEventInjErr;
+                AMDHV_STAT_INC(vmExits); /* handled inside AMDHV; no VZ exit */
+                continue;
+            }
+            if (action == amdhv::svm::HltShadowAction::ReturnToClient) {
                 /*
                  * Shadow latched with no deliverable pending event: clear it so the next VMRUN can
                  * make progress, but return the HLT exit to VZ (do not spin in-kernel). VZ may

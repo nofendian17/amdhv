@@ -54,6 +54,25 @@ static inline bool consumeKick(volatile uint32_t &kick)
 }
 
 /*
+ * HLT intercept with a latched STI shadow (SVM VMCB intState bit 0). The instruction did not
+ * retire, so the shadow can persist across exits. If a valid external interrupt is pending and
+ * IF is enabled, AMDHV can safely complete HLT and requeue the event; otherwise return the HLT
+ * exit to userspace (never spin in-kernel).
+ */
+enum class HltShadowAction : uint8_t { None, ReinjectExtInt, ReturnToClient };
+
+static inline HltShadowAction hltShadowAction(uint32_t savedEventInj, uint32_t intState, uint64_t rflags)
+{
+    if ((intState & 1u) == 0)
+        return HltShadowAction::None;
+    const bool extIntPending = (savedEventInj & (1u << 31)) && (((savedEventInj >> 8) & 7) == 0);
+    const bool ifEnabled = (rflags & 0x200ull) != 0;
+    if (extIntPending && ifEnabled)
+        return HltShadowAction::ReinjectExtInt;
+    return HltShadowAction::ReturnToClient;
+}
+
+/*
  * What a vCPU that cannot enter the guest should do. The error return is fatal to the
  * client, so only a real teardown (SVM stopped or never enabled) may produce None:
  * a sleep in progress means wait, and a resume that has not reached every usable CPU
