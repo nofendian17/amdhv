@@ -236,6 +236,10 @@ void enableAction(void *arg)
         }
     }
     amdhv_wrmsr(AMDHV_MSR_VM_HSAVE_PA, gHostSavePa[cpu]);
+    if (amdhv_rdmsr(AMDHV_MSR_VM_HSAVE_PA) != gHostSavePa[cpu]) {
+        AMDHV_ERR("cpu %u: VM_HSAVE_PA readback mismatch; not counted as active", cpu);
+        return;
+    }
 
     gOn[cpu] = 1;
     __atomic_fetch_add(&gActive, 1, __ATOMIC_ACQ_REL);
@@ -833,8 +837,11 @@ int ensureThisCpu()
         if (!(amdhv_rdmsr(AMDHV_MSR_EFER) & AMDHV_EFER_SVME))
             return -4;
     }
-    if (hsave != gHostSavePa[cpu])
+    if (hsave != gHostSavePa[cpu]) {
         amdhv_wrmsr(AMDHV_MSR_VM_HSAVE_PA, gHostSavePa[cpu]);
+        if (amdhv_rdmsr(AMDHV_MSR_VM_HSAVE_PA) != gHostSavePa[cpu])
+            return -5;
+    }
     /* enableAll/rescan count a CPU in gOn/gActive only when enableAction ran; if EFER/HSAVE drifted later we repaired
      * them here but the counters stayed behind, so activeOnAllUsable() and the stats would lie. Keep them in sync. */
     if (!gOn[cpu]) {
