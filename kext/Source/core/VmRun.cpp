@@ -934,6 +934,10 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                  * re-run HLT immediately after S3 if no timer/interrupt is pending (VZ-side storm),
                  * but returning to VZ is required so VZ can inject interrupts. Rate-limit to 1ms to
                  * avoid burning a host CPU while still letting VZ make progress/inject.
+                 *
+                 * Experimental (amdhv_wake_nudge=1): complete HLT and continue without returning to
+                 * VZ. This can unstick guests when VZ fails to inject post-wake interrupts, but may
+                 * burn CPU if the guest loops on HLT waiting for a timer that never arrives.
                  */
                 static volatile SInt32 hltLogged;
                 SInt32 hn = OSIncrementAtomic(&hltLogged) + 1;
@@ -946,6 +950,14 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                               (unsigned long long)v->save.rflags);
                 }
                 fVmcs.clearInterruptShadow();
+                v->control.intState &= ~1u;
+                if (amdhv::svm::wakeNudge()) {
+                    v->save.rip = v->control.nextRip ? v->control.nextRip
+                                          : amdhv::rip::advanceRip(v->save.rip, v->control.insnLen);
+                    fHaveNextRip = false;
+                    AMDHV_STAT_INC(vmExits);
+                    continue;
+                }
                 IOLockUnlock(fLock);
                 IOSleep(1);
                 IOLockLock(fLock);

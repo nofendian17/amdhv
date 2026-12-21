@@ -142,6 +142,7 @@ Everything else is on by default or diagnostics only. Do not add more unless tro
 | `amdhv_tpr_shadow=0` | optional — hides the TPR shadow from guests (default: offered) |
 | `amdhv_apic=1` | optional — accepts `hv_vm_create(HV_VM_ACCEL_APIC)` and enables the in-kernel APIC path (default: off) |
 | `amdhv_asid=0` | optional — disables per-vCPU ASIDs and uses ASID 0 with full TLB flushes (default: on) |
+| `amdhv_wake_nudge=1` | experimental — after S3, complete shadow-latched HLT exits with no pending event instead of returning to VZ (may unstick guest; may burn CPU) |
 | `amdhv_selftest=1` | diagnostics — verify SVM state after enable and after wake |
 | `amdhv_fpu_check=1` | diagnostics — compare the host FPU state after every VM exit (extra XSAVE; default: off) |
 | `amdhv_loglevel=N` / `amdhv_iolog=N` | diagnostics — log levels, also settable with `amd-info level N` |

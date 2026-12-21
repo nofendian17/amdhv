@@ -68,6 +68,7 @@ uint64_t                  gWallNsBefore;          /* calendar time at the suspen
 uint64_t                  gAbsBefore;             /* mach_absolute_time paired with it */
 bool                      gWallCaptured;
 bool                      gTscWallClock;          /* amdhv_tsc_wall: the guest TSC also includes the sleep */
+bool                      gWakeNudge;              /* amdhv_wake_nudge: experimental HLT shadow nudge */
 uint64_t                  gLastSleepDuration;     /* ticks of host sleep added in the last cycle */
 
 
@@ -428,6 +429,8 @@ void probe(AMDHVInfo *out, bool readMsrs)
     /* Experimental wall-clock timeline for the TSC repair across S3: see applyWallSleep(). */
     uint32_t tscWall = 0;
     gTscWallClock = PE_parse_boot_argn("amdhv_tsc_wall", &tscWall, sizeof(tscWall)) && tscWall != 0;
+    uint32_t wakeNudge = 0;
+    gWakeNudge = PE_parse_boot_argn("amdhv_wake_nudge", &wakeNudge, sizeof(wakeNudge)) && wakeNudge != 0;
 
     /*
      * The CPU count is not exported to kexts (ml_get_max_cpus does not exist on Sequoia), so count
@@ -843,6 +846,11 @@ bool wantEnabled()
 bool stopping()
 {
     return __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE);
+}
+
+bool wakeNudge()
+{
+    return gWakeNudge;
 }
 
 /**
