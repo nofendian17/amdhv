@@ -561,6 +561,7 @@ void com_amdhv_AMDHVVm::kick()
 {
     __atomic_store_n(&fKick, 1, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    amdhv::svm::wakeSuspendWaiters();
     exitGuestMode();
 }
 
