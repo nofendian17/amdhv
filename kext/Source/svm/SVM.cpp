@@ -37,6 +37,7 @@ uint64_t                  gHostSavePa[AMDHV_MAX_CPUS];
 uint8_t                   gSeenCpu[AMDHV_MAX_CPUS];     /* this CPU has been probed */
 uint8_t                   gOn[AMDHV_MAX_CPUS];          /* SVM is on here (counted in gActive) */
 IOLock                   *gRescanLock;
+IOLock                   *gSuspendWaitLock;  /* event wait for vCPUs parked across host sleep */
 volatile SInt32           gNewCpus;                   /* CPUs a rescan found */
 volatile SInt32           gRescanSeen;                /* CPUs a rescan's rendezvous reached */
 bool                      gWantEnabled;               /* enableAll() succeeded: CPUs that show up later get SVM too */
@@ -352,6 +353,8 @@ void probe(AMDHVInfo *out, bool readMsrs)
 {
     if (!gRescanLock)
         gRescanLock = IOLockAlloc();
+    if (!gSuspendWaitLock)
+        gSuspendWaitLock = IOLockAlloc();
     gCapabilitiesReady = false;
     gCommonSvmFeatures = 0;
     gMinimumAsids = 0;
@@ -529,6 +532,7 @@ void disableAll()
     freeHostSave();
     __atomic_store_n(&gStopping, false, __ATOMIC_RELEASE);
     IOLockUnlock(gRescanLock);
+    wakeSuspendWaiters();
 }
 
 /**
@@ -620,6 +624,7 @@ static uint32_t reenableAfterSuspend(const char *why)
          * SVM on at wake. */
         amdhv::svm::endResume(gSuspended, gSleepEpoch);
         IOLockUnlock(gRescanLock);
+        wakeSuspendWaiters();
         return 0;
     }
 
@@ -638,6 +643,7 @@ static uint32_t reenableAfterSuspend(const char *why)
     else
         AMDHV_INFO("%s: SVM re-enabled on %u CPUs", why, active);
     IOLockUnlock(gRescanLock);
+    wakeSuspendWaiters();
     return active;
 }
 
@@ -664,6 +670,40 @@ uint32_t cancelSuspend()
 bool isSuspended()
 {
     return __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Park a vCPU thread on an XNU event instead of waking it periodically while the
+ * host is asleep. The condition and wait are protected by the same IOLock as the
+ * wakeup, so a resume or kick cannot be lost between checking the predicate and
+ * going to sleep. Returns false only if the wait lock could not be allocated;
+ * callers may then retain the conservative timed-wait fallback.
+ */
+bool waitWhileSuspended(volatile uint32_t *kickRequested)
+{
+    IOLock *lock = gSuspendWaitLock;
+    if (!lock || !kickRequested)
+        return false;
+
+    IOLockLock(lock);
+    while (__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(kickRequested, __ATOMIC_ACQUIRE))
+        IOLockSleep(lock, (void *)&gSuspended, THREAD_UNINT);
+    IOLockUnlock(lock);
+    return true;
+}
+
+/* Wake all parked vCPUs after resume/cancel, or when a client kicks one while asleep. */
+void wakeSuspendWaiters()
+{
+    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
+        return;
+    IOLock *lock = gSuspendWaitLock;
+    if (!lock)
+        return;
+    IOLockLock(lock);
+    IOLockWakeup(lock, (void *)&gSuspended, false);
+    IOLockUnlock(lock);
 }
 
 /**
