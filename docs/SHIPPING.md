@@ -2,7 +2,7 @@
 
 This runbook applies the shipping-and-launch checklist to a kernel extension. AMDHV is not a web
 service: there is no canary fleet or health endpoint. The equivalents are boot-args (feature flags),
-`amd-info` counters (monitoring), and a known-good EFI (rollback). **Nothing here is a deployment
+`amdhv-info` counters (monitoring), and a known-good EFI (rollback). **Nothing here is a deployment
 action by itself** — each stage needs a human decision.
 
 ## Contents
@@ -21,13 +21,13 @@ action by itself** — each stage needs a human decision.
 | --- | --- | --- |
 | Host tests | `make test`: 23/23 | Green |
 | Kext build | `make kext`, `check-kext-symbols`: 403/403 symbols resolve | Green |
-| Public API probe | `hvf-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
+| Public API probe | `amdhv-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
 | APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, 5 `HV_ERROR`; `--apic-inject` reaches all three handlers | Green (last recorded 2026-11-26) |
 | PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (last recorded 2026-11-26) |
 | Exit info | `--exitinfo`: all six `HV_ERROR` with no event; `--exitinfo-mmio`: code 7 + `0x10100`, code 4 + `vec=0x30` | Green (INIT/SIPI/#GP pending) |
 | Guest delivery | `--apic-run`: IRQ0 → vector `0x30`, exit at `RIP 0x1200` | Green (last recorded 2026-11-26) |
-| Smoke | `hvf-smoke`: `PASS` | Green |
-| Host sanity | `amd-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green |
+| Smoke | `amdhv-smoke`: `PASS` | Green |
+| Host sanity | `amdhv-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green |
 | Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 | Green |
 | Repository state | `v0.6.0` tag at `c6a4b73` (2026-12-06); GitHub release `AMDHV v0.6.0` published with three assets | **Published** |
 | Client re-test | Recorded 2026-11-23 on the 0.3.0 kext (§7); the 2026-11-28 0.5.0 run covered tests, probe and selftest, not clients; the 2026-12-06 0.6.0 run added a live VZ guest across S3 | **Partial** |
@@ -63,7 +63,7 @@ The steps are version-agnostic. Let `<tag>` be the release tag you are shipping;
    shows the intended `v*` tag, and check that `CHANGELOG.md` has a matching section. The kext
    version is stamped from the tag by `kext/Makefile`; do not edit it by hand. Push the tag.
 2. **Baseline deploy (flag off).** Build the kext (`make kext tools`) and install it to OpenCore
-   with only the two required boot-args. Verify `hvf-smoke`, `hvf-probe --matrix`, `amd-info
+   with only the two required boot-args. Verify `amdhv-smoke`, `amdhv-probe --matrix`, `amdhv-info
    selftest`, the failure counters, and the clients you can run (VZ/Kiri, VirtualBox, Android, QEMU
    Linux). This is the production gate.
 3. **Beta gate (flag on).** On a small set of test hosts add `amdhv_apic=1`, then run `--apic`,
@@ -71,15 +71,15 @@ The steps are version-agnostic. Let `<tag>` be the release tag you are shipping;
 4. **Publish.** Only if baseline and beta are green. Keep `amdhv_apic` opt-in; "full rollout" means
    users can run `<tag>`, not that every host enables APIC.
 
-Advance criteria: all failure counters remain 0, no new panic log, `hvf-smoke` PASS, probe 79/79.
+Advance criteria: all failure counters remain 0, no new panic log, `amdhv-smoke` PASS, probe 79/79.
 Hold/investigate on any nonzero counter or a client regression. Roll back on a kernel panic or a
 counter spiking above zero.
 
 ## 4. Monitoring and observability
 
-- `amd-info stats`: `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` must be 0.
-- `amd-info log` / panic log: no new AMDHV frames after a guest run.
-- `amd-info info`: SVM active on all logical CPUs after boot and after wake.
+- `amdhv-info stats`: `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` must be 0.
+- `amdhv-info log` / panic log: no new AMDHV frames after a guest run.
+- `amdhv-info info`: SVM active on all logical CPUs after boot and after wake.
 - Sleep/wake remains a documented untested path: check `sleepEvents` / `wakeEvents` only after a
   real S3 run; do not claim it from the code fix alone.
 
@@ -93,7 +93,7 @@ S3 wake regression.
 2. Kext rollback: install the previous release kext from the GitHub release, or rebuild it with
    `git checkout <previous-tag> && make kext && ./scripts/install-to-efi.sh <EFI>`. The installer
    keeps `config.plist.amdhv-backup`; keep a copy of the previous `AMDHV.kext` before replacing it.
-3. Verify: `kmutil showloaded | grep AMDHV`, `amd-info selftest`, `hvf-smoke`, counters.
+3. Verify: `kmutil showloaded | grep AMDHV`, `amdhv-info selftest`, `amdhv-smoke`, counters.
 
 Time to rollback: flag change < 5 min including reboot; kext replacement < 15 min including reboot.
 No data migration is involved — guest disks belong to the clients, not AMDHV.

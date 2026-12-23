@@ -136,13 +136,13 @@ Boot from this EFI (select the EFI/OpenCore entry in the boot picker), then:
 
 ```bash
 sysctl kern.hv_support                 # must print 1
-sudo build/amd-info                    # SVM must be "active on" every CPU
-sudo build/amd-info selftest           # optional: verify SVM on every CPU
-sudo build/amd-info stats              # vmCreates/vmExits grow when a client VM runs
+sudo build/amdhv-info                    # SVM must be "active on" every CPU
+sudo build/amdhv-info selftest           # optional: verify SVM on every CPU
+sudo build/amdhv-info stats              # vmCreates/vmExits grow when a client VM runs
 ```
 
 If `kern.hv_support` is still 0, the kext did not load: re-check the Kernel → Add entry, the
-boot-args, and `sudo build/amd-info log`.
+boot-args, and `sudo build/amdhv-info log`.
 
 ## Rollback
 

@@ -31,7 +31,7 @@ for the per-call matrix.
 | Guest interrupt delivery | `--apic-run`: IRQ0 → vector `0x30`, guest exits at handler RIP `0x1200` |
 | SMAP panic | caused by `memcpy` to a user pointer in get_state; fixed with `copyout`/`copyin` via a kernel buffer |
 | Failures after last reboot | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 |
-| Full probe | `79 of 79`, `hvf-smoke` `PASS`, `make test` 18/18 (at the time; the current tree runs 23) |
+| Full probe | `79 of 79`, `amdhv-smoke` `PASS`, `make test` 18/18 (at the time; the current tree runs 23) |
 | `apic_read`/`write` wire decode (2026-12-09) | bit-stream layout below; LDR/TPR round-trips verified live (`write 0xD0=0x80123456` → `read 0xD0=0x80123456`) |
 
 ## Decoded thread-13 wire format
@@ -75,7 +75,7 @@ register model's applied/not-applied result.
    carries no vector, and Apple's stored-vector model is not replicated); no APIC timer runs,
    so `hv_vm_set_apic_bus_freq` only records the value and `HV_APIC_CTRL_NO_TIMER` behavior is
    inherent; `apic_ctrl`'s `EOI_ICR_TPR`/`GUEST_IDLE` MSR paths are not modelled. Confirm with
-   `hvf-probe --apic` showing no `HV_ERROR` besides the five `exit_*` helpers.
+   `amdhv-probe --apic` showing no `HV_ERROR` besides the five `exit_*` helpers.
 2. **Five `hv_vcpu_exit_*` helpers** answer `HV_ERROR` and never reach a trap, even with
    `HV_VM_ACCEL_APIC`. They are a framework-to-client notification mechanism, not a provider call:
    the provider would have to synthesize the matching APIC exit first, and the kernel never exposes
@@ -105,10 +105,10 @@ another discovery step.
 ## Final verification (kext `FCF902DB-F14E-3CF5-8C51-AC966D9F7499`)
 
 - UUID of the loaded kext matches the built kext exactly.
-- `hvf-probe --apic`: 31 calls answer `ok`; only the five `hv_vcpu_exit_*` helpers answer `HV_ERROR`.
-- `hvf-probe --apic-run`: still exits at `RIP 0x1200` (guest interrupt delivered).
-- `hvf-probe`: `79 of 79`, `hv_vm_create(HV_VM_ACCEL_APIC)` `ok`, 64/64 vCPU, deadline exit 52.
-- `hvf-smoke`: `PASS`; `make test`: 18/18.
+- `amdhv-probe --apic`: 31 calls answer `ok`; only the five `hv_vcpu_exit_*` helpers answer `HV_ERROR`.
+- `amdhv-probe --apic-run`: still exits at `RIP 0x1200` (guest interrupt delivered).
+- `amdhv-probe`: `79 of 79`, `hv_vm_create(HV_VM_ACCEL_APIC)` `ok`, 64/64 vCPU, deadline exit 52.
+- `amdhv-smoke`: `PASS`; `make test`: 18/18.
 - All failure counters (`vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches`) are 0.
 - EOI and I/O APIC MMIO changes are in this build; the guest APIC pages are mapped by Apple's
   framework, so the NPF fallback is not exercised by the current probes.

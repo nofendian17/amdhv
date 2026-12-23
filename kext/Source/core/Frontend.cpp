@@ -146,7 +146,7 @@ IOLock *gTargetLock = nullptr;
 volatile SInt32 gLastDeniedPid = -1;
 
 /* The TPR shadow (VMX control bit 21) is offered to every VM: it lets Windows change its CR8 without a VM exit, which is most of the exits of
- * a Windows boot. On by default; the boot-arg amdhv_tpr_shadow=0 or `amd-info hv tpr 0` turns it off for the VMs created from then on. */
+ * a Windows boot. On by default; the boot-arg amdhv_tpr_shadow=0 or `amdhv-info hv tpr 0` turns it off for the VMs created from then on. */
 volatile int gTprShadow = 1;
 volatile int gApicAccel = 0;                           /* amdhv_apic=1: let clients ask for hv_vm_create(HV_VM_ACCEL_APIC) */
 /* amdhv_fpu_check=1: keep the extra XSAVE + legacy-state compare after every VMRUN. Diagnostic only;

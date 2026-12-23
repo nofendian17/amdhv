@@ -12,7 +12,7 @@
  *   - every field of the batched-run exit report reaches a client slot (< 93), except CR2
  *     and TPR, which are registers of the page, not VMCS slots (Frontend handles them apart)
  *   - kMsrOfIdx holds no duplicates, only plausible MSR addresses, and the MSRs that
- *     hvf-smoke enables natively are all present exactly once
+ *     amdhv-smoke enables natively are all present exactly once
  */
 #include "../kext/Source/memory/HvSlots.hpp"
 #include "../kext/Source/svm/HvMsrs.hpp"
@@ -102,7 +102,7 @@ int main(void)
         CHECK(seen.insert(m).second, "MSR %#x is unique", m);
     }
     CHECK(seen.size() >= 100, "%zu distinct MSRs cached (the framework caches most guest MSRs)", seen.size());
-    /* What hvf-smoke enables natively and is NOT one of the slot-type MSRs (144..150, handled
+    /* What amdhv-smoke enables natively and is NOT one of the slot-type MSRs (144..150, handled
      * separately by the front end: 0x10, 0x174, 0x175, 0x176, 0x1D9, 0xC0000100, 0xC0000101). */
     for (uint32_t m : {0xC0000081ull, 0xC0000082ull, 0xC0000083ull, 0xC0000084ull, 0xC0000102ull})
         CHECK(seen.count(m) == 1, "native MSR %#x is in the cache table", m);

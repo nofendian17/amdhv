@@ -13,7 +13,7 @@
 #                 behind PT23, so this isolates the NIC as the wake source)
 #   --lan IF      interface for --down-lan (default: en0)
 #   --settle SEC  seconds to wait for the sleep transition (default: 45)
-#   --no-smoke    skip the hvf-smoke run after the wake
+#   --no-smoke    skip the amdhv-smoke run after the wake
 #
 # The host sleeps for --settle seconds. If the wake was a dark wake (typical when
 # the RTL8125 fires a PME), the script declares user activity with caffeinate so
@@ -24,14 +24,14 @@
 #   kern.sleep_abs_time changed and is non-zero   (the host really entered S3)
 #   sleepEvents and wakeEvents increased          (the kext saw the transition)
 #   vmInvalidExits and assertFailures are 0
-#   hvf-smoke still passes (unless --no-smoke)
+#   amdhv-smoke still passes (unless --no-smoke)
 #
 # Exit 0 = pass, 1 = the host did not sleep or a counter is wrong, 2 = bad usage.
 set -eu
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-AMD_INFO="${AMD_INFO:-$HERE/build/amd-info}"
-SMOKE="${SMOKE:-$HERE/build/hvf-smoke}"
+AMD_INFO="${AMD_INFO:-$HERE/build/amdhv-info}"
+SMOKE="${SMOKE:-$HERE/build/amdhv-smoke}"
 GO=0
 RUN_SMOKE=1
 DOWN_LAN=0
@@ -56,7 +56,7 @@ case "$SETTLE" in
     ''|*[!0-9]*) echo "--settle needs a whole number of seconds" >&2; exit 2 ;;
 esac
 
-[ -x "$AMD_INFO" ] || { echo "build/amd-info is missing; run 'make tools'" >&2; exit 1; }
+[ -x "$AMD_INFO" ] || { echo "build/amdhv-info is missing; run 'make tools'" >&2; exit 1; }
 
 # get <key> <snapshot>: read a key=value line from a snapshot file.
 get() { awk -F= -v k="$1" '$1 == k { print $2; exit }' "$2"; }
@@ -200,9 +200,9 @@ pmset -g log 2>/dev/null | grep -E "Wake from|DarkWake from" | tail -3 || true
 if [ "$RUN_SMOKE" = 1 ] && [ -x "$SMOKE" ]; then
     echo
     if "$SMOKE" >/dev/null 2>&1; then
-        echo "hvf-smoke: PASS"
+        echo "amdhv-smoke: PASS"
     else
-        echo "hvf-smoke: FAIL (run it directly to see which check)" >&2
+        echo "amdhv-smoke: FAIL (run it directly to see which check)" >&2
         fail=1
     fi
 fi

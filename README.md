@@ -14,7 +14,7 @@ AMDHV registers with XNU **in place of AppleHV** at boot, then maps Intel-flavou
 
 ```bash
 make test          # host tests
-make kext tools    # build/AMDHV.kext, build/amd-info, build/hvf-smoke, build/hvf-probe
+make kext tools    # build/AMDHV.kext, build/amdhv-info, build/amdhv-smoke, build/amdhv-probe
 ```
 
 Install into OpenCore (adds required boot-args, keeps `config.plist.amdhv-backup`):
@@ -23,8 +23,8 @@ Install into OpenCore (adds required boot-args, keeps `config.plist.amdhv-backup
 ./scripts/install-to-efi.sh /Volumes/EFI
 # reboot
 sysctl kern.hv_support        # must be 1
-sudo build/amd-info           # SVM active on every CPU
-sudo build/amd-info selftest  # SVM state OK on every CPU
+sudo build/amdhv-info           # SVM active on every CPU
+sudo build/amdhv-info selftest  # SVM state OK on every CPU
 ```
 
 Manual install/rollback: [docs/INSTALL_TO_EFI.md](docs/INSTALL_TO_EFI.md).
@@ -42,7 +42,7 @@ Start the client **after boot** (`kern.hv_support=1`). Per-client guide: [docs/C
 | Android Studio emulator 37.3.10 | [docs/ANDROID_STUDIO.md](docs/ANDROID_STUDIO.md) | Android 17 boots; ADB/input/network OK |
 | QEMU 11.1.3 (`-accel hvf`) | [docs/QEMU.md](docs/QEMU.md) | Win10/11 reach Setup; Linux boots (`tsc=reliable`) |
 
-*Single-host observations, not official support.* Live API surface: `./build/hvf-probe` / [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
+*Single-host observations, not official support.* Live API surface: `build/amdhv-probe` / [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
 
 **Notes**
 - **Windows on QEMU:** press key at OVMF CD prompt or it falls to PXE/empty disk. Windows 11 needs `LabConfig` bypass (HVF does not support SMM). See [docs/QEMU.md](docs/QEMU.md).
@@ -66,15 +66,15 @@ amdhv_enable_svm=1 amdhv_hv=1
 | `amdhv_asid=0` | disable per-vCPU ASIDs (default: on) |
 | `amdhv_selftest=1` | verify SVM state after enable/wake |
 | `amdhv_fpu_check=1` | compare host FPU state after every VM exit (slow) |
-| `amdhv_loglevel=N` / `amdhv_iolog=N` | log levels (`amd-info level N`) |
+| `amdhv_loglevel=N` / `amdhv_iolog=N` | log levels (`amdhv-info level N`) |
 | `-amdhv_off` | emergency: load kext but do nothing |
 
 ## Troubleshooting
 
 ```bash
 sysctl kern.hv_support          # 1?
-sudo build/amd-info stats       # vmCreates/vmRuns/vmExits grow; vmInvalidExits/assertFailures/vmFpuMismatches stay 0
-sudo build/amd-info log -f      # live kernel log
+sudo build/amdhv-info stats       # vmCreates/vmRuns/vmExits grow; vmInvalidExits/assertFailures/vmFpuMismatches stay 0
+sudo build/amdhv-info log -f      # live kernel log
 ```
 
 If a RyzenHV kext is installed, remove it first (conflicts over SVM/provider registration).
@@ -85,14 +85,14 @@ If a RyzenHV kext is installed, remove it first (conflicts over SVM/provider reg
 - `hv_vm_map` is lazy (wired on first guest fault), 4 KiB NPT leaves only.
 - `hv_vm_create` requires Hypervisor entitlement (`HV_DENIED` without it).
 - Sleep/wake with a running VM: validated on test host (S3). S4/hibernate untested. See [docs/SLEEP_S3.md](docs/SLEEP_S3.md).
-- Verified: Zen 2 (Ryzen 5 3600, Sequoia) + macOS 26.7.3/Tahoe (0.6.0/v0.7.0 smoke checks). Re-test with `hvf-smoke` / `hvf-probe`. See [docs/CPU_SUPPORT.md](docs/CPU_SUPPORT.md).
+- Verified: Zen 2 (Ryzen 5 3600, Sequoia) + macOS 26.7.3/Tahoe (0.6.0/v0.7.0 smoke checks). Re-test with `amdhv-smoke` / `amdhv-probe`. See [docs/CPU_SUPPORT.md](docs/CPU_SUPPORT.md).
 
 ## Source layout
 
 ```text
 kext/Source/   core/ svm/ memory/ vmcs/ arch/ policy/ diag/
 include/       kext⇄tools ABI, log ring, VMCS field rules
-tools/         amd-info, hvf-smoke, hvf-probe
+tools/         amdhv-info, amdhv-smoke, amdhv-probe
 tests/         host tests
 scripts/       install, checks, sleep test
 docs/          guides, compatibility, ADRs

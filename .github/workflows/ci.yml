@@ -39,6 +39,6 @@ jobs:
           name: amdhv-${{ github.sha }}
           path: |
             build/AMDHV.kext
-            build/amd-info
-            build/hvf-smoke
-            build/hvf-probe
+            build/amdhv-info
+            build/amdhv-smoke
+            build/amdhv-probe

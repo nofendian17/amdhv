@@ -10,7 +10,7 @@ Start at [root README](../README.md) for build/install. Use this page to find th
 
 ## Compatibility / status
 
-- [CAPABILITIES.md](CAPABILITIES.md) — per-`hv_*` call answer (canonical) + `hvf-probe`.
+- [CAPABILITIES.md](CAPABILITIES.md) — per-`hv_*` call answer (canonical) + `amdhv-probe`.
 - [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md) — API/SVM/client evidence and open gaps.
 - [CPU_SUPPORT.md](CPU_SUPPORT.md) — Zen family coverage (capability-based).
 - [XNU_COMPATIBILITY_MATRIX.md](XNU_COMPATIBILITY_MATRIX.md) — macOS/XNU capture and approval criteria.

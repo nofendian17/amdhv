@@ -463,7 +463,7 @@ enum {
 };
 
 /** Exit-info payload published in the vCPU read-only page. Offsets were decoded from the
- * framework's own helpers (hvf-probe --exitinfo): 0x20 code, 0x28 target bitmap, 0x48 value/low
+ * framework's own helpers (amdhv-probe --exitinfo): 0x20 code, 0x28 target bitmap, 0x48 value/low
  * byte vector, 0x49 valid, 0x4c error code, 0x50 startup RIP (low byte = restart flag). */
 typedef struct {
     uint32_t code, value, err;

@@ -5,7 +5,7 @@ Status: S3 works and was verified end to end on 2026-12-06 with the installed
 `56DCF586`): a live-guest S3 cycle passed cleanly (see Acceptance run). The host
 spent 7 s in **Normal Sleep** in the 0.5.1 run, the kext saw both transitions
 (`sleepEvents` and `wakeEvents` +1), `vmInvalidExits` and `assertFailures` stayed
-0, and `hvf-smoke` passed after the resume.
+0, and `amdhv-smoke` passed after the resume.
 
 The earlier "S3 does not work" observations were not a kext failure. They were
 sleep attempts that never reached S3: the machine was pulled back to a full wake
@@ -211,11 +211,11 @@ A pass requires:
 - `kern.sleep_abs_time` changed and is non-zero (the host really entered S3);
 - `sleepEvents` and `wakeEvents` both increased;
 - `vmInvalidExits = 0` and `assertFailures = 0`;
-- `hvf-smoke` still passes, i.e. a fresh VM works after the resume.
+- `amdhv-smoke` still passes, i.e. a fresh VM works after the resume.
 
 The verified 2026-12-06 run: `sleep_abs_time` `1961930535431` -> `2299251229562`,
 `sleepEvents` 1 -> 2, `wakeEvents` 1 -> 2, `assertFailures` 0, `vmInvalidExits` 0,
-`hvf-smoke` PASS. A second run at 02:13 (suspend-wait fix, kext UUID
+`amdhv-smoke` PASS. A second run at 02:13 (suspend-wait fix, kext UUID
 `5B9823A3-3435-38F6-A7AD-8E7BEF13B34B`, `--settle 45`) with a live guest:
 `sleep_abs_time` 0 -> `334199907883`, `sleepEvents` 0 -> 1, `wakeEvents` 0 -> 1,
 counters clean, guest pid unchanged across S3. A third run at 02:58 on the
