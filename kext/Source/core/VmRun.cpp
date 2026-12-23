@@ -455,6 +455,16 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         const uint32_t intStateBeforeClear = v->control.intState;
         fVmcs.clearInterruptShadow();
         v->control.intState &= ~1u;
+        if (v->control.eventInj & (1u << 31)) {
+            const uint64_t cur = v->control.eventInj;
+            const uint64_t prev = __atomic_load_n(&amdhv::gStats.vmEventInjLast, __ATOMIC_RELAXED);
+            __atomic_store_n(&amdhv::gStats.vmEventInjLast, cur, __ATOMIC_RELAXED);
+            if (((cur >> 8) & 7) == 0) {
+                AMDHV_STAT_INC(vmEventInjExtIntLoads);
+                if (cur != prev)
+                    AMDHV_STAT_INC(vmEventInjExtIntNew);
+            }
+        }
         if (amdhv::log::level() >= AMDHV_LOG_DEBUG && (intStateBeforeClear & 1)) {
             static volatile SInt32 preRunLogged;
             SInt32 pn = OSIncrementAtomic(&preRunLogged) + 1;
@@ -598,6 +608,21 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
          * LINEAR; with paging on they differ, so leave decoding to the userspace VMM. KVM makes the
          * same choice in svm_handle_page_fault() (insn_bytes vs. decoding from guest memory). */
         const bool guestPaging = (v->save.cr0 & AMDHV_CR0_PG) != 0;
+        if (code == EXIT_NPF && amdhv_npf_final_translation(v->control.exitInfo1)) {
+            const uint64_t fault = v->control.exitInfo2;
+            const uint32_t offL = amdhv::apic::mmioOffset(fault, 0xFEE00000ull);
+            if (offL != 0xFFFFFFFFu) {
+                AMDHV_STAT_INC(vmLapicMmioNpf);
+                switch (offL) {
+                case 0x0B0: AMDHV_STAT_INC(vmLapicMmioEoi);     break;
+                case 0x300: AMDHV_STAT_INC(vmLapicMmioIcr);     break;
+                case 0x320: AMDHV_STAT_INC(vmLapicMmioTmrLvt);  break;
+                case 0x380: AMDHV_STAT_INC(vmLapicMmioTmrInit); break;
+                case 0x3E0: AMDHV_STAT_INC(vmLapicMmioTmrDiv);  break;
+                default: break;
+                }
+            }
+        }
         if (fApicAccel && fApicLapic && code == EXIT_NPF && amdhv_npf_final_translation(v->control.exitInfo1)) {
             const uint64_t fault = v->control.exitInfo2;
             const uint32_t offL = amdhv::apic::mmioOffset(fault, 0xFEE00000ull);
@@ -924,7 +949,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 fHaveNextRip = false;
                 v->control.eventInj    = savedEventInj;
                 v->control.eventInjErr = savedEventInjErr;
-                AMDHV_STAT_INC(vmExits); /* handled inside AMDHV; no VZ exit */
+                AMDHV_STAT_INC(vmHltReinjectExtInt); /* handled inside AMDHV; no VZ exit */
                 continue;
             }
             if (action == amdhv::svm::HltShadowAction::ReturnToClient) {
@@ -934,10 +959,6 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                  * re-run HLT immediately after S3 if no timer/interrupt is pending (VZ-side storm),
                  * but returning to VZ is required so VZ can inject interrupts. Rate-limit to 1ms to
                  * avoid burning a host CPU while still letting VZ make progress/inject.
-                 *
-                 * Experimental (amdhv_wake_nudge=1): complete HLT and continue without returning to
-                 * VZ. This can unstick guests when VZ fails to inject post-wake interrupts, but may
-                 * burn CPU if the guest loops on HLT waiting for a timer that never arrives.
                  */
                 static volatile SInt32 hltLogged;
                 SInt32 hn = OSIncrementAtomic(&hltLogged) + 1;
@@ -951,13 +972,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 }
                 fVmcs.clearInterruptShadow();
                 v->control.intState &= ~1u;
-                if (amdhv::svm::wakeNudge()) {
-                    v->save.rip = v->control.nextRip ? v->control.nextRip
-                                          : amdhv::rip::advanceRip(v->save.rip, v->control.insnLen);
-                    fHaveNextRip = false;
-                    AMDHV_STAT_INC(vmExits);
-                    continue;
-                }
+                AMDHV_STAT_INC(vmHltShadowReturns);
                 IOLockUnlock(fLock);
                 IOSleep(1);
                 IOLockLock(fLock);

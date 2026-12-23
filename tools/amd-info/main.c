@@ -199,6 +199,18 @@ static int cmd_stats(io_connect_t conn)
     P(vmNptFaults);
     P(vmPagesMapped);
     P(vmFpuMismatches);
+    P(vmHltReinjectExtInt);
+    P(vmHltShadowReturns);
+    P(vmHltWakeNudges);
+    P(vmEventInjExtIntLoads);
+    P(vmEventInjExtIntNew);
+    P(vmEventInjLast);
+    P(vmLapicMmioEoi);
+    P(vmLapicMmioIcr);
+    P(vmLapicMmioTmrLvt);
+    P(vmLapicMmioTmrInit);
+    P(vmLapicMmioTmrDiv);
+    P(vmLapicMmioNpf);
 #undef P
     return 0;
 }
