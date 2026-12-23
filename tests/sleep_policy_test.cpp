@@ -20,14 +20,15 @@ int main()
 
     /* Suspend: the flag must be set before the EFER/HSAVE_PA rendezvous. The old code set it after,
      * so a vCPU could still pass activeOnAllUsable() and call ensureThisCpu() during teardown. */
-    beginSuspend(suspended, epoch);
+    CHECK(beginSuspend(suspended, epoch) == true);
     CHECK(suspended);
     CHECK(epoch == 1);
     CHECK(!canEnterGuest(suspended, 12, 12));     /* teardown window: no new VMRUN */
     CHECK(needsReload(0, epoch));
 
-    /* Both notifications report the same sleep; the second one must not move the epoch again. */
-    beginSuspend(suspended, epoch);
+    /* Both notifications report the same sleep; the second one must not move the epoch again
+     * and must report "not first" so callers do not overwrite pre-sleep snapshots. */
+    CHECK(beginSuspend(suspended, epoch) == false);
     CHECK(epoch == 1);
 
     /* hv_resume() runs before the APs are online: it only moves the epoch. */

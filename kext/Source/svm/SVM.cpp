@@ -68,7 +68,6 @@ uint64_t                  gWallNsBefore;          /* calendar time at the suspen
 uint64_t                  gAbsBefore;             /* mach_absolute_time paired with it */
 bool                      gWallCaptured;
 bool                      gTscWallClock;          /* amdhv_tsc_wall: the guest TSC also includes the sleep */
-bool                      gWakeNudge;              /* amdhv_wake_nudge: experimental HLT shadow nudge */
 uint64_t                  gLastSleepDuration;     /* ticks of host sleep added in the last cycle */
 
 
@@ -90,11 +89,18 @@ void recordWakeTsc()
      * framework's clock stay continuous instead of stepping backwards. A TSC that kept
      * counting gives a zero loss and changes nothing.
      */
+    const uint64_t before = gTscBeforeSleep;
     const uint64_t after = readTsc();
-    const uint64_t loss  = amdhv::tsc::sleepLoss(gTscBeforeSleep, after);
+    const uint64_t loss = amdhv::tsc::sleepLoss(before, after);
     gTscAfterWake = after;
     gLastWakeLoss = loss;
-    __atomic_add_fetch(&gHostTscLoss, loss, __ATOMIC_RELEASE);
+    const uint64_t totalLoss = __atomic_add_fetch(&gHostTscLoss, loss, __ATOMIC_RELEASE);
+    AMDHV_INFO("S3 TSC wake: before=%llu after=%llu loss=%llu totalLoss=%llu epoch=%llu abs=%llu",
+               (unsigned long long)before, (unsigned long long)after,
+               (unsigned long long)loss,
+               (unsigned long long)totalLoss,
+               (unsigned long long)__atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE),
+               (unsigned long long)absNow);
 }
 
 /**
@@ -429,8 +435,6 @@ void probe(AMDHVInfo *out, bool readMsrs)
     /* Experimental wall-clock timeline for the TSC repair across S3: see applyWallSleep(). */
     uint32_t tscWall = 0;
     gTscWallClock = PE_parse_boot_argn("amdhv_tsc_wall", &tscWall, sizeof(tscWall)) && tscWall != 0;
-    uint32_t wakeNudge = 0;
-    gWakeNudge = PE_parse_boot_argn("amdhv_wake_nudge", &wakeNudge, sizeof(wakeNudge)) && wakeNudge != 0;
 
     /*
      * The CPU count is not exported to kexts (ml_get_max_cpus does not exist on Sequoia), so count
@@ -620,9 +624,13 @@ void noteSuspend()
     /* Mark suspend even while enableAll() is in flight. The lifecycle lock serialises
      * the actual teardown; reenableAfterSuspend() checks gWantEnabled before enabling,
      * so probe-only instances remain a no-op on resume. */
-    amdhv::svm::beginSuspend(gSuspended, gSleepEpoch);
+    if (!amdhv::svm::beginSuspend(gSuspended, gSleepEpoch))
+        return;                       /* duplicate suspend; keep the original pre-sleep snapshot */
     gTscBeforeSleep = readTsc();
     __atomic_store_n(&gWakeTscPending, true, __ATOMIC_RELEASE);
+    AMDHV_INFO("S3 TSC suspend: before=%llu epoch=%llu",
+               (unsigned long long)gTscBeforeSleep,
+               (unsigned long long)__atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE));
 }
 
 /**
@@ -630,6 +638,8 @@ void noteSuspend()
  */
 void noteResume()
 {
+    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
+        return;
     recordWakeTsc();
     amdhv::svm::noteWake(gSleepEpoch);
 }
@@ -694,10 +704,16 @@ void applyWallSleep()
     if (wallNs > gWallNsBefore)
         nanoseconds_to_absolutetime(wallNs - gWallNsBefore, &wallAbs);
     const uint64_t slept = amdhv::tsc::sleepDuration(wallAbs, abs - gAbsBefore);
-    if (!slept)
+    if (!slept) {
+        AMDHV_INFO("S3 TSC wall-sleep: no delta (wallAbs=%llu absDelta=%llu)", 
+                   (unsigned long long)wallAbs,
+                   (unsigned long long)(abs - gAbsBefore));
         return;
+    }
     gLastSleepDuration = slept;
-    __atomic_add_fetch(&gHostTscLoss, slept, __ATOMIC_RELEASE);
+    const uint64_t totalLoss = __atomic_add_fetch(&gHostTscLoss, slept, __ATOMIC_RELEASE);
+    AMDHV_INFO("S3 TSC wall-sleep: sleptTicks=%llu totalLoss=%llu (amdhv_tsc_wall=1)",
+               (unsigned long long)slept, (unsigned long long)totalLoss);
 }
 
 /**
@@ -848,10 +864,6 @@ bool stopping()
     return __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE);
 }
 
-bool wakeNudge()
-{
-    return gWakeNudge;
-}
 
 /**
  * @brief Verify SVM state on every usable CPU.

@@ -137,11 +137,14 @@ static inline PmAction pmAction(PmEvent event, bool suspended)
 }
 
 /** First step of a suspend: refuse new guest entries, then tear the CPUs down. Idempotent, because the
- * power-management notification and the kernel's hv_suspend() callback both report the same event. */
-static inline void beginSuspend(volatile bool &suspended, uint64_t &epoch)
+ * power-management notification and the kernel's hv_suspend() callback both report the same event.
+ * Returns true only on the first transition (caller should snapshot pre-sleep state once). */
+static inline bool beginSuspend(volatile bool &suspended, uint64_t &epoch)
 {
-    if (!__atomic_exchange_n(&suspended, true, __ATOMIC_ACQ_REL))
-        __atomic_add_fetch(&epoch, 1, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&suspended, true, __ATOMIC_ACQ_REL))
+        return false;
+    __atomic_add_fetch(&epoch, 1, __ATOMIC_RELEASE);
+    return true;
 }
 
 /** The system is coming back but the CPUs are not re-enabled yet: only the epoch moves. */

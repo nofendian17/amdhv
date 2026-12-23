@@ -54,7 +54,7 @@ bool wantEnabled();
 /* disableAll() has published a teardown: no new guest entries, do not park. */
 bool stopping();
 /* Experimental: complete shadow-latched HLT exits (no pending event) instead of returning to VZ. */
-bool wakeNudge();
+
 
 /*
  * Park a vCPU thread on an XNU event instead of polling while SVM is suspended.
