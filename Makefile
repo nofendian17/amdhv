@@ -96,12 +96,6 @@ ENTITLEMENTS := tools/amdhv-smoke/hypervisor.entitlements
 
 tools: amdhv-info amdhv-smoke amdhv-probe
 
-amd-info: amdhv-info
-
-hvf-smoke: amdhv-smoke
-
-hvf-probe: amdhv-probe
-
 amdhv-info amdhv-smoke amdhv-probe: $(TOOLCHAIN_STAMP)
 
 amdhv-info: | $(BUILD)
