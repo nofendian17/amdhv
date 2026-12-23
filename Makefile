@@ -98,9 +98,9 @@ tools: amdhv-info amdhv-smoke amdhv-probe
 
 amd-info: amdhv-info
 
-amdhv-smoke: amdhv-smoke
+hvf-smoke: amdhv-smoke
 
-amdhv-probe: amdhv-probe
+hvf-probe: amdhv-probe
 
 amdhv-info amdhv-smoke amdhv-probe: $(TOOLCHAIN_STAMP)
 

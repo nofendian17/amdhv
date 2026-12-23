@@ -95,12 +95,11 @@ void recordWakeTsc()
     gTscAfterWake = after;
     gLastWakeLoss = loss;
     const uint64_t totalLoss = __atomic_add_fetch(&gHostTscLoss, loss, __ATOMIC_RELEASE);
-    AMDHV_INFO("S3 TSC wake: before=%llu after=%llu loss=%llu totalLoss=%llu epoch=%llu abs=%llu",
+    AMDHV_INFO("S3 TSC wake: before=%llu after=%llu loss=%llu totalLoss=%llu epoch=%llu",
                (unsigned long long)before, (unsigned long long)after,
                (unsigned long long)loss,
                (unsigned long long)totalLoss,
-               (unsigned long long)__atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE),
-               (unsigned long long)absNow);
+               (unsigned long long)__atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE));
 }
 
 /**
