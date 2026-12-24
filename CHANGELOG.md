@@ -5,6 +5,22 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.7.4] — 2026-12-24
+
+### Fixed
+
+- **S3 wake reliability:** hardened suspend/wake ordering, parked vCPUs across suspend, repaired host
+  TSC/commpage timing after wake, and handled SVM interrupt-shadow HLT exits without wake storms or
+  blocked event delivery.
+- Improved startup and trap logging diagnostics while reducing default ring-buffer noise.
+
+### Added
+
+- Experimental `amdhv_wake_nudge=1` boot argument for post-S3 HLT stalls; disabled by default.
+- Host-side regressions for sleep policy, wake TSC offsets, VMCS interruptibility, and HLT-shadow
+  handling.
+- Consistently named command-line tools `amdhv-info`, `amdhv-probe`, and `amdhv-smoke`.
+
 ## [0.7.3] — 2026-12-20
 
 ### Fixed
