@@ -5,8 +5,10 @@
  * Sources (both declare the same eight fields in the same order):
  *   https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/osfmk/kern/hv_support_kext.h
  *   https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/hv_support_kext.h
- * The newer tag changes only hv_io_notifier.c (IKOT_UNKNOWN -> IOT_ANY), which
- * this kext does not call; the provider ABI is unchanged.
+ * The newer tag changes only hv_io_notifier.c (IKOT_UNKNOWN -> IOT_ANY). AMDHV
+ * does call the notifier API, but that change is internal to typed-port
+ * matching and leaves hv_ion_t and the notifier function signatures unchanged;
+ * the provider ABI is unchanged.
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -39,11 +41,18 @@ void testCallbackOrderMatchesXnu()
     CHECK(sizeof(hv_callbacks_t) == 8 * kPtr);
 }
 
+void testTrapTypeValuesMatchXnu()
+{
+    CHECK(HV_TASK_TRAP == 0);
+    CHECK(HV_THREAD_TRAP == 1);
+}
+
 } // namespace
 
 int main()
 {
     testCallbackOrderMatchesXnu();
+    testTrapTypeValuesMatchXnu();
     if (fails) {
         printf("hv_kext_abi_test: %d failure(s)\n", fails);
         return 1;

@@ -427,8 +427,11 @@ trap-table structure, the eight callback fields and their order, and the registr
 release, target, and dispatch declarations. In particular, `memory_pressure` remains
 the eighth callback slot even though the XNU implementation does not invoke it in the
 reviewed source. The existing `tests/hv_kext_abi_test.cpp` checks the callback field
-offsets and total size; `tests/hv_support_decode_test.cpp` checks the two recognized
-x86-64 instruction encodings used by the `hv_get_support` decoder.
+offsets, total size, and trap type values; `tests/hv_support_decode_test.cpp` checks the
+recognized x86-64 leaf layouts used by the `hv_get_support` decoder (with or without a
+frame-pointer prologue, plus the optional `endbr64` prefix). The `IOT_ANY` change in
+`hv_io_notifier.c` between the two tags is internal to typed-port matching and does not
+change `hv_ion_t` or the notifier function signatures.
 
 This is a source comparison against two XNU tags, not a guarantee for every macOS build.
 The declarations are kernel-provider internals, not a stable public KEXT ABI contract.

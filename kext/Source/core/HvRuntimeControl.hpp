@@ -12,7 +12,8 @@ namespace amdhv {
 namespace hv {
 
 /* Mode 0 is rejected while registered: XNU release calls are not an in-flight dispatch barrier.
- * Modes 1 and 2 register (or just change the mode). */
+ * Mode 1/2 registration and the kern.hv_support switch are serialized by the front end's
+ * lifecycle lock; mode changes only clamp to 2 and publish the mode. */
 bool setMode(uint32_t mode);
 bool setSysctl(bool on);
 bool setTprShadow(bool on);      /* offer the TPR shadow to VMs created afterwards */

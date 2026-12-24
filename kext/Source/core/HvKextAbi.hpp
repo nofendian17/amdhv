@@ -10,12 +10,20 @@
  *   hv_suspend()/hv_resume() and this eight-field callback struct are unchanged.
  *
  * xnu-12377.121.6 only changes osfmk/kern/hv_io_notifier.c to use IOT_ANY
- * instead of IKOT_UNKNOWN for typed Mach ports. AMDHV does not call the
- * notifier API, so that change does not affect the provider ABI. Keeping the
- * callback layout here (and testing it) prevents a silent field-order drift.
+ * instead of IKOT_UNKNOWN for typed Mach ports. AMDHV calls the notifier API
+ * (hv_io_notifier_grp_alloc/free/add/remove/fire), but that change only
+ * affects the internal port-right match and leaves hv_ion_t and every notifier
+ * function signature unchanged. The provider ABI mirrored here is unchanged
+ * between the two revisions. Keeping the callback layout here (and testing it)
+ * prevents a silent field-order drift.
  */
 #ifndef AMDHV_HV_KEXT_ABI_HPP
 #define AMDHV_HV_KEXT_ABI_HPP
+
+typedef enum {
+    HV_TASK_TRAP = 0,
+    HV_THREAD_TRAP = 1
+} hv_trap_type_t;
 
 typedef struct hv_callbacks_s {
     void (*dispatch)(void *vcpu);
