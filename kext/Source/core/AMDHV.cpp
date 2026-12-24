@@ -1,11 +1,13 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
 
 #include "Frontend.hpp"
 #include "Log.hpp"
 #include "AMDHV.hpp"
 #include "SVM.hpp"
+#include "SleepPolicy.hpp"
 
 #define super IOService
 
@@ -43,6 +45,29 @@ bool bootArgValue(const char *name, uint32_t *out)
     return PE_parse_boot_argn(name, out, sizeof(*out));
 }
 
+/**
+ * @brief Map an IOKit PM message to the policy event.
+ *
+ * @param messageType The kIOMessage* value XNU delivered.
+ *
+ * @return The amdhv::svm::PmEvent result.
+ */
+amdhv::svm::PmEvent pmEvent(UInt32 messageType)
+{
+    using amdhv::svm::PmEvent;
+    switch (messageType) {
+    case kIOMessageCanSystemSleep:     return PmEvent::CanSleep;
+    case kIOMessageSystemWillSleep:    return PmEvent::WillSleep;
+    case kIOMessageSystemWillNotSleep: return PmEvent::WillNotSleep;
+    case kIOMessageSystemWillPowerOn:  return PmEvent::WillPowerOn;
+    case kIOMessageSystemHasPoweredOn: return PmEvent::HasPoweredOn;
+    case kIOMessageSystemWillPowerOff: return PmEvent::WillPowerOff;
+    case kIOMessageSystemWillRestart:  return PmEvent::WillRestart;
+    case kIOMessageSystemPagingOff:    return PmEvent::PagingOff;
+    default:                          return PmEvent::Other;
+    }
+}
+
 } // namespace
 
 bool com_amdhv_AMDHV::start(IOService *provider)
@@ -71,12 +96,10 @@ bool com_amdhv_AMDHV::start(IOService *provider)
     bootArgValue("amdhv_selftest", &selftest);
     fSelfTest = selftest != 0;
 
-    /* IOPMrootDomain is only forward-declared in the public SDK headers. It derives from
-     * IOService with single inheritance, so a reinterpret_cast is safe. */
-    IOService *root = reinterpret_cast<IOService *>(getPMRootDomain());
-    fPMNotifier = root ? root->registerInterest(gIOPriorityPowerStateInterest,
-                                                &com_amdhv_AMDHV::sleepWakeHandler, this)
-                       : nullptr;
+    /* The SDK's own entry point for a root-domain priority client: it does exactly
+     * gRootDomain->registerInterest(gIOPriorityPowerStateInterest, ...), so no cast to
+     * IOService is needed. */
+    fPMNotifier = registerPrioritySleepWakeInterest(&com_amdhv_AMDHV::sleepWakeHandler, this);
     if (!fPMNotifier)
         AMDHV_WARN("could not register for sleep/wake notifications");
 
@@ -131,26 +154,45 @@ IOReturn com_amdhv_AMDHV::sleepWakeHandler(void *target, void *, UInt32 messageT
 {
     com_amdhv_AMDHV *me = static_cast<com_amdhv_AMDHV *>(target);
 
-    switch (messageType) {
-    case kIOMessageSystemWillSleep:
+    /*
+     * Apple's root-domain sequence drives the SVM lifecycle through one policy table
+     * (SleepPolicy.hpp, tested on the host): the same message can arrive twice or be
+     * balanced differently on a cancel, and only the transitions may touch SVM.
+     */
+    switch (amdhv::svm::pmAction(pmEvent(messageType), amdhv::svm::isSuspended())) {
+    case amdhv::svm::PmAction::Suspend:
         AMDHV_STAT_INC(sleepEvents);
+        amdhv::svm::captureWallClock();
         amdhv::svm::suspend();
         break;
-    case kIOMessageSystemWillNotSleep:
-        /* The transition was cancelled after WillSleep (user activity, a late veto). If SVM was
-         * already turned off, turn it back on: vCPU threads wait in hv_vcpu_run for the resume. */
+    case amdhv::svm::PmAction::Cancel:
+        /* The transition was cancelled after WillSleep. If SVM was already turned off,
+         * turn it back on: vCPU threads wait in hv_vcpu_run for the resume. */
         if (amdhv::svm::cancelSuspend() && me->fSelfTest) {
             uint32_t ok, total;
             amdhv::svm::verifyAll(&ok, &total);
         }
         break;
-    case kIOMessageSystemHasPoweredOn:
+    case amdhv::svm::PmAction::NoteWake:
+        /*
+         * Power is back, so any cached VMCB state is gone: move the sleep epoch and
+         * fold the TSC repair now. Do NOT re-enable SVM here -- that happens on
+         * HasPoweredOn, which also clears the flag the waiting vCPUs are parked on.
+         */
+        amdhv::svm::noteResume();
+        amdhv::svm::applyWallSleep();
+        amdhv::hv::foldWakeClockAll();
+        break;
+    case amdhv::svm::PmAction::Resume:
         AMDHV_STAT_INC(wakeEvents);
+        amdhv::svm::applyWallSleep();
+        amdhv::hv::foldWakeClockAll();
         if (amdhv::svm::resume() && me->fSelfTest) {
             uint32_t ok, total;
             amdhv::svm::verifyAll(&ok, &total);
         }
         break;
+    case amdhv::svm::PmAction::None:
     default:
         break;
     }

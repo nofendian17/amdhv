@@ -21,6 +21,12 @@ namespace hv {
 void start(com_amdhv_AMDHV *service);
 /* Refuses teardown while the provider is registered; XNU exposes no dispatch drain barrier. */
 bool stop();
+/*
+ * Brings every live VM's hv_tsc_clock() commpage copy up to date with the host TSC
+ * repair. Called on wake, before the vCPUs may run again: the SDK promises a
+ * monotonically increasing clock and the TSC restarts near zero at S3 wake.
+ */
+void foldWakeClockAll();
 
 } // namespace hv
 } // namespace amdhv

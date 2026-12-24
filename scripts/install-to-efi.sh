@@ -108,5 +108,5 @@ echo "installed: $DEST"
 echo "config.plist updated (previous version: config.plist.amdhv-backup-$STAMP)"
 echo "boot-args now:$CUR$ADD"
 echo
-echo "Next: reboot from this EFI, then check with build/amd-info (SVM active on every CPU)"
+echo "Next: reboot from this EFI, then check with build/amdhv-info (SVM active on every CPU)"
 echo "and 'sysctl kern.hv_support' (must print 1). Keep a working EFI WITHOUT this kext."

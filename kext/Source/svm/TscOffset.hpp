@@ -26,6 +26,17 @@ inline uint64_t sleepLoss(uint64_t tscBeforeSleep, uint64_t tscAfterWake)
     return tscAfterWake < tscBeforeSleep ? tscBeforeSleep - tscAfterWake : 0;
 }
 
+/**
+ * Time the host spent asleep, from two readings of (wall clock, absolute time).
+ * Wall time advances while the host sleeps, absolute time does not; the
+ * difference is the sleep. Saturates at zero because the RTC is only
+ * second-granular and can make the wall reading look shorter.
+ */
+inline uint64_t sleepDuration(uint64_t wallAdvanced, uint64_t awakeAdvanced)
+{
+    return wallAdvanced > awakeAdvanced ? wallAdvanced - awakeAdvanced : 0;
+}
+
 /* The framework sets flag bit 0x100 in the rw slice for hv_vcpu_set_tsc_relative. */
 constexpr uint64_t kRelativeFlag = 0x100ull;
 

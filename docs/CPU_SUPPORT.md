@@ -43,7 +43,7 @@ The InstLatx64 `AuthenticAMD` table contains CPUID dumps for Zen-family CPUs (K1
 - Non-AMD CPUs.
 - AMD CPUs without SVM, or with SVM disabled by BIOS/firmware.
 - SEV / SEV-ES / SEV-SNP, AVIC, VGIF, LBRV, SVML, TSC scaling (not required for the current Hypervisor.framework/VZ path).
-- "Code coverage" does not replace hardware validation. If you test a Zen model not listed as validated, record the exact CPU model, macOS build, `kern.osversion`, and `amd-info`/probe output.
+- "Code coverage" does not replace hardware validation. If you test a Zen model not listed as validated, record the exact CPU model, macOS build, `kern.osversion`, and `amdhv-info`/probe output.
 
 ## References
 

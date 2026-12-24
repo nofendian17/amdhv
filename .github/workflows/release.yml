@@ -24,7 +24,7 @@ jobs:
     # x86_64 kext build; macos-15 without the suffix is arm64.
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # Full history and tags: the release notes list the commits since the previous tag.
           fetch-depth: 0
@@ -59,7 +59,7 @@ jobs:
       - name: Verify build outputs are x86_64
         run: |
           file build/AMDHV.kext/Contents/MacOS/AMDHV
-          lipo -info build/amd-info build/hvf-smoke build/hvf-probe
+          lipo -info build/amdhv-info build/amdhv-smoke build/amdhv-probe
           file build/AMDHV.kext/Contents/MacOS/AMDHV | grep -q x86_64
 
       - name: Package
@@ -70,7 +70,7 @@ jobs:
           git archive HEAD | tar -x -C "$STAGE"
           mkdir -p "$STAGE/build"
           cp -R build/AMDHV.kext "$STAGE/build/"
-          cp build/amd-info build/hvf-smoke build/hvf-probe "$STAGE/build/"
+          cp build/amdhv-info build/amdhv-smoke build/amdhv-probe "$STAGE/build/"
           tar -czf "amdhv-${V}-macos-x86_64.tar.gz" "$STAGE"
           git archive --format=tar.gz -o "amdhv-${V}-source.tar.gz" HEAD
           # OCAT matches asset names case-sensitively against "AMDHV" and runs

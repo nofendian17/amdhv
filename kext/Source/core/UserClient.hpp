@@ -6,7 +6,7 @@
 class com_amdhv_AMDHV;
 
 /*
- * One instance per IOServiceOpen() from userland (amd-info, ...). Diagnostics only:
+ * One instance per IOServiceOpen() from userland (amdhv-info, ...). Diagnostics only:
  * CPU/SVM info, the kernel log ring, event counters, a self test and run-time control
  * of the native front end (mode, kern.hv_support, TPR shadow, SVM rescan). The VM work
  * itself goes through the Hypervisor.framework trap tables (Frontend.cpp).

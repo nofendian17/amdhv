@@ -234,11 +234,13 @@ public:
         case KIND_SHADOW:
         default:
             if (enc == F_GUEST_INTERRUPTIBILITY) {
-                /* Bit 0/1 (blocking by STI / MOV SS) is the VMCB interrupt shadow; the rest lives in the shadow. */
-                uint64_t v = fShadow[idx] & ~3ull;
-                if (fVmcb->control.intState & 1)
-                    v |= (fShadow[idx] & 2) ? 2 : 1;
-                *out = v;
+                /*
+                 * Hide STI/MOV-SS shadow from the client. AMD SVM can latch VMCB interrupt shadow
+                 * (bit 0) across an intercepted HLT (instruction not retired), and VZ will not inject
+                 * while it sees the shadow, creating a permanent post-S3 HLT storm. NMI blocking
+                 * (VMX bit 3) remains visible.
+                 */
+                *out = fShadow[idx] & ~3ull;
                 return R_OK;
             }
             *out = fShadow[idx];
@@ -260,6 +262,17 @@ public:
     }
 
     bool clientInterceptsException(unsigned vector) const { return vector < 32 && ((get(F_EXC_BITMAP) >> vector) & 1); }
+
+    /* An intercepted instruction that the VMM will complete/skip (HLT, MWAIT, ...) consumes the
+     * one-instruction interrupt shadow, but SVM may leave VMCB interrupt shadow latched across the
+     * intercept. Clear STI/MOV-SS shadow bits (VMX 0-1 / SVM bit 0) and keep NMI blocking (VMX bit 3). */
+    void clearInterruptShadow()
+    {
+        fVmcb->control.intState &= ~1u;     /* SVM VMCB interrupt shadow (bit 0) */
+        const int idx = fieldIndex(F_GUEST_INTERRUPTIBILITY);
+        if (idx >= 0)
+            fShadow[idx] &= ~3ull;          /* VMX interruptibility: STI/MOV-SS only */
+    }
 
     void compensateHostTscLoss(uint64_t hostTscLoss)
     {
@@ -320,10 +333,16 @@ private:
         default:
             fShadow[idx] = value;
             if (enc == F_GUEST_INTERRUPTIBILITY) {
-                if (value & 3)
-                    fVmcb->control.intState |= 1;
-                else
-                    fVmcb->control.intState &= ~1u;
+                /*
+                 * Drop STI/MOV-SS shadow (VMX bits 0-1). SVM HLT intercepts do not retire the
+                 * instruction, so the VMCB shadow (bit 0) can remain latched; VZ restores 0x4824
+                 * on every run, which deadlocks post-S3 (HLT storm, interrupt injection blocked).
+                 * NMI blocking (VMX bit 3) is preserved.
+                 */
+                value &= ~3ull;
+                fVmcb->control.intState &= ~1u;
+                fShadow[idx] = value;
+                return R_OK;
             }
             return R_OK;
         }

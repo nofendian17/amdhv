@@ -55,6 +55,7 @@ struct HvVcpu {
 };
 
 struct HvVm {
+    HvVm   *clockNext;                /* next live VM for the wake-time clock repair (gTargetLock) */
     IOLock *lock;
     volatile int inFlight;             /* traps currently holding this VM (guarded by gTargetLock) */
     bool     dying;                    /* teardown has claimed it; new traps must fail (guarded by gTargetLock) */

@@ -13,7 +13,7 @@ boots to the desktop.
 
 ```bash
 sysctl kern.hv_support                 # must be 1
-sudo build/amd-info  # SVM must be "active on" every CPU
+sudo build/amdhv-info  # SVM must be "active on" every CPU
 kextstat | grep -i amdhv               # com.amdhv.AMDHV must be loaded
 ```
 
@@ -39,9 +39,9 @@ A running window is not proof. Pause and resume the VM while watching the kext c
 ```bash
 VBoxManage showvminfo <vm-name> --machinereadable | grep VMState
 VBoxManage controlvm <vm-name> pause
-sudo build/amd-info stats | grep vmExits    # stops increasing
+sudo build/amdhv-info stats | grep vmExits    # stops increasing
 VBoxManage controlvm <vm-name> resume
-sudo build/amd-info stats | grep vmExits    # increases again
+sudo build/amdhv-info stats | grep vmExits    # increases again
 ```
 
 With the VM paused, `vmExits` showed a delta of 0; after resume it grew steadily. No other

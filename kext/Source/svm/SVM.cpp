@@ -1,6 +1,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <kern/clock.h>
 #include <libkern/OSAtomic.h>
+#include <pexpert/pexpert.h>
 
 #include "KernelDecls.hpp"
 #include "Log.hpp"
@@ -35,11 +37,14 @@ CpuVerify                 gVerify[AMDHV_MAX_CPUS];
 IOBufferMemoryDescriptor *gHostSave[AMDHV_MAX_CPUS];
 uint64_t                  gHostSavePa[AMDHV_MAX_CPUS];
 uint8_t                   gSeenCpu[AMDHV_MAX_CPUS];     /* this CPU has been probed */
+uint8_t                   gOnlineCpu[AMDHV_MAX_CPUS];   /* present in the most recent CPU rendezvous */
+volatile bool             gOnlineCpuRefreshing;         /* gate VMRUN while that set is rebuilt */
 uint8_t                   gOn[AMDHV_MAX_CPUS];          /* SVM is on here (counted in gActive) */
 IOLock                   *gRescanLock;
+IOLock                   *gSuspendWaitLock;      /* event wait for vCPUs parked across host sleep */
 volatile SInt32           gNewCpus;                   /* CPUs a rescan found */
 volatile SInt32           gRescanSeen;                /* CPUs a rescan's rendezvous reached */
-bool                      gWantEnabled;               /* enableAll() succeeded: CPUs that show up later get SVM too */
+volatile bool             gWantEnabled;               /* enableAll() succeeded: CPUs that show up later get SVM too; atomic, read outside the lock */
 bool                      gCapabilitiesReady;
 uint32_t                  gCommonSvmFeatures;
 uint32_t                  gMinimumAsids;
@@ -57,6 +62,14 @@ uint64_t                  gSleepEpoch;          /* bumped on suspend/resume: see
 uint64_t                  gTscBeforeSleep;
 volatile bool             gWakeTscPending;
 uint64_t                  gHostTscLoss;
+uint64_t                  gTscAfterWake;         /* last value read when a wake was recorded */
+uint64_t                  gLastWakeLoss;          /* TSC ticks that wake repaired (0 when the TSC kept counting) */
+uint64_t                  gWallNsBefore;          /* calendar time at the suspend notification */
+uint64_t                  gAbsBefore;             /* mach_absolute_time paired with it */
+bool                      gWallCaptured;
+bool                      gTscWallClock;          /* amdhv_tsc_wall: the guest TSC also includes the sleep */
+uint64_t                  gLastSleepDuration;     /* ticks of host sleep added in the last cycle */
+
 
 uint64_t readTsc()
 {
@@ -69,7 +82,24 @@ void recordWakeTsc()
 {
     if (!__atomic_exchange_n(&gWakeTscPending, false, __ATOMIC_ACQ_REL))
         return;
-    __atomic_add_fetch(&gHostTscLoss, amdhv::tsc::sleepLoss(gTscBeforeSleep, readTsc()), __ATOMIC_RELEASE);
+    /*
+     * On this platform the TSC restarts from a small value at S3 wake (measured: the TSC
+     * origin matches the last wake while mach_absolute_time keeps the full uptime). The
+     * pre-sleep value is therefore the amount to add back, so the guest TSC and the
+     * framework's clock stay continuous instead of stepping backwards. A TSC that kept
+     * counting gives a zero loss and changes nothing.
+     */
+    const uint64_t before = gTscBeforeSleep;
+    const uint64_t after = readTsc();
+    const uint64_t loss = amdhv::tsc::sleepLoss(before, after);
+    gTscAfterWake = after;
+    gLastWakeLoss = loss;
+    const uint64_t totalLoss = __atomic_add_fetch(&gHostTscLoss, loss, __ATOMIC_RELEASE);
+    AMDHV_INFO("S3 TSC wake: before=%llu after=%llu loss=%llu totalLoss=%llu epoch=%llu",
+               (unsigned long long)before, (unsigned long long)after,
+               (unsigned long long)loss,
+               (unsigned long long)totalLoss,
+               (unsigned long long)__atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE));
 }
 
 /**
@@ -172,6 +202,7 @@ void probeAction(void *)
     noteIndex(cpu);
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
+    __atomic_store_n(&gOnlineCpu[cpu], 1, __ATOMIC_RELEASE);
     gSeenCpu[cpu] = 1;
     probeThisCpu(cpu);
 }
@@ -181,7 +212,10 @@ void rescanProbeAction(void *)
 {
     int cpu = cpu_number();
     OSIncrementAtomic(&gRescanSeen);
-    if (cpu < 0 || cpu >= AMDHV_MAX_CPUS || gSeenCpu[cpu])
+    if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
+        return;
+    __atomic_store_n(&gOnlineCpu[cpu], 1, __ATOMIC_RELEASE);
+    if (gSeenCpu[cpu])
         return;
     noteIndex(cpu);
     OSIncrementAtomic(&gNewCpus);
@@ -213,6 +247,7 @@ void enableAction(void *arg)
     int cpu = cpu_number();
     if (cpu < 0 || cpu >= AMDHV_MAX_CPUS)
         return;
+    __atomic_store_n(&gOnlineCpu[cpu], 1, __ATOMIC_RELEASE);
     if (gOn[cpu])
         return;               /* counted already (a rescan runs this on every CPU again) */
     if (!cpuUsable(gProbe[cpu]) || !gHostSavePa[cpu])
@@ -229,6 +264,10 @@ void enableAction(void *arg)
         }
     }
     amdhv_wrmsr(AMDHV_MSR_VM_HSAVE_PA, gHostSavePa[cpu]);
+    if (amdhv_rdmsr(AMDHV_MSR_VM_HSAVE_PA) != gHostSavePa[cpu]) {
+        AMDHV_ERR("cpu %u: VM_HSAVE_PA readback mismatch; not counted as active", cpu);
+        return;
+    }
 
     gOn[cpu] = 1;
     __atomic_fetch_add(&gActive, 1, __ATOMIC_ACQ_REL);
@@ -337,6 +376,35 @@ uint32_t usableCount()
     return n;
 }
 
+/* mp_rendezvous_no_intrs() visits CPUs online at that instant, not every CPU ever
+ * discovered. Keep the execution gate scoped to that live set; gNCpus/gProbe retain
+ * the capability inventory so a CPU that comes online later can still be enabled. */
+void clearOnlineCpu()
+{
+    for (uint32_t i = 0; i < AMDHV_MAX_CPUS; i++)
+        __atomic_store_n(&gOnlineCpu[i], 0, __ATOMIC_RELEASE);
+}
+
+uint32_t onlineUsableCount()
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < gNCpus; i++) {
+        if (__atomic_load_n(&gOnlineCpu[i], __ATOMIC_ACQUIRE) && cpuUsable(gProbe[i]))
+            n++;
+    }
+    return n;
+}
+
+uint32_t onlineActiveCount()
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < gNCpus; i++) {
+        if (__atomic_load_n(&gOnlineCpu[i], __ATOMIC_ACQUIRE) && gOn[i] && cpuUsable(gProbe[i]))
+            n++;
+    }
+    return n;
+}
+
 } // namespace
 
 namespace amdhv {
@@ -352,13 +420,20 @@ void probe(AMDHVInfo *out, bool readMsrs)
 {
     if (!gRescanLock)
         gRescanLock = IOLockAlloc();
+    if (!gSuspendWaitLock)
+        gSuspendWaitLock = IOLockAlloc();
     gCapabilitiesReady = false;
     gCommonSvmFeatures = 0;
     gMinimumAsids = 0;
     gMinimumGuestPhysBits = 0;
     bzero(gProbe, sizeof(gProbe));
     bzero(gSeenCpu, sizeof(gSeenCpu));
+    clearOnlineCpu();
     gReadMsrs = readMsrs;
+
+    /* Experimental wall-clock timeline for the TSC repair across S3: see applyWallSleep(). */
+    uint32_t tscWall = 0;
+    gTscWallClock = PE_parse_boot_argn("amdhv_tsc_wall", &tscWall, sizeof(tscWall)) && tscWall != 0;
 
     /*
      * The CPU count is not exported to kexts (ml_get_max_cpus does not exist on Sequoia), so count
@@ -366,6 +441,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
      */
     gSeen     = 0;
     gMaxIndex = 0;
+    __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
     mp_rendezvous_no_intrs(probeAction, nullptr);
     AMDHV_STAT_INC(probeRuns);
 
@@ -417,6 +493,7 @@ void probe(AMDHVInfo *out, bool readMsrs)
     gMinimumAsids = usable ? minAsids : 0;
     gMinimumGuestPhysBits = usable ? minGuestPhysBits : 0;
     gCapabilitiesReady = true;
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
 
     const CpuProbe &p = *reference;
     out->vendorIsAmd       = p.vendorAmd;
@@ -461,9 +538,9 @@ uint32_t enableAll()
     }
 
     const uint32_t before = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
-    if (before && before == usableCount()) {
+    if (onlineUsableCount() && onlineActiveCount() == onlineUsableCount()) {
         IOLockUnlock(gRescanLock);
-        return before;                 /* fully enabled, nothing to retry */
+        return onlineActiveCount();    /* fully enabled on the live CPU set */
     }
 
     for (uint32_t i = 0; i < gNCpus; i++) {
@@ -479,13 +556,17 @@ uint32_t enableAll()
     /* If the next step panics, this is the last line you will see. */
     AMDHV_SYNC("enabling SVM on %u CPUs now (writing EFER and VM_HSAVE_PA)", usableCount());
 
+    /* Refresh the live CPU set: the probe inventory can outlive CPU hotplug. */
+    __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
+    clearOnlineCpu();
     mp_rendezvous_no_intrs(enableAction, nullptr);
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
     AMDHV_STAT_ADD(enableCpusOk, active - before);   /* CPUs added by this call, not a recount */
     const bool suspended = __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE);
-    if (active != usableCount()) {
-        AMDHV_ERR("enableAll: only %u of %u CPUs took the enable path", active, usableCount());
+    if (onlineActiveCount() != onlineUsableCount()) {
+        AMDHV_ERR("enableAll: only %u of %u online usable CPUs are active", onlineActiveCount(), onlineUsableCount());
         AMDHV_STAT_INC(enableFailures);
     } else {
         AMDHV_INFO("SVM enabled on %u CPUs", active);
@@ -496,9 +577,9 @@ uint32_t enableAll()
      * non-resume rendezvous. Preserve the caller's intent in that case so
      * resume/cancelSuspend() can re-enable SVM instead of leaving it off.
      */
-    gWantEnabled = (active > 0) || suspended;
+    __atomic_store_n(&gWantEnabled, (active > 0) || suspended, __ATOMIC_RELEASE);
     IOLockUnlock(gRescanLock);
-    return active;
+    return onlineActiveCount();
 }
 
 /**
@@ -524,11 +605,12 @@ void disableAll()
         __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     }
     bzero(gOn, sizeof(gOn));
-    gWantEnabled = false;
+    __atomic_store_n(&gWantEnabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gSuspended, false, __ATOMIC_RELEASE);
     freeHostSave();
     __atomic_store_n(&gStopping, false, __ATOMIC_RELEASE);
     IOLockUnlock(gRescanLock);
+    wakeSuspendWaiters();
 }
 
 /**
@@ -541,9 +623,13 @@ void noteSuspend()
     /* Mark suspend even while enableAll() is in flight. The lifecycle lock serialises
      * the actual teardown; reenableAfterSuspend() checks gWantEnabled before enabling,
      * so probe-only instances remain a no-op on resume. */
-    amdhv::svm::beginSuspend(gSuspended, gSleepEpoch);
+    if (!amdhv::svm::beginSuspend(gSuspended, gSleepEpoch))
+        return;                       /* duplicate suspend; keep the original pre-sleep snapshot */
     gTscBeforeSleep = readTsc();
     __atomic_store_n(&gWakeTscPending, true, __ATOMIC_RELEASE);
+    AMDHV_INFO("S3 TSC suspend: before=%llu epoch=%llu",
+               (unsigned long long)gTscBeforeSleep,
+               (unsigned long long)__atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE));
 }
 
 /**
@@ -551,6 +637,8 @@ void noteSuspend()
  */
 void noteResume()
 {
+    if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
+        return;
     recordWakeTsc();
     amdhv::svm::noteWake(gSleepEpoch);
 }
@@ -568,6 +656,63 @@ uint64_t hostTscLoss()
 uint64_t sleepEpoch()
 {
     return __atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE);
+}
+
+/**
+ * @brief Record the calendar time at the suspend notification.
+ *
+ * The RTC is only safe to read from the power-management callback, not from
+ * hv_suspend() (interrupts off, APIC down), so the sleep duration is bracketed
+ * here and applied on wake.
+ */
+void captureWallClock()
+{
+    if (!gTscWallClock)
+        return;
+    clock_sec_t secs   = 0;
+    clock_usec_t usecs = 0;
+    uint64_t abs       = 0;
+    clock_get_calendar_absolute_and_microtime(&secs, &usecs, &abs);
+    gWallNsBefore = (uint64_t)secs * 1000000000ull + (uint64_t)usecs * 1000ull;
+    gAbsBefore    = abs;
+    gWallCaptured = true;
+}
+
+/**
+ * @brief Add the time the host spent asleep to the TSC repair (amdhv_tsc_wall=1).
+ *
+ * The calendar clock keeps running through S3, mach_absolute_time() does not:
+ * their difference is the sleep. This turns the guest TSC into a wall-clock
+ * timeline instead of an uptime one, for clients whose timers expect the sleep
+ * to have elapsed. Consumes the capture, so calling it on both wake messages is
+ * safe.
+ */
+void applyWallSleep()
+{
+    if (!gWallCaptured)
+        return;
+    gWallCaptured = false;
+
+    clock_sec_t secs   = 0;
+    clock_usec_t usecs = 0;
+    uint64_t abs       = 0;
+    clock_get_calendar_absolute_and_microtime(&secs, &usecs, &abs);
+    const uint64_t wallNs = (uint64_t)secs * 1000000000ull + (uint64_t)usecs * 1000ull;
+
+    uint64_t wallAbs = 0;
+    if (wallNs > gWallNsBefore)
+        nanoseconds_to_absolutetime(wallNs - gWallNsBefore, &wallAbs);
+    const uint64_t slept = amdhv::tsc::sleepDuration(wallAbs, abs - gAbsBefore);
+    if (!slept) {
+        AMDHV_INFO("S3 TSC wall-sleep: no delta (wallAbs=%llu absDelta=%llu)", 
+                   (unsigned long long)wallAbs,
+                   (unsigned long long)(abs - gAbsBefore));
+        return;
+    }
+    gLastSleepDuration = slept;
+    const uint64_t totalLoss = __atomic_add_fetch(&gHostTscLoss, slept, __ATOMIC_RELEASE);
+    AMDHV_INFO("S3 TSC wall-sleep: sleptTicks=%llu totalLoss=%llu (amdhv_tsc_wall=1)",
+               (unsigned long long)slept, (unsigned long long)totalLoss);
 }
 
 /**
@@ -615,29 +760,41 @@ static uint32_t reenableAfterSuspend(const char *why)
         IOLockUnlock(gRescanLock);
         return 0;
     }
-    if (!gWantEnabled) {
+    if (!__atomic_load_n(&gWantEnabled, __ATOMIC_ACQUIRE)) {
         /* Defensive: a suspended flag with SVM never enabled (or already stopped) must not turn
          * SVM on at wake. */
         amdhv::svm::endResume(gSuspended, gSleepEpoch);
         IOLockUnlock(gRescanLock);
+        wakeSuspendWaiters();
         return 0;
     }
 
     AMDHV_SYNC("%s: turning SVM back on", why);
     __atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
     bzero(gOn, sizeof(gOn));
+    __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
+    clearOnlineCpu();
     mp_rendezvous_no_intrs(enableAction, &gResumeEnableToken);
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
 
     uint32_t active = (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
-    /* Clear "suspended" even when the re-enable was partial: rescan() can finish it, and
-     * activeOnAllUsable() still refuses to run a guest until every usable CPU is back. */
+    /* The rendezvous only visits CPUs currently online. Offline CPUs remain in the
+     * capability inventory but must not block guest execution after wake; a later
+     * rescan adds them to the live set before they can run a vCPU. */
     amdhv::svm::endResume(gSuspended, gSleepEpoch);
 
-    if (active != usableCount())
-        AMDHV_ERR("%s: only %u of %u CPUs re-enabled", why, active, usableCount());
+    if (onlineActiveCount() != onlineUsableCount())
+        AMDHV_ERR("%s: only %u of %u online usable CPUs re-enabled", why, onlineActiveCount(), onlineUsableCount());
     else
         AMDHV_INFO("%s: SVM re-enabled on %u CPUs", why, active);
+    /* Safe to log here: the hv_* callbacks (which must not log) only record the values. */
+    if (gLastWakeLoss)
+        AMDHV_INFO("%s: host TSC restarted, repaired %llu ticks (before=%llu after=%llu total=%llu)",
+                   why, (unsigned long long)gLastWakeLoss, (unsigned long long)gTscBeforeSleep,
+                   (unsigned long long)gTscAfterWake,
+                   (unsigned long long)__atomic_load_n(&gHostTscLoss, __ATOMIC_ACQUIRE));
     IOLockUnlock(gRescanLock);
+    wakeSuspendWaiters();
     return active;
 }
 
@@ -665,6 +822,47 @@ bool isSuspended()
 {
     return __atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE);
 }
+
+/*
+ * Park a vCPU thread on an XNU event instead of waking it periodically while the
+ * host is asleep. The predicate and the wait are protected by the same IOLock as
+ * the wakeup, so a resume or kick cannot be lost between them.
+ */
+bool waitWhileSuspended(volatile uint32_t *kickRequested)
+{
+    IOLock *lock = gSuspendWaitLock;
+    if (!lock || !kickRequested)
+        return false;
+
+    IOLockLock(lock);
+    while (__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(kickRequested, __ATOMIC_ACQUIRE))
+        IOLockSleep(lock, (void *)&gSuspended, THREAD_UNINT);
+    IOLockUnlock(lock);
+    return true;
+}
+
+/* Wake all parked vCPUs after resume/cancel, or when a client kicks one while asleep. */
+void wakeSuspendWaiters()
+{
+    IOLock *lock = gSuspendWaitLock;
+    if (!lock)
+        return;
+    IOLockLock(lock);
+    IOLockWakeup(lock, (void *)&gSuspended, false);
+    IOLockUnlock(lock);
+}
+
+bool wantEnabled()
+{
+    return __atomic_load_n(&gWantEnabled, __ATOMIC_ACQUIRE);
+}
+
+bool stopping()
+{
+    return __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE);
+}
+
 
 /**
  * @brief Verify SVM state on every usable CPU.
@@ -718,7 +916,7 @@ bool verifyAll(uint32_t *ok, uint32_t *total)
  */
 uint32_t activeCpuCount()
 {
-    return (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+    return onlineActiveCount();
 }
 
 /**
@@ -728,8 +926,10 @@ uint32_t activeCpuCount()
  */
 bool activeOnAllUsable()
 {
+    if (__atomic_load_n(&gOnlineCpuRefreshing, __ATOMIC_ACQUIRE))
+        return false;
     return canEnterGuest(__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE) ||
-                         __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), (uint32_t)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
+                         __atomic_load_n(&gStopping, __ATOMIC_ACQUIRE), onlineActiveCount(), onlineUsableCount());
 }
 
 /**
@@ -762,8 +962,11 @@ int ensureThisCpu()
         if (!(amdhv_rdmsr(AMDHV_MSR_EFER) & AMDHV_EFER_SVME))
             return -4;
     }
-    if (hsave != gHostSavePa[cpu])
+    if (hsave != gHostSavePa[cpu]) {
         amdhv_wrmsr(AMDHV_MSR_VM_HSAVE_PA, gHostSavePa[cpu]);
+        if (amdhv_rdmsr(AMDHV_MSR_VM_HSAVE_PA) != gHostSavePa[cpu])
+            return -5;
+    }
     /* enableAll/rescan count a CPU in gOn/gActive only when enableAction ran; if EFER/HSAVE drifted later we repaired
      * them here but the counters stayed behind, so activeOnAllUsable() and the stats would lie. Keep them in sync. */
     if (!gOn[cpu]) {
@@ -835,6 +1038,8 @@ uint32_t rescan()
 
     gNewCpus = 0;
     gRescanSeen = 0;
+    __atomic_store_n(&gOnlineCpuRefreshing, true, __ATOMIC_RELEASE);
+    clearOnlineCpu();
     mp_rendezvous_no_intrs(rescanProbeAction, nullptr);
     /* Logged the first time even when nothing is new: it tells whether the rendezvous reaches the late CPUs at all. */
     static bool sLoggedOnce;
@@ -849,7 +1054,7 @@ uint32_t rescan()
                  (int)gNewCpus, gNCpus, usableCount());
     }
 
-    if (gWantEnabled) {
+    if (__atomic_load_n(&gWantEnabled, __ATOMIC_ACQUIRE)) {
         bool need = false;
         for (uint32_t i = 0; i < gNCpus; i++) {
             if (!cpuUsable(gProbe[i]) || gOn[i])
@@ -858,7 +1063,7 @@ uint32_t rescan()
              * page, and the allocation itself is safe with the host asleep. */
             if (!gHostSavePa[i] && !allocHostSave(i))
                 continue;
-            if (!__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
+            if (__atomic_load_n(&gOnlineCpu[i], __ATOMIC_ACQUIRE) && !__atomic_load_n(&gSuspended, __ATOMIC_ACQUIRE))
                 need = true;
         }
         if (need) {
@@ -866,10 +1071,11 @@ uint32_t rescan()
             AMDHV_SYNC("rescan: enabling SVM on the CPUs that came up late");
             mp_rendezvous_no_intrs(enableAction, nullptr);
             enabled = (uint32_t)((int)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE) - before);
-            AMDHV_INFO("rescan: SVM now on %d of %u CPUs", (int)__atomic_load_n(&gActive, __ATOMIC_ACQUIRE), usableCount());
+            AMDHV_INFO("rescan: SVM now on %u of %u online usable CPUs", onlineActiveCount(), onlineUsableCount());
         }
     }
 
+    __atomic_store_n(&gOnlineCpuRefreshing, false, __ATOMIC_RELEASE);
     IOLockUnlock(gRescanLock);
     return enabled;
 }

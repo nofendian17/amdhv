@@ -140,6 +140,18 @@ typedef struct AMDHVStats {
     uint64_t vmNptFaults;        /* NPF faults handed to a client */
     uint64_t vmPagesMapped;      /* guest pages currently mapped, summed over VMs */
     uint64_t vmFpuMismatches;    /* host x87/SSE state differed after a VMRUN round trip: must stay 0 */
+    uint64_t vmHltReinjectExtInt; /* HLT+STI shadow: requeued pending ext EVENTINJ and continued without VZ exit */
+    uint64_t vmHltShadowReturns;  /* HLT+STI shadow: cleared shadow and returned HLT exit to VZ */
+    uint64_t vmHltWakeNudges;     /* HLT+STI shadow: wake_nudge advanced RIP and continued without VZ exit */
+    uint64_t vmEventInjExtIntLoads; /* valid external-interrupt EVENTINJ observed before VMRUN */
+    uint64_t vmEventInjExtIntNew; /* valid ext EVENTINJ value changed since last observation */
+    uint64_t vmEventInjLast;      /* last EVENTINJ value observed before VMRUN (valid or not) */
+    uint64_t vmLapicMmioNpf;      /* NPF exits on LAPIC MMIO page not handled in-kernel (userspace/VZ path) */
+    uint64_t vmLapicMmioEoi;      /* LAPIC MMIO NPF offset 0xB0 (EOI) */
+    uint64_t vmLapicMmioIcr;      /* LAPIC MMIO NPF offset 0x300 (ICR low) */
+    uint64_t vmLapicMmioTmrLvt;   /* LAPIC MMIO NPF offset 0x320 (LVT timer) */
+    uint64_t vmLapicMmioTmrInit;  /* LAPIC MMIO NPF offset 0x380 (initial count) */
+    uint64_t vmLapicMmioTmrDiv;   /* LAPIC MMIO NPF offset 0x3E0 (divide config) */
 } AMDHVStats;
 
 /*
@@ -292,7 +304,7 @@ typedef struct AMDHVLogChunk {
 
 /* Compile-time size checks that work in both C and C++. */
 typedef char amdhv_assert_log_chunk_size[(sizeof(AMDHVLogChunk) == AMDHV_LOG_CHUNK_SIZE) ? 1 : -1];
-typedef char amdhv_assert_stats_size[(sizeof(AMDHVStats) == 26 * sizeof(uint64_t)) ? 1 : -1];
+typedef char amdhv_assert_stats_size[(sizeof(AMDHVStats) == 38 * sizeof(uint64_t)) ? 1 : -1];
 typedef char amdhv_assert_regs_size[(sizeof(AMDHVRegs) == 18 * sizeof(uint64_t)) ? 1 : -1];
 typedef char amdhv_assert_fpu_size[(sizeof(AMDHVFpuState) == 16 + AMDHV_FPU_AREA_MAX) ? 1 : -1];
 typedef char amdhv_assert_exit_size[(sizeof(AMDHVExit) == 48) ? 1 : -1];
@@ -451,7 +463,7 @@ enum {
 };
 
 /** Exit-info payload published in the vCPU read-only page. Offsets were decoded from the
- * framework's own helpers (hvf-probe --exitinfo): 0x20 code, 0x28 target bitmap, 0x48 value/low
+ * framework's own helpers (amdhv-probe --exitinfo): 0x20 code, 0x28 target bitmap, 0x48 value/low
  * byte vector, 0x49 valid, 0x4c error code, 0x50 startup RIP (low byte = restart flag). */
 typedef struct {
     uint32_t code, value, err;

@@ -2,11 +2,11 @@
 
 This page records the public Hypervisor.framework surface a Virtualization.framework (VZ) client
 can reach, what AMDHV implements today, and how to check a build without guessing from the kernel
-log. `tools/hvf-probe` prints the same table on a live machine:
+log. `tools/amdhv-probe` prints the same table on a live machine:
 
 ```bash
 make tools
-./build/hvf-probe          # needs the com.apple.security.hypervisor entitlement, already applied
+build/amdhv-probe          # needs the com.apple.security.hypervisor entitlement, already applied
 ```
 
 The probe forks/execs itself for the four probes that need a task without a VM (the in-kernel APIC
@@ -148,12 +148,12 @@ Two answers in that baseline are the visible symptoms of the gaps fixed in this 
 
 ## Full public API matrix, measured on 0.2.0
 
-The older probe walked client paths and left nine SDK names unmeasured. `hvf-probe --matrix` now
+The older probe walked client paths and left nine SDK names unmeasured. `amdhv-probe --matrix` now
 calls all 79 exported x86 functions once with benign arguments in a fresh task and prints each
 answer. Run it with:
 
 ```bash
-./build/hvf-probe --matrix
+build/amdhv-probe --matrix
 ```
 
 Measured on an AMD Ryzen 5 3600, macOS 15.8.3, SDK macOS 15, with the Phase 1 kext loaded
@@ -265,7 +265,7 @@ monotonic value; `hv_vmx_get_msr_info` answers 0 for the Intel-only `IA32_ARCH_C
 field. `hv_vcpu_vmx_status` answers `HV_ERROR` because ro page `+0x30` stays 0, as on Apple. The
 exit-info helpers are framework decoders of a payload at ro `+0x20/0x28/0x48/0x49/0x4c/0x50`;
 without a matching in-kernel APIC event all six answer `HV_ERROR`. With `amdhv_apic=1`,
-`hvf-probe --exitinfo-mmio` verifies `exit_info`, `hv_vcpu_exit_apic_access_read` and
+`amdhv-probe --exitinfo-mmio` verifies `exit_info`, `hv_vcpu_exit_apic_access_read` and
 `hv_vcpu_exit_ioapic_eoi`; INIT/SIPI and #GP publication is wired but has no live probe.
 
 ## Capability words follow the implementation
@@ -293,8 +293,8 @@ NMI-window exiting stays advertised because `Frontend.cpp` answers it immediatel
 The rebuilt kext was installed to the EFI partition and loaded after a reboot on 2026-11-22:
 
 - `make test`: all host tests pass, including the new capability and control-rejection checks.
-- `hvf-smoke`: `PASS: a VMM written against the public Hypervisor.framework API works`.
-- `hvf-probe`: `64 of 64` vCPUs, `run_until(past deadline)` returns in microseconds with exit 52,
+- `amdhv-smoke`: `PASS: a VMM written against the public Hypervisor.framework API works`.
+- `amdhv-probe`: `64 of 64` vCPUs, `run_until(past deadline)` returns in microseconds with exit 52,
   and exec time is non-zero.
 - Android emulator 37.3.10: the Android 17 AVD boots to the launcher; ADB, input and network work.
 - VirtualBox 7.2.22: a Lubuntu 24.04 live guest (2 vCPU, 2 GiB) reaches the installer with NAT
@@ -312,10 +312,10 @@ The rebuilt kext was installed to the EFI partition and loaded after a reboot on
   now reports `run_until(past deadline)` in microseconds with exit 52.
 - `hv_vcpu_get_exec_time` is real: the core accumulates the time spent inside VMRUN and the front
   end copies it to ro page offset 0 after every run. `hv_vcpu_get_idle_time` (offset 8) accumulates
-  each halt interval from the HLT exit until the client runs the vCPU again; `hvf-probe --idle`
+  each halt interval from the HLT exit until the client runs the vCPU again; `amdhv-probe --idle`
   verifies it grows across a 250 ms halt.
 
-All three are built, installed and host-tested. Run `./build/hvf-probe` and compare with the
+All three are built, installed and host-tested. Run `build/amdhv-probe` and compare with the
 baseline above: the vCPU count, the `run_until(past deadline)` line and the exec/idle line changed;
 everything else should still match.
 
@@ -354,14 +354,14 @@ QEMU's TPM device setup additionally needs the sub-page `hv_vm_unmap` rounding f
 ## In-kernel APIC work (Phase 3, in progress)
 
 The 34 refused calls are not all blocked in the kext: with a default VM, Apple's framework answers
-most of them in userspace before any trap is reached. A follow-log capture of `hvf-probe --matrix`
+most of them in userspace before any trap is reached. A follow-log capture of `amdhv-probe --matrix`
 shows only `hv_vm_lapic_msi` reaching task trap 11; the gate is `hv_vm_create(HV_VM_ACCEL_APIC)`,
 which is now open with boot-arg `amdhv_apic=1` (below).
 
 The first slice added a host-testable register model (`kext/Source/arch/ApicState.hpp`,
 `tests/apic_test.cpp`) whose LAPIC/IOAPIC/8259A layouts match the SDK state structs byte for byte.
 `tVmCreate` accepts `HV_VM_ACCEL_APIC` with boot-arg `amdhv_apic=1`; on the rebooted host that made
-the call return `ok`, and `hvf-probe --apic` exercised all 32 APIC calls under such a VM.
+the call return `ok`, and `amdhv-probe --apic` exercised all 32 APIC calls under such a VM.
 
 A trap-log capture decoded task trap 10's op codes (`0x6a`–`0x7a` for LAPIC/IOAPIC/AT-PIC and bus
 frequency) and task 11's `(data << 32) | addr` MSI argument. Task traps 10/11 are wired to the
@@ -373,7 +373,7 @@ no-op). On the installed kext, `--apic` shows **27 `ok`** answers out of 32 call
 `apic_access_read` and `ioapic_eoi`; INIT/SIPI/#GP publication remains unprobed. IOAPIC get/put
 state used the wrong word of the arg block; the fix is live-verified (both calls answer `ok`).
 
-The guest path is now live-verified with `hvf-probe --apic-run`: a real-mode guest with an IVT entry
+The guest path is now live-verified with `amdhv-probe --apic-run`: a real-mode guest with an IVT entry
 for vector `0x30` and an IOAPIC redirect from IRQ0 exits with RIP `0x1200` (the handler), not the
 entry HLT at `0x1000`. The trap log shows `pending=48` for that run. The fix that made it work was
 the `hv_ioapic_state_ext_t` layout: state starts at offset `+8`, not `+4`; the 4-byte shift made the
@@ -381,7 +381,7 @@ mask bit appear set. `offsetof` on the macOS 15 SDK gives `ioapic=8`, `apic=8`, 
 
 The exit helpers never reach a trap: the framework decodes the `HV_VM_EXITINFO_*` payload written
 into the ro page. With no event all six answer `HV_ERROR`; `exit_info`, `apic_access_read` and
-`ioapic_eoi` are live-verified via `hvf-probe --exitinfo-mmio`. LAPIC `get_state`/`put_state` use the SDK layout (state at
+`ioapic_eoi` are live-verified via `amdhv-probe --exitinfo-mmio`. LAPIC `get_state`/`put_state` use the SDK layout (state at
 `+8`) and are real; `hv_vcpu_apic_read`/`write` decode the live-captured bit-stream encoding
 (sub-op byte, arg16 offset, 32-bit value crossing two words, result pointer at bit 72) and are
 real LAPIC register accesses on opt-in VMs. An earlier

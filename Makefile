@@ -2,7 +2,7 @@
 #
 #   make test        host-side unit tests, works on any OS with a C compiler
 #   make coverage    gcov-instrumented tests, data under build/cov/gcov
-#   make tools       build all three tools (or one: make hvf-probe)
+#   make tools       build all three tools (or one: make amdhv-probe)
 #   make kext        build/AMDHV.kext   (see kext/Makefile)
 #   make all         tools + kext
 #   make clean
@@ -28,7 +28,7 @@ COV := $(BUILD)/cov
 
 FORCE:
 
-.PHONY: all test tools kext clean coverage amd-info hvf-smoke hvf-probe FORCE
+.PHONY: all test tools kext clean coverage amdhv-info amd-info amdhv-smoke amdhv-smoke amdhv-probe amdhv-probe FORCE
 
 all: tools kext
 
@@ -92,23 +92,23 @@ coverage: | $(BUILD)
 # Each tool is its own target so a single one can be rebuilt while debugging.
 TOOL_CFLAGS := -arch x86_64 -Wall -Wextra -O2
 HV_CFLAGS   := $(TOOL_CFLAGS) -Wno-nullability-completeness
-ENTITLEMENTS := tools/hvf-smoke/hypervisor.entitlements
+ENTITLEMENTS := tools/amdhv-smoke/hypervisor.entitlements
 
-tools: amd-info hvf-smoke hvf-probe
+tools: amdhv-info amdhv-smoke amdhv-probe
 
-amd-info hvf-smoke hvf-probe: $(TOOLCHAIN_STAMP)
+amdhv-info amdhv-smoke amdhv-probe: $(TOOLCHAIN_STAMP)
 
-amd-info: | $(BUILD)
-	$(CC) $(TOOL_CFLAGS) -o $(BUILD)/amd-info tools/amd-info/main.c \
+amdhv-info: | $(BUILD)
+	$(CC) $(TOOL_CFLAGS) -o $(BUILD)/amdhv-info tools/amdhv-info/main.c \
 		-framework IOKit -framework CoreFoundation
 
-hvf-smoke: | $(BUILD)
-	$(CC) $(HV_CFLAGS) -o $(BUILD)/hvf-smoke tools/hvf-smoke/main.c -framework Hypervisor
-	codesign -s - --force --entitlements $(ENTITLEMENTS) $(BUILD)/hvf-smoke
+amdhv-smoke: | $(BUILD)
+	$(CC) $(HV_CFLAGS) -o $(BUILD)/amdhv-smoke tools/amdhv-smoke/main.c -framework Hypervisor
+	codesign -s - --force --entitlements $(ENTITLEMENTS) $(BUILD)/amdhv-smoke
 
-hvf-probe: | $(BUILD)
-	$(CC) $(HV_CFLAGS) -o $(BUILD)/hvf-probe tools/hvf-probe/main.c -framework Hypervisor
-	codesign -s - --force --entitlements $(ENTITLEMENTS) $(BUILD)/hvf-probe
+amdhv-probe: | $(BUILD)
+	$(CC) $(HV_CFLAGS) -o $(BUILD)/amdhv-probe tools/amdhv-probe/main.c -framework Hypervisor
+	codesign -s - --force --entitlements $(ENTITLEMENTS) $(BUILD)/amdhv-probe
 
 kext:
 	$(MAKE) -C kext

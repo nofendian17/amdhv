@@ -1,13 +1,13 @@
 /*
- * amd-info - talks to the loaded AMDHV kext.
+ * amdhv-info - talks to the loaded AMDHV kext.
  *
- *   amd-info                 CPU / SVM summary (same as `info`)
- *   amd-info info
- *   amd-info log [-f]        dump the kernel log ring, -f keeps following it
- *   amd-info stats           event counters
- *   amd-info level <0-5>     set kernel log level (root)
- *   amd-info selftest        verify SVM state on every CPU (root, needs amdhv_enable_svm=1)
- *   amd-info hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1 | rescan]
+ *   amdhv-info                 CPU / SVM summary (same as `info`)
+ *   amdhv-info info
+ *   amdhv-info log [-f]        dump the kernel log ring, -f keeps following it
+ *   amdhv-info stats           event counters
+ *   amdhv-info level <0-5>     set kernel log level (root)
+ *   amdhv-info selftest        verify SVM state on every CPU (root, needs amdhv_enable_svm=1)
+ *   amdhv-info hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1 | rescan]
  */
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
@@ -199,6 +199,18 @@ static int cmd_stats(io_connect_t conn)
     P(vmNptFaults);
     P(vmPagesMapped);
     P(vmFpuMismatches);
+    P(vmHltReinjectExtInt);
+    P(vmHltShadowReturns);
+    P(vmHltWakeNudges);
+    P(vmEventInjExtIntLoads);
+    P(vmEventInjExtIntNew);
+    P(vmEventInjLast);
+    P(vmLapicMmioEoi);
+    P(vmLapicMmioIcr);
+    P(vmLapicMmioTmrLvt);
+    P(vmLapicMmioTmrInit);
+    P(vmLapicMmioTmrDiv);
+    P(vmLapicMmioNpf);
 #undef P
     return 0;
 }
@@ -279,7 +291,7 @@ static int cmd_hv(io_connect_t conn, int argc, char **argv)
     } else if (argc > 2 && !strcmp(argv[2], "rescan")) {
         in[0] = kAMDHVHvSvmRescan;
     } else if (argc > 2 && strcmp(argv[2], "status")) {
-        fprintf(stderr, "usage: amd-info hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1 | rescan]\n");
+        fprintf(stderr, "usage: amdhv-info hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1 | rescan]\n");
         return 2;
     }
     uint32_t outCnt = 2;
@@ -293,7 +305,7 @@ static int cmd_hv(io_connect_t conn, int argc, char **argv)
         return 1;
     }
     if (in[0] == kAMDHVHvSvmRescan)
-        printf("rescan: SVM turned on for %llu more CPUs (see `amd-info` for the totals)\n", (unsigned long long)out[1]);
+        printf("rescan: SVM turned on for %llu more CPUs (see `amdhv-info` for the totals)\n", (unsigned long long)out[1]);
     else
     printf("hv front end: %s, mode %llu, kern.hv_support %s, TPR shadow %s\n", (out[0] & kAMDHVHvStateRegistered) ? "registered" : "not registered",
            (unsigned long long)out[1], (out[0] & kAMDHVHvStateSysctl) ? "replaced (shows 1)" : "untouched",
@@ -328,7 +340,7 @@ static int cmd_selftest(io_connect_t conn)
     }
     printf("selftest: %llu of %llu CPUs ok\n", (unsigned long long)out[0],
            (unsigned long long)out[1]);
-    puts("details: amd-info log");
+    puts("details: amdhv-info log");
     return out[0] == out[1] ? 0 : 1;
 }
 
@@ -345,7 +357,7 @@ int main(int argc, char **argv)
     const char *cmd = argc > 1 ? argv[1] : "info";
 
     if (!strcmp(cmd, "-h") || !strcmp(cmd, "--help") || !strcmp(cmd, "help")) {
-        puts("usage: amd-info [info | log [-f] | stats | level <0-5> | selftest | hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1 | rescan]]");
+        puts("usage: amdhv-info [info | log [-f] | stats | level <0-5> | selftest | hv [status | mode 0|1|2 | sysctl 0|1 | tpr 0|1 | rescan]]");
         return 0;
     }
 
@@ -367,7 +379,7 @@ int main(int argc, char **argv)
     else if (!strcmp(cmd, "hv"))
         rc = cmd_hv(conn, argc, argv);
     else {
-        fprintf(stderr, "unknown command '%s', try: amd-info help\n", cmd);
+        fprintf(stderr, "unknown command '%s', try: amdhv-info help\n", cmd);
         rc = 2;
     }
 

@@ -2,7 +2,7 @@
  * Log.hpp - kernel-side logging for the kext.
  *
  * Messages go into a 64 KiB ring buffer that userland reads with
- * `amd-info log [-f]`, and are mirrored to IOLog (system log) up to the
+ * `amdhv-info log [-f]`, and are mirrored to IOLog (system log) up to the
  * level given by boot-arg amdhv_iolog (default INFO).
  *
  * Boot-args:
@@ -42,7 +42,7 @@ uint32_t level();
 } // namespace log
 } // namespace amdhv
 
-/* Atomic bumps of the counters exposed by `amd-info stats`. */
+/* Atomic bumps of the counters exposed by `amdhv-info stats`. */
 #define AMDHV_STAT_INC(field) OSIncrementAtomic64((volatile SInt64 *)&amdhv::gStats.field)
 #define AMDHV_STAT_ADD(field, n) OSAddAtomic64((SInt64)(n), (volatile SInt64 *)&amdhv::gStats.field)
 
@@ -53,7 +53,7 @@ uint32_t level();
 #define AMDHV_TRACE(...) amdhv::log::write(AMDHV_LOG_TRACE, __VA_ARGS__)
 #define AMDHV_SYNC(...)  amdhv::log::writeSync(__VA_ARGS__)
 
-/* Does not panic: logs, counts, and lets you see it in `amd-info stats`. */
+/* Does not panic: logs, counts, and lets you see it in `amdhv-info stats`. */
 #define AMDHV_ASSERT(cond)                                                    \
     do {                                                                    \
         if (!(cond))                                                        \

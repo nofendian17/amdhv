@@ -195,12 +195,18 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         if (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) !=
             svm::SuspendWait::NotSuspended) {
             IOLockUnlock(fLock);
-            while (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
-                   svm::SuspendWait::Wait)
-                IOSleep(20);
+            if (!svm::waitWhileSuspended(&fKick)) {
+                /* Defensive fallback if the event lock could not be allocated at probe time. */
+                while (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
+                       svm::SuspendWait::Wait)
+                    IOSleep(20);
+            }
             IOLockLock(fLock);
             if (svm::suspendWait(svm::isSuspended(), __atomic_load_n(&fKick, __ATOMIC_ACQUIRE) != 0) ==
                 svm::SuspendWait::KickedOut) {    /* still asleep, but the client kicked this vCPU */
+                /* One kick is one exit: without this the still-set flag made the next run exit
+                 * again immediately, so a kicked vCPU spun on timeslice exits until the resume. */
+                svm::consumeKick(fKick);
                 timeslice = true;
                 takePendingEvent();
                 break;
@@ -285,8 +291,27 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         if (!svm::activeOnAllUsable()) {
             __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
             ml_set_interrupts_enabled(ints);
-            if (svm::isSuspended())
+            const svm::CpuWait wait = svm::cpuWait(svm::isSuspended(), svm::wantEnabled(), svm::stopping());
+            if (wait == svm::CpuWait::Suspended)
                 continue;                     /* the top of the loop waits for the resume */
+            if (wait == svm::CpuWait::Rescan) {
+                /*
+                 * The resume has not put every usable CPU back yet, or a CPU appeared late.
+                 * Returning an error here is fatal to the client (the framework tears the VM
+                 * down), so park this vCPU and retry the rescan instead; a kick still ends
+                 * the park so hv_vcpu_interrupt/hv_vcpu_destroy stay responsive.
+                 */
+                if (__atomic_load_n(&fKick, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&fKick, 0, __ATOMIC_RELAXED);
+                    timeslice = true;
+                    takePendingEvent();
+                    break;
+                }
+                rescanned  = false;
+                needRescan = true;
+                IOSleep(10);
+                continue;
+            }
             AMDHV_ERR("VmRun: SVM was turned off under us, not entering the guest");
             rc = kIOReturnNotReady;
             break;
@@ -420,6 +445,34 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         const bool specCtrlDiffers = swapSpecCtrlInSoftware && hostSpecCtrl != fSoftwareSwappedSpecCtrl;
         if (specCtrlDiffers)
             amdhv_wrmsr(amdhv::msr::MSR_SPEC_CTRL, fSoftwareSwappedSpecCtrl);
+
+        /*
+         * Do not enter the guest with a stale STI/MOV-SS interrupt shadow. SVM intercepts (notably
+         * HLT) can leave intState bit 0 latched across exits, and VZ may restore 0x4824=1 on every
+         * run; that combination deadlocks as HLT never retires to consume the shadow. Dropping it is
+         * a 1-instruction early-interrupt window but prevents a permanent post-S3 HLT storm.
+         */
+        const uint32_t intStateBeforeClear = v->control.intState;
+        fVmcs.clearInterruptShadow();
+        v->control.intState &= ~1u;
+        if (v->control.eventInj & (1u << 31)) {
+            const uint64_t cur = v->control.eventInj;
+            const uint64_t prev = __atomic_load_n(&amdhv::gStats.vmEventInjLast, __ATOMIC_RELAXED);
+            __atomic_store_n(&amdhv::gStats.vmEventInjLast, cur, __ATOMIC_RELAXED);
+            if (((cur >> 8) & 7) == 0) {
+                AMDHV_STAT_INC(vmEventInjExtIntLoads);
+                if (cur != prev)
+                    AMDHV_STAT_INC(vmEventInjExtIntNew);
+            }
+        }
+        if (amdhv::log::level() >= AMDHV_LOG_DEBUG && (intStateBeforeClear & 1)) {
+            static volatile SInt32 preRunLogged;
+            SInt32 pn = OSIncrementAtomic(&preRunLogged) + 1;
+            if (pn <= 20 || (pn % 10000) == 0)
+                AMDHV_DBG("pre-VMRUN shadow #%d vcpu%u intStateBefore=%#x intStateAfter=%#x eventInj=%#x rip=%#llx rflags=%#llx",
+                          (int)pn, fIndex, (unsigned)intStateBeforeClear, (unsigned)v->control.intState,
+                          (unsigned)v->control.eventInj, (unsigned long long)v->save.rip, (unsigned long long)v->save.rflags);
+        }
 
         const uint64_t execStart = mach_absolute_time();
         amdhv_svm_vmrun(&fGprs, fVmcb.pa, fHostVmcb.pa);
@@ -555,6 +608,21 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
          * LINEAR; with paging on they differ, so leave decoding to the userspace VMM. KVM makes the
          * same choice in svm_handle_page_fault() (insn_bytes vs. decoding from guest memory). */
         const bool guestPaging = (v->save.cr0 & AMDHV_CR0_PG) != 0;
+        if (code == EXIT_NPF && amdhv_npf_final_translation(v->control.exitInfo1)) {
+            const uint64_t fault = v->control.exitInfo2;
+            const uint32_t offL = amdhv::apic::mmioOffset(fault, 0xFEE00000ull);
+            if (offL != 0xFFFFFFFFu) {
+                AMDHV_STAT_INC(vmLapicMmioNpf);
+                switch (offL) {
+                case 0x0B0: AMDHV_STAT_INC(vmLapicMmioEoi);     break;
+                case 0x300: AMDHV_STAT_INC(vmLapicMmioIcr);     break;
+                case 0x320: AMDHV_STAT_INC(vmLapicMmioTmrLvt);  break;
+                case 0x380: AMDHV_STAT_INC(vmLapicMmioTmrInit); break;
+                case 0x3E0: AMDHV_STAT_INC(vmLapicMmioTmrDiv);  break;
+                default: break;
+                }
+            }
+        }
         if (fApicAccel && fApicLapic && code == EXIT_NPF && amdhv_npf_final_translation(v->control.exitInfo1)) {
             const uint64_t fault = v->control.exitInfo2;
             const uint32_t offL = amdhv::apic::mmioOffset(fault, 0xFEE00000ull);
@@ -851,6 +919,66 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 }
                 continue;    /* the faulting instruction did not advance: it re-executes installed */
             }
+        }
+
+        /*
+         * HLT (and the idle sequence STI;HLT) is intercepted before the instruction retires, so an
+         * STI interrupt shadow can remain latched in VMCB.intState across the exit. VZ emulates HLT
+         * completion in userspace but never clears VMCS interruptibility, which leaves a pending
+         * interrupt permanently blocked and turns the vCPU into a tight HLT/VMRUN storm after S3.
+         * Clear the shadow here; NMI blocking is unaffected.
+         */
+        if (code == EXIT_HLT) {
+            const auto action = amdhv::svm::hltShadowAction(savedEventInj, v->control.intState, v->save.rflags);
+            if (action == amdhv::svm::HltShadowAction::ReinjectExtInt) {
+                /*
+                 * Deadlock: VZ injected a valid external interrupt but SVM's latched STI shadow
+                 * blocks EVENTINJ delivery on the intercepted HLT. Emulate HLT completion and
+                 * requeue the event for the next VMRUN (no VZ exit), otherwise VZ spins forever.
+                 */
+                static volatile SInt32 sHltReinject;
+                const SInt32 n = OSIncrementAtomic(&sHltReinject) + 1;
+                if ((n <= 10 || (n % 5000) == 0) && amdhv::log::level() >= AMDHV_LOG_INFO)
+                    AMDHV_INFO("HLT reinject break #%d vcpu%u rip=%#llx vec=%#x",
+                               (int)n, fIndex, (unsigned long long)v->save.rip,
+                               (unsigned)(savedEventInj & 0xff));
+                fVmcs.clearInterruptShadow();
+                v->control.intState &= ~1u;
+                v->save.rip = v->control.nextRip ? v->control.nextRip
+                                      : amdhv::rip::advanceRip(v->save.rip, v->control.insnLen);
+                fHaveNextRip = false;
+                v->control.eventInj    = savedEventInj;
+                v->control.eventInjErr = savedEventInjErr;
+                AMDHV_STAT_INC(vmHltReinjectExtInt); /* handled inside AMDHV; no VZ exit */
+                continue;
+            }
+            if (action == amdhv::svm::HltShadowAction::ReturnToClient) {
+                /*
+                 * Shadow latched with no deliverable pending event: clear it so the next VMRUN can
+                 * make progress, but return the HLT exit to VZ (do not spin in-kernel). VZ may
+                 * re-run HLT immediately after S3 if no timer/interrupt is pending (VZ-side storm),
+                 * but returning to VZ is required so VZ can inject interrupts. Rate-limit to 1ms to
+                 * avoid burning a host CPU while still letting VZ make progress/inject.
+                 */
+                static volatile SInt32 hltLogged;
+                SInt32 hn = OSIncrementAtomic(&hltLogged) + 1;
+                if ((hn <= 20 || (hn % 5000) == 0) && amdhv::log::level() >= AMDHV_LOG_DEBUG) {
+                    const uint64_t vmcs4824 = fVmcs.get(0x4824);
+                    AMDHV_DBG("HLT shadow exit #%d vcpu%u intState=%#x savedEventInj=%#x exitIntInfo=%#x vmcs4824=%#llx intCtl=%#x rip=%#llx rflags=%#llx",
+                              (int)hn, fIndex, (unsigned)v->control.intState, (unsigned)savedEventInj,
+                              (unsigned)v->control.exitIntInfo, (unsigned long long)vmcs4824,
+                              (unsigned)v->control.intCtl, (unsigned long long)v->save.rip,
+                              (unsigned long long)v->save.rflags);
+                }
+                fVmcs.clearInterruptShadow();
+                v->control.intState &= ~1u;
+                AMDHV_STAT_INC(vmHltShadowReturns);
+                IOLockUnlock(fLock);
+                IOSleep(1);
+                IOLockLock(fLock);
+                break;
+            }
+            fVmcs.clearInterruptShadow();
         }
         break;
     }

@@ -1,6 +1,6 @@
 /*
  * HvRuntimeControl.hpp - run-time control of the Hypervisor.framework front end,
- * used by the user client (amd-info hv ...). Registration lifecycle itself
+ * used by the user client (amdhv-info hv ...). Registration lifecycle itself
  * (start/stop) stays in Frontend.hpp; this header is only the live knobs.
  */
 #ifndef AMDHV_HV_RUNTIME_CONTROL_HPP

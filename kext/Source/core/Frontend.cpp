@@ -146,7 +146,7 @@ IOLock *gTargetLock = nullptr;
 volatile SInt32 gLastDeniedPid = -1;
 
 /* The TPR shadow (VMX control bit 21) is offered to every VM: it lets Windows change its CR8 without a VM exit, which is most of the exits of
- * a Windows boot. On by default; the boot-arg amdhv_tpr_shadow=0 or `amd-info hv tpr 0` turns it off for the VMs created from then on. */
+ * a Windows boot. On by default; the boot-arg amdhv_tpr_shadow=0 or `amdhv-info hv tpr 0` turns it off for the VMs created from then on. */
 volatile int gTprShadow = 1;
 volatile int gApicAccel = 0;                           /* amdhv_apic=1: let clients ask for hv_vm_create(HV_VM_ACCEL_APIC) */
 /* amdhv_fpu_check=1: keep the extra XSAVE + legacy-state compare after every VMRUN. Diagnostic only;
@@ -280,6 +280,30 @@ inline void vcpuUnregisterLocked(HvVcpu *v)
         }
     }
 }
+void foldHostTscLossIntoClockLocked(HvVm *vm);   /* defined with the TSC traps below */
+
+/* Live VMs, for the wake-time repair of every hv_tsc_clock() commpage copy. gTargetLock is the
+ * outermost lock of the VM lifetime; tscLock is only taken after it has been released elsewhere,
+ * so holding both here (target first) cannot invert with a vCPU or a sync trap. */
+HvVm *gClockVms;
+
+inline void clockRegisterLocked(HvVm *vm)
+{
+    vm->clockNext = gClockVms;
+    gClockVms     = vm;
+}
+
+inline void clockUnregisterLocked(HvVm *vm)
+{
+    for (HvVm **p = &gClockVms; *p; p = &(*p)->clockNext) {
+        if (*p == vm) {
+            *p = vm->clockNext;
+            vm->clockNext = nullptr;
+            return;
+        }
+    }
+}
+
 inline bool vcpuPin(HvVcpu *v)
 {
     if (!v)
@@ -302,6 +326,19 @@ inline bool vcpuPin(HvVcpu *v)
     }
     IOLockUnlock(vm->lock);
     IOLockUnlock(gTargetLock);
+    if (ok) {
+        /*
+         * hv_tsc_clock() is the VM's commpage copy of rdtsc + adjust - base and the
+         * client reads it without a trap. The host TSC restarts near zero at S3
+         * wake, so a copy that has not been folded yet steps backwards by the time
+         * since the previous wake; a client that turns that into a timer deadline
+         * can lose the timer entirely. Fold before the caller uses the vCPU, not
+         * only in the first hv_vcpu_run after the wake.
+         */
+        IOLockLock(vm->tscLock);
+        foldHostTscLossIntoClockLocked(vm);
+        IOLockUnlock(vm->tscLock);
+    }
     return ok;
 }
 
@@ -362,6 +399,9 @@ void vmFree(HvVm *vm)
 {
     if (!vm)
         return;
+    IOLockLock(gTargetLock);
+    clockUnregisterLocked(vm);
+    IOLockUnlock(gTargetLock);
     if (vm->shared)
         vm->shared->release();                       /* unpins everything that is still mapped */
     for (unsigned i = 0; i < kMaxVcpus; i++) {
@@ -471,6 +511,9 @@ HvVm *vmCreate(uint64_t *info, IOReturn *err)
     info[0x100 / 8] = vm->map[0]->getAddress();
     info[0x108 / 8] = vm->map[1]->getAddress();
     info[0x110 / 8] = vm->map[2]->getAddress();
+    IOLockLock(gTargetLock);
+    clockRegisterLocked(vm);
+    IOLockUnlock(gTargetLock);
     return vm;
 }
 
@@ -2370,6 +2413,26 @@ bool setSysctl(bool on)
     gSupportSet = true;
     AMDHV_INFO("hv front end: kern.hv_support was %d, now 1 (read back through hv_get_support and the OID)", cur);
     return true;
+}
+
+/**
+ * @brief Fold the current host TSC repair into every live VM's hv_tsc_clock() copy.
+ *
+ * The host TSC restarts near zero at S3 wake while XNU rebases its own clocks. The
+ * commpage copy the client reads directly must not step backwards (hv.h: "The clock
+ * value is monotonically increasing"), so it is repaired at wake for every VM before
+ * the vCPUs are allowed to run again -- not just for the first vCPU that happens to
+ * be pinned afterwards.
+ */
+void foldWakeClockAll()
+{
+    IOLockLock(gTargetLock);
+    for (HvVm *vm = gClockVms; vm; vm = vm->clockNext) {
+        IOLockLock(vm->tscLock);
+        foldHostTscLossIntoClockLocked(vm);
+        IOLockUnlock(vm->tscLock);
+    }
+    IOLockUnlock(gTargetLock);
 }
 
 /**

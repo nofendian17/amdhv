@@ -31,18 +31,18 @@ Observed results for the tested versions:
 | Android Studio emulator 37.3.10 | HVF | Android 17 AVD boots; ADB, input and network work |
 | QEMU 11.1.3 (`-accel hvf`) | HVF | Windows 10/11 reach Setup; Linux boots with `tsc=reliable` |
 
-For the low-level API surface, see [CAPABILITIES.md](CAPABILITIES.md), or run `./build/hvf-probe`
+For the low-level API surface, see [CAPABILITIES.md](CAPABILITIES.md), or run `build/amdhv-probe`
 on a live machine.
 
 ## Before starting any client
 
-Commands below use `build/amd-info` relative to the repo root. If you run them from elsewhere, use
-the absolute path to the `build/amd-info` binary.
+Commands below use `build/amdhv-info` relative to the repo root. If you run them from elsewhere, use
+the absolute path to the `build/amdhv-info` binary.
 
 ```bash
 sysctl kern.hv_support                 # must be 1
-sudo build/amd-info                    # SVM must be "active on" every CPU
-sudo build/amd-info selftest           # optional: verify SVM on every CPU
+sudo build/amdhv-info                    # SVM must be "active on" every CPU
+sudo build/amdhv-info selftest           # optional: verify SVM on every CPU
 ```
 
 Start the VM client **after** boot. If `kern.hv_support` is 0, fix the kext/boot-args first — see
@@ -50,7 +50,7 @@ the [README Install section](../README.md#install).
 
 ## How to confirm a client really uses AMDHV
 
-`build/amd-info stats` is the shared check. `vmCreates`, `vmRuns` and `vmExits` grow while a guest
+`build/amdhv-info stats` is the shared check. `vmCreates`, `vmRuns` and `vmExits` grow while a guest
 runs; `vmInvalidExits`, `assertFailures` and `vmFpuMismatches` should stay at zero. For a stronger
 check, suspend/pause the client's VM process: `vmExits` stops increasing, and resumes when the VM
 runs again. That method was used to confirm the VirtualBox and Android results, since a visible
@@ -67,7 +67,7 @@ CPU features initialization failed. CPU is unsupported. Vendor AuthenticAMD
 → PRL_ERR_VM_POWER_ON_FAILED
 ```
 
-Evidence that this happens before AMDHV is involved: `vmCreates` in `amd-info stats` does not change
+Evidence that this happens before AMDHV is involved: `vmCreates` in `amdhv-info stats` does not change
 when a Parallels VM starts, and no Parallels PID appears in the kernel log. UTM, Kiri and VirtualBox
 work through the same kext, so the kext is not the blocker.
 

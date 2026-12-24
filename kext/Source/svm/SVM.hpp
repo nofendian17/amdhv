@@ -46,6 +46,26 @@ uint32_t resume();
 bool isSuspended();
 
 /*
+ * SVM was enabled (or a sleep started while it was enabled) and has not been stopped:
+ * a vCPU that cannot enter the guest because the CPU set is incomplete should park and
+ * retry a rescan instead of returning a fatal error to its client.
+ */
+bool wantEnabled();
+/* disableAll() has published a teardown: no new guest entries, do not park. */
+bool stopping();
+/* Experimental: complete shadow-latched HLT exits (no pending event) instead of returning to VZ. */
+
+
+/*
+ * Park a vCPU thread on an XNU event instead of polling while SVM is suspended.
+ * `kickRequested` is the vCPU's atomic kick flag. Returns false only when the wait
+ * lock could not be allocated, so the caller can keep a timed-wait fallback.
+ * wakeSuspendWaiters() is called by resume/cancel/disable and by a kick.
+ */
+bool waitWhileSuspended(volatile uint32_t *kickRequested);
+void wakeSuspendWaiters();
+
+/*
  * The sleep was cancelled after suspend() (the PM layer sends kIOMessageSystemWillNotSleep).
  * Turn SVM back on and end the suspended state so vCPUs waiting in run() continue. No-op
  * when no suspend is in progress.
@@ -61,6 +81,15 @@ uint32_t cancelSuspend();
  */
 void noteSuspend();
 void noteResume();
+
+/*
+ * Wall-clock timeline across S3 (boot-arg amdhv_tsc_wall=1). captureWallClock()
+ * brackets the calendar time at the PM suspend/wake notifications, where the RTC
+ * is safe to read; applyWallSleep() adds the measured sleep to the TSC repair.
+ * Both are no-ops without the boot-arg.
+ */
+void captureWallClock();
+void applyWallSleep();
 
 /*
  * Changes whenever the hardware state a VMCB described may be gone (suspend,

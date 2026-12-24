@@ -561,6 +561,9 @@ void com_amdhv_AMDHVVm::kick()
 {
     __atomic_store_n(&fKick, 1, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* A vCPU parked across host sleep waits on an event; a kick must end that wait. */
+    if (amdhv::svm::isSuspended())
+        amdhv::svm::wakeSuspendWaiters();
     exitGuestMode();
 }
 

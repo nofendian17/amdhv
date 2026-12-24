@@ -1,7 +1,7 @@
 /*
- * hvf-probe - report which public Hypervisor.framework calls the provider on this Mac supports.
+ * amdhv-probe - report which public Hypervisor.framework calls the provider on this Mac supports.
  *
- * hvf-smoke proves that one VMM path works end to end. This tool is the complement: it walks the
+ * amdhv-smoke proves that one VMM path works end to end. This tool is the complement: it walks the
  * API surface a Virtualization.framework client can reach and prints what each call answers, so a
  * build can be compared before and after a kext change without guessing from the kernel log.
  *
@@ -10,7 +10,7 @@
  * it implements but refuses here); on Intel, Apple's own framework answers the same calls.
  *
  * Build:  make tools
- * Run:    ./build/hvf-probe            (needs the com.apple.security.hypervisor entitlement)
+ * Run:    ./build/amdhv-probe            (needs the com.apple.security.hypervisor entitlement)
  *
  * Four probes need a task with no VM of its own and run in a forked child:
  *   - hv_vm_create(HV_VM_ACCEL_APIC), which a client that wants the in-kernel APIC passes;
@@ -137,7 +137,7 @@ static uint64_t cap2ctrl(uint64_t cap, uint64_t ctrl)
     return (ctrl | (cap & 0xffffffff)) & (cap >> 32);
 }
 
-/** The controls hvf-smoke uses: HLT and MWAIT exit to the client, TSC offsetting, secondary controls. */
+/** The controls amdhv-smoke uses: HLT and MWAIT exit to the client, TSC offsetting, secondary controls. */
 static void setup_controls(hv_vcpuid_t v)
 {
     uint64_t pin = 0, proc = 0, proc2 = 0, entry = 0;
@@ -153,7 +153,7 @@ static void setup_controls(hv_vcpuid_t v)
     wvmcs(v, VMCS_CTRL_EXC_BITMAP, 0);
 }
 
-/** A real-mode machine with a flat 64 KiB segment, the same shape hvf-smoke uses. */
+/** A real-mode machine with a flat 64 KiB segment, the same shape amdhv-smoke uses. */
 static void setup_real_mode(hv_vcpuid_t v, uint16_t ip)
 {
     static const struct { uint32_t sel, lim, ar, base; } seg[] = {
@@ -618,7 +618,7 @@ static void probe_api_matrix(void)
 
 /* Exercise the in-kernel APIC family under a VM that actually asked for it. The provider logs each
  * trap with its argument block, so this is the way to learn the sub-op encodings before wiring
- * handlers. Run with `amd-info log -f` to capture them. */
+ * handlers. Run with `amdhv-info log -f` to capture them. */
 #define APIC(N, E)                                                              \
     do {                                                                        \
         hv_return_t rr = HV_SUCCESS;                                            \
@@ -1167,7 +1167,7 @@ int main(int argc, char **argv)
     static char self_path[4096];
     uint32_t self_len = sizeof(self_path);
     if (_NSGetExecutablePath(self_path, &self_len) != 0) {
-        fprintf(stderr, "hvf-probe: cannot resolve own path; refusing to re-exec via argv[0]\n");
+        fprintf(stderr, "amdhv-probe: cannot resolve own path; refusing to re-exec via argv[0]\n");
         return 1;
     }
     g_self = self_path;
