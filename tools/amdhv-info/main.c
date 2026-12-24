@@ -201,7 +201,6 @@ static int cmd_stats(io_connect_t conn)
     P(vmFpuMismatches);
     P(vmHltReinjectExtInt);
     P(vmHltShadowReturns);
-    P(vmHltWakeNudges);
     P(vmEventInjExtIntLoads);
     P(vmEventInjExtIntNew);
     P(vmEventInjLast);

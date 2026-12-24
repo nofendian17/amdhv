@@ -125,7 +125,7 @@ int main(void)
 
     /* Struct layouts are part of the kext/userland ABI. */
     CHECK(sizeof(AMDHVInfo) == 14 * sizeof(uint32_t));
-    CHECK(sizeof(AMDHVStats) == 38 * sizeof(uint64_t));
+    CHECK(sizeof(AMDHVStats) == 37 * sizeof(uint64_t));
     CHECK(sizeof(AMDHVRegs) == 18 * sizeof(uint64_t));
     CHECK(sizeof(AMDHVExit) == 48);
     CHECK(sizeof(AMDHVLogChunk) == AMDHV_LOG_CHUNK_SIZE);

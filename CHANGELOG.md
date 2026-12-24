@@ -16,7 +16,6 @@ made with `git archive`, which have no tag metadata.
 
 ### Added
 
-- Experimental `amdhv_wake_nudge=1` boot argument for post-S3 HLT stalls; disabled by default.
 - Host-side regressions for sleep policy, wake TSC offsets, VMCS interruptibility, and HLT-shadow
   handling.
 - Consistently named command-line tools `amdhv-info`, `amdhv-probe`, and `amdhv-smoke`.

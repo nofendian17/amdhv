@@ -142,7 +142,6 @@ typedef struct AMDHVStats {
     uint64_t vmFpuMismatches;    /* host x87/SSE state differed after a VMRUN round trip: must stay 0 */
     uint64_t vmHltReinjectExtInt; /* HLT+STI shadow: requeued pending ext EVENTINJ and continued without VZ exit */
     uint64_t vmHltShadowReturns;  /* HLT+STI shadow: cleared shadow and returned HLT exit to VZ */
-    uint64_t vmHltWakeNudges;     /* HLT+STI shadow: wake_nudge advanced RIP and continued without VZ exit */
     uint64_t vmEventInjExtIntLoads; /* valid external-interrupt EVENTINJ observed before VMRUN */
     uint64_t vmEventInjExtIntNew; /* valid ext EVENTINJ value changed since last observation */
     uint64_t vmEventInjLast;      /* last EVENTINJ value observed before VMRUN (valid or not) */
@@ -304,7 +303,7 @@ typedef struct AMDHVLogChunk {
 
 /* Compile-time size checks that work in both C and C++. */
 typedef char amdhv_assert_log_chunk_size[(sizeof(AMDHVLogChunk) == AMDHV_LOG_CHUNK_SIZE) ? 1 : -1];
-typedef char amdhv_assert_stats_size[(sizeof(AMDHVStats) == 38 * sizeof(uint64_t)) ? 1 : -1];
+typedef char amdhv_assert_stats_size[(sizeof(AMDHVStats) == 37 * sizeof(uint64_t)) ? 1 : -1];
 typedef char amdhv_assert_regs_size[(sizeof(AMDHVRegs) == 18 * sizeof(uint64_t)) ? 1 : -1];
 typedef char amdhv_assert_fpu_size[(sizeof(AMDHVFpuState) == 16 + AMDHV_FPU_AREA_MAX) ? 1 : -1];
 typedef char amdhv_assert_exit_size[(sizeof(AMDHVExit) == 48) ? 1 : -1];
