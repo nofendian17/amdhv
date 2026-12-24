@@ -6,7 +6,7 @@ AMDHV registers with XNU **in place of AppleHV** at boot, then maps Intel-flavou
 
 > **Experimental.** Test on a USB stick with its own OpenCore EFI first. Keep a working EFI **without** this kext. A kernel bug = panic.
 
-**Version:** v0.7.2 ([CHANGELOG](CHANGELOG.md)) · **Docs index:** [docs/README.md](docs/README.md)
+**Version:** v0.7.4 ([CHANGELOG](CHANGELOG.md)) · **Docs index:** [docs/README.md](docs/README.md)
 
 ## Quick start
 

@@ -31,8 +31,9 @@ VM effect; "No" is an unsupported stub. The full status vocabulary is in the
 - [A framework quirk worth knowing](#a-framework-quirk-worth-knowing)
 
 Version caveat: the probe records below were measured on the 2026-11-23 validation build (AMDHV
-0.2.0). The current tree is **v0.7.1** (`CHANGELOG.md`, tag `v0.7.1`; `kext/Makefile` stamps that
-tag into the built `Info.plist`) and was re-validated on 2026-12-11 on macOS 26.7.3 (SDK 26.5). The
+0.2.0). The current tree is **v0.7.4** (`CHANGELOG.md`, tag `v0.7.4`; `kext/Makefile` stamps that
+tag into the built `Info.plist`); the latest hardware re-validation was the **v0.7.1** tree on
+2026-12-11 on macOS 26.7.3 (SDK 26.5). The
 current tree's `make test` runs 24 host tests and the kext imports 404 symbols; the older counts
 in the records below are from the 2026-11-23 validation build.
 
