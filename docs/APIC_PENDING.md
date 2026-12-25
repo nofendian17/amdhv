@@ -11,13 +11,20 @@ are real register accesses on opt-in VMs — the thread-13 encoding was decoded 
 listed below. See [COMPATIBILITY_CHECKLIST.md §1.5](COMPATIBILITY_CHECKLIST.md#15-apic-family-33--opt-in)
 for the per-call matrix.
 
+The compatibility batch (0.7.4, commit `5179156`, UUID `C10A2BD6`) is **installed and
+live-validated** on 2026-12-25: `make test` passes 25 tests, and the reloaded kext passed the
+CPUID-mask probe, the exit-info probes (`--exitinfo`, `--exitinfo-mmio`, `--exitinfo-init`,
+`--exitinfo-gp`), `--apic-mmio`, `--apic-mmio-paging`, `--matrix` 79/79, `--apic-inject`,
+`--apic-run`, `--pio-notifier` and `amdhv-smoke`.
+
 ## Contents
 
 - [Verified on live boots](#verified-on-live-boots)
 - [Decoded thread-13 wire format](#decoded-thread-13-wire-format)
+- [Exit-info publication and wire format](#exit-info-publication-and-wire-format)
 - [Still open](#still-open)
 - [Why no more reboot was requested](#why-no-more-reboot-was-requested)
-- [Final verification](#final-verification-kext-fcf902db-f14e-3cf5-8c51-ac966d9f7499)
+- [Final verification](#final-verification-historical-kext-fcf902db-f14e-3cf5-8c51-ac966d9f7499-03x)
 
 ## Verified on live boots
 
@@ -31,8 +38,9 @@ for the per-call matrix.
 | Guest interrupt delivery | `--apic-run`: IRQ0 → vector `0x30`, guest exits at handler RIP `0x1200` |
 | SMAP panic | caused by `memcpy` to a user pointer in get_state; fixed with `copyout`/`copyin` via a kernel buffer |
 | Failures after last reboot | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 |
-| Full probe | `79 of 79`, `amdhv-smoke` `PASS`, `make test` 18/18 (at the time; the current tree runs 23) |
+| Full probe | `79 of 79`, `amdhv-smoke` `PASS`, `make test` 18/18 (at the time; the tree now runs 25 host tests) |
 | `apic_read`/`write` wire decode (2026-12-09) | bit-stream layout below; LDR/TPR round-trips verified live (`write 0xD0=0x80123456` → `read 0xD0=0x80123456`) |
+| Compatibility batch (2026-12-25, 0.7.4, UUID `C10A2BD6`) | `make test` 25/25; `--cpuid-mask` PASS (leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, other leaves/subleaves unchanged); `--exitinfo` six helpers `HV_ERROR`/code 0, `--exitinfo-mmio` code 7 value `0x10000` + code 4 vec `0x30`, `--exitinfo-init` code 2 bitmap `0x1000` then code 3 RIP `0x8000`, `--exitinfo-gp` code 5 vec `0xd` valid 1 err 0 restart 0, `--apic-mmio-paging` code 7 value `0x55` then code 4 vec `0x30`, `--apic-mmio` EAX `0x55` at RIP `0x1008`; failure counters 0 |
 
 ## Decoded thread-13 wire format
 
@@ -67,6 +75,41 @@ the accel flag, `HV_UNSUPPORTED` on default VMs), with `no_side_effect` reported
 register model's applied/not-applied result.
 `get_state`/`put_state` use the stable SDK struct layout and are implemented for real.
 
+## Exit-info publication and wire format
+
+The framework's six exit-info helpers (`hv_vcpu_exit_info` plus the five event-specific helpers)
+decode one record from the vCPU read-only page. The provider publishes it instead of leaving a
+stale or pre-seeded value. Current behavior:
+
+| Event | Code | Payload |
+| --- | --- | --- |
+| No event (ordinary LAPIC/IOAPIC read or write, HLT, ...) | `0` | cleared record; all six helpers answer `HV_ERROR` |
+| ICR INIT write | `2` (`INIT_AP`) | target vCPU bitmap (`uint64`) |
+| ICR SIPI write | `3` (`STARTUP_AP`) | target vCPU bitmap and startup RIP (`vector << 12`) |
+| LAPIC `0x0B0` EOI or IOAPIC EOI window (`IOREGSEL=0x10`, `IOWIN=0x10`) | `4` (`IOAPIC_EOI`) | retired vector in the low byte |
+| APIC MMIO read served in-kernel | `7` (`APIC_ACCESS_READ`) | 32-bit read value |
+| APIC write rejected by `writeReg()` (read-only/unknown offset) | `5` (`INJECT_EXCP`) | vector 13 (#GP), `valid=1`, error code 0, restart flag 0 |
+
+Wire offsets recovered from the framework's helpers:
+
+- `+0x20`: exit-info code (32-bit).
+- `+0x48`: an event-dependent union — a 64-bit target bitmap for INIT/SIPI, a 32-bit read value
+  for `APIC_ACCESS_READ`, or a byte vector for EOI/`INJECT_EXCP`.
+- `+0x49`: `valid` byte, used only by `INJECT_EXCP` (do not write it for other events).
+- `+0x4c`: error code (32-bit, `INJECT_EXCP`).
+- `+0x50`: startup RIP (64-bit); for `INJECT_EXCP` the low byte is the restart flag.
+
+Earlier notes here and in the checklist put the INIT/SIPI bitmap at `+0x28`; that was wrong and
+has been corrected. The old encoder also wrote `ro[0x49]=valid` for every event, which truncated
+read values whose second byte was nonzero (for example `0x10100` became `0x10000`). Both are fixed
+in `AMDHVShared.h` and covered by `tests/exitinfo_test.cpp`, together with `ApicExitInfo.hpp`'s
+empty-default and event builders. The fixed encoder was live-validated on 2026-12-25:
+`--exitinfo` returned `HV_ERROR`/code 0 for all six helpers with no event; `--exitinfo-mmio`
+returned code 7 with value `0x10000` (the default masked IOAPIC RTE) and code 4 with vector
+`0x30`; `--exitinfo-init` returned code 2 with bitmap `0x1000`, then code 3 with bitmap `0x1000`
+and startup RIP `0x8000`; `--exitinfo-gp` returned code 5 with vector `0xd`, `valid=1`, error 0,
+restart 0. The host test additionally covers a read value (`0x10100`) whose second byte is nonzero.
+
 ## Still open
 
 1. **Remaining APIC gaps.** The build accepts all 32 APIC calls; `apic_read`/`write` are real
@@ -75,24 +118,26 @@ register model's applied/not-applied result.
    carries no vector, and Apple's stored-vector model is not replicated); no APIC timer runs,
    so `hv_vm_set_apic_bus_freq` only records the value and `HV_APIC_CTRL_NO_TIMER` behavior is
    inherent; `apic_ctrl`'s `EOI_ICR_TPR`/`GUEST_IDLE` MSR paths are not modelled. Confirm with
-   `amdhv-probe --apic` showing no `HV_ERROR` besides the five `exit_*` helpers.
-2. **Five `hv_vcpu_exit_*` helpers** answer `HV_ERROR` and never reach a trap, even with
-   `HV_VM_ACCEL_APIC`. They are a framework-to-client notification mechanism, not a provider call:
-   the provider would have to synthesize the matching APIC exit first, and the kernel never exposes
-   an API for that. A dyld interpose shim in the client process is the only remaining avenue; that is
-   a separate userspace project and is explicitly out of scope here. Do not add kext stubs for them —
-   the calls never arrive.
-3. **No guest-visible LAPIC MMIO emulation** — APIC register access is only through the API model;
-   `kext/Source/arch/ApicMmio.hpp` + `tests/apic_mmio_test.cpp` decode the two absolute MOV forms a guest uses
-   for absolute APIC accesses. The NPF path now uses that decoder, but only emulates when the decoded
-   address equals the faulting GPA; the instruction is read from guest memory through
-   `VmShared::guestBytes()`. Both the LAPIC page (`0xFEE00000`) and the I/O APIC IOREGSEL/IOWIN
-   pair (`0xFEC00000`/`+0x10`) are wired to the models. EOI writes to LAPIC `0x0B0` clear the
-   highest ISR bit (host-tested), so an injected interrupt can be retired by a guest EOI.
-   Live check: with `amdhv_apic=1`, the guest MOV to `0xFEE00080` completes and the following HLT
-   exits at `RIP 0x1007`. EAX reads `0x160`, not the modelled TPR `0x55`: Apple's framework maps the
-   LAPIC page itself in an APIC-accelerated VM, so the NPF fallback did not fire. Treat the NPF path
-   as a safety net, not the primary APIC access route.
+   `amdhv-probe --apic` showing no `HV_ERROR` besides the five event-specific
+   `hv_vcpu_exit_*` helpers it probes.
+2. **Exit-info live validation is complete for this batch.** The six `hv_vcpu_exit_*` helpers
+   are framework decoders, not provider traps; the provider publishes the payload at the ro-page
+   offsets above. Host tests cover the cleared default, INIT/SIPI/EOI/APIC-read/`INJECT_EXCP`
+   builders and the corrected wire encoder. On 2026-12-25 the reloaded 0.7.4 kext (UUID
+   `C10A2BD6`) passed `--exitinfo` (all six `HV_ERROR`, code 0), `--exitinfo-mmio` (code 7 value
+   `0x10000`, code 4 vector `0x30`), `--exitinfo-init` (code 2 bitmap `0x1000`; code 3 bitmap
+   `0x1000`, RIP `0x8000`) and `--exitinfo-gp` (code 5, vector `0xd`, `valid=1`, error 0,
+   restart 0).
+3. **Guest-visible LAPIC/IOAPIC MMIO is a safety net; paging path live-validated.**
+   `kext/Source/arch/ApicMmio.hpp` and `tests/apic_mmio_test.cpp` decode absolute MOV forms for the
+   LAPIC (`0xFEE00000`) and IOAPIC IOREGSEL/IOWIN (`0xFEC00000`/`+0x10`). With `DecodeAssists`, the
+   faulting instruction bytes come from VMCB `0xD1` and work with guest paging enabled; without it,
+   the fallback reads guest memory only when paging is off. The NPF path serves only when the
+   decoded address equals the faulting GPA. On 2026-12-25 the `--apic-mmio` probe (real mode with
+   CS/DS limits raised to 4 GiB) passed with `EAX=0x55` at RIP `0x1008`, and the paging-enabled
+   probe (`--apic-mmio-paging`, 32-bit PSE identity map plus DecodeAssists) passed with a LAPIC TPR
+   read publishing code 7/value `0x55` at RIP `0x1006`, then an IOAPIC EOI write publishing code
+   4/vector `0x30` at RIP `0x1016`. Both probes exercise the in-kernel path.
 4. The APIC work is merged into `main` (PR #6 / `release/v0.3.0`); the live gaps above still mean
     this is not claimed as full compatibility.
 
@@ -102,13 +147,13 @@ The last debug builds each needed a reboot to learn one more pointer level. All 
 now consolidated here and in the tree, so the next reboot is for one combined verification, not for
 another discovery step.
 
-## Final verification (kext `FCF902DB-F14E-3CF5-8C51-AC966D9F7499`)
+## Final verification (historical kext `FCF902DB-F14E-3CF5-8C51-AC966D9F7499`, 0.3.x)
 
 - UUID of the loaded kext matches the built kext exactly.
-- `amdhv-probe --apic`: 31 calls answer `ok`; only the five `hv_vcpu_exit_*` helpers answer `HV_ERROR`.
+- `amdhv-probe --apic`: 31 calls answer `ok`; only the five event-specific `hv_vcpu_exit_*` helpers answer `HV_ERROR`.
 - `amdhv-probe --apic-run`: still exits at `RIP 0x1200` (guest interrupt delivered).
 - `amdhv-probe`: `79 of 79`, `hv_vm_create(HV_VM_ACCEL_APIC)` `ok`, 64/64 vCPU, deadline exit 52.
-- `amdhv-smoke`: `PASS`; `make test`: 18/18.
+- `amdhv-smoke`: `PASS`; `make test`: 18/18 at the time (tree now: 25 host tests).
 - All failure counters (`vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches`) are 0.
 - EOI and I/O APIC MMIO changes are in this build; the guest APIC pages are mapped by Apple's
   framework, so the NPF fallback is not exercised by the current probes.

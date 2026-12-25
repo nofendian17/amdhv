@@ -40,7 +40,7 @@ sysctl kern.hv_support       # must print 1 (the kext sets it at boot)
 sudo build/amdhv-info  # SVM must be "active on" every CPU
 ```
 
-If `kern.hv_support` is 0, the kext is not loaded or the boot-args are missing — see the [README](../README.md#install) Install section first.
+If `kern.hv_support` is 0, the kext is not loaded or the boot-args are missing — see the [README](../README.md#quick-start) Install section first.
 
 ## 3. Start Kiri and run a container
 

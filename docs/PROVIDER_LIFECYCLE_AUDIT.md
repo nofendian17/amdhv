@@ -9,7 +9,7 @@ XNU source revision reviewed: `xnu-12377.121.6`
 
 **Provider unregister and takeover are not proven safe while the XNU provider interface has no quiescence barrier. Treat native provider takeover as resident-only for now. Do not claim safe runtime unregister, reload, or KEXT unload.**
 
-AMDHW's VM/vCPU object pinning protects many object-lifetime paths after a handler has entered AMDHV. It does not protect provider code from a trap/callback already dispatched by XNU but not yet entered AMDHV.
+AMDHV's VM/vCPU object pinning protects many object-lifetime paths after a handler has entered AMDHV. It does not protect provider code from a trap/callback already dispatched by XNU but not yet entered AMDHV.
 
 ## Findings
 
@@ -74,6 +74,14 @@ The provider control path was hardened on `feat/zen-compatibility-hardening`:
 - `hv::stop()` now refuses before clearing `kern.hv_support` or freeing `gTargetLock` when the provider is still registered.
 
 This is a conservative guard only. It does **not** prove that the owning `IOService` or the KEXT image remains resident after `com_amdhv_AMDHV::stop()` calls `super::stop(provider)`. That service/module lifetime problem remains P0 and must be resolved before claiming safe unload or termination. No quiescence guarantee is inferred from these changes.
+
+## Follow-up (2026-12-25)
+
+Runtime lifecycle transitions are now serialized by `gLifecycleLock` in `Frontend.cpp`:
+`setMode()`, `setSysctl()`, and `stop()` hold the lock across their multi-step state
+checks/updates, and `gSupportSet` is read/written atomically for the stateless query path.
+This addresses the P1 "Runtime lifecycle operations are not serialized" finding only. The P0
+dispatch-quiescence and failed-takeover rollback limitations above remain open.
 
 ## Recommended disposition
 

@@ -187,6 +187,47 @@ static void setup_real_mode(hv_vcpuid_t v, uint16_t ip)
     wreg(v, HV_X86_RIP, ip);
 }
 
+/** A 32-bit flat protected-mode machine with 4 MiB identity pages: guest paging is on, so the APIC
+ * MMIO decoder must use the VMCB's DecodeAssists instruction bytes instead of reading save.rip. */
+static void setup_paged32(hv_vcpuid_t v, uint8_t *ram, uint16_t ip)
+{
+    const uint32_t pdGpa = 0x4000u;
+    for (uint32_t i = 0; i < 1024; i++) {
+        const uint32_t entry = (i << 22) | 0x83u;   /* present, writable, 4 MiB page */
+        memcpy(ram + pdGpa + i * 4, &entry, 4);
+    }
+    static const struct { uint32_t sel, lim, ar, base; } seg[] = {
+        { VMCS_GUEST_ES, VMCS_GUEST_ES_LIMIT, VMCS_GUEST_ES_AR, VMCS_GUEST_ES_BASE },
+        { VMCS_GUEST_CS, VMCS_GUEST_CS_LIMIT, VMCS_GUEST_CS_AR, VMCS_GUEST_CS_BASE },
+        { VMCS_GUEST_SS, VMCS_GUEST_SS_LIMIT, VMCS_GUEST_SS_AR, VMCS_GUEST_SS_BASE },
+        { VMCS_GUEST_DS, VMCS_GUEST_DS_LIMIT, VMCS_GUEST_DS_AR, VMCS_GUEST_DS_BASE },
+        { VMCS_GUEST_FS, VMCS_GUEST_FS_LIMIT, VMCS_GUEST_FS_AR, VMCS_GUEST_FS_BASE },
+        { VMCS_GUEST_GS, VMCS_GUEST_GS_LIMIT, VMCS_GUEST_GS_AR, VMCS_GUEST_GS_BASE },
+        { VMCS_GUEST_LDTR, VMCS_GUEST_LDTR_LIMIT, VMCS_GUEST_LDTR_AR, VMCS_GUEST_LDTR_BASE },
+        { VMCS_GUEST_TR, VMCS_GUEST_TR_LIMIT, VMCS_GUEST_TR_AR, VMCS_GUEST_TR_BASE },
+    };
+    for (int i = 0; i < 8; i++) {
+        wvmcs(v, seg[i].sel, 0);
+        wvmcs(v, seg[i].lim, 0xFFFFFFFF);
+        wvmcs(v, seg[i].base, 0);
+        /* 32-bit code/data (D/B set) for the flat segments; same LDTR/TR shape as setup_real_mode. */
+        wvmcs(v, seg[i].ar, i == 1 ? 0x409B : i == 6 ? 0x82 : i == 7 ? 0x8B : 0x4093);
+    }
+    wvmcs(v, VMCS_GUEST_GDTR_BASE, 0);
+    wvmcs(v, VMCS_GUEST_GDTR_LIMIT, 0xFFFF);
+    wvmcs(v, VMCS_GUEST_IDTR_BASE, 0);
+    wvmcs(v, VMCS_GUEST_IDTR_LIMIT, 0xFFFF);
+    wvmcs(v, VMCS_GUEST_CR0, 0x80000031ull);       /* PG | ET | NE | PE */
+    wvmcs(v, VMCS_CTRL_CR0_MASK, 0);
+    wvmcs(v, VMCS_CTRL_CR0_SHADOW, 0);
+    wvmcs(v, VMCS_GUEST_CR3, pdGpa);
+    wvmcs(v, VMCS_GUEST_CR4, 0x10);                /* PSE: 4 MiB identity pages */
+    wvmcs(v, VMCS_GUEST_IA32_EFER, 0);
+    wreg(v, HV_X86_RFLAGS, 2);
+    wreg(v, HV_X86_RSP, 0);
+    wreg(v, HV_X86_RIP, ip);
+}
+
 /* A kick from another thread, cancelled by the main thread when the run returns on its own. */
 static pthread_mutex_t g_kick_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_kick_cond = PTHREAD_COND_INITIALIZER;
@@ -975,6 +1016,196 @@ static void probe_exitinfo_mmio(void)
     munmap(ram, RAM_SIZE);
 }
 
+/** INIT/SIPI published through the in-kernel LAPIC ICR. The guest writes ICR high = 0 (physical
+ * destination 0) then ICR low with DM=INIT (5) and DM=SIPI (6), vector 0x08; each leg runs to HLT and
+ * the framework's exit-info helpers must decode code 2/3, bitmap bit 0 and (SIPI) RIP 0x8000. */
+static void probe_exitinfo_init(void)
+{
+    uint8_t *ram = mmap(NULL, RAM_SIZE, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE, -1, 0);
+    if (ram == MAP_FAILED) { perror("mmap"); return; }
+    memset(ram, 0, RAM_SIZE);
+    /* ICR high = 0; INIT IPI: mov eax,0x500; mov [0xFEE00300],eax; hlt */
+    const uint8_t init_code[] = {
+        0x66, 0xB8, 0x00, 0x00, 0x00, 0x00,
+        0x66, 0x67, 0x89, 0x05, 0x10, 0x03, 0xE0, 0xFE,
+        0x66, 0xB8, 0x00, 0x05, 0x00, 0x00,
+        0x66, 0x67, 0x89, 0x05, 0x00, 0x03, 0xE0, 0xFE,
+        0xF4
+    };
+    /* SIPI IPI: mov eax,0x608 (DM=6, vector 0x08); mov [0xFEE00300],eax; hlt */
+    const uint8_t sipi_code[] = {
+        0x66, 0xB8, 0x08, 0x06, 0x00, 0x00,
+        0x66, 0x67, 0x89, 0x05, 0x00, 0x03, 0xE0, 0xFE,
+        0xF4
+    };
+    memcpy(ram + 0x1000, init_code, sizeof(init_code));
+
+    hv_return_t r = hv_vm_create(HV_VM_ACCEL_APIC);
+    print_call("hv_vm_create(HV_VM_ACCEL_APIC)", r);
+    if (r != HV_SUCCESS) { munmap(ram, RAM_SIZE); return; }
+    print_call("hv_vm_map", hv_vm_map(ram, 0, RAM_SIZE, HV_MEMORY_READ|HV_MEMORY_WRITE|HV_MEMORY_EXEC));
+    hv_vcpuid_t v = 0;
+    r = hv_vcpu_create(&v, HV_VCPU_DEFAULT);
+    print_call("hv_vcpu_create", r);
+    if (r != HV_SUCCESS) { hv_vm_destroy(); munmap(ram, RAM_SIZE); return; }
+    setup_controls(v);
+    setup_real_mode(v, 0x1000);
+    wvmcs(v, VMCS_GUEST_CS_LIMIT, 0xFFFFFFFF);
+    wvmcs(v, VMCS_GUEST_DS_LIMIT, 0xFFFFFFFF);
+
+    hv_return_t rr = hv_vcpu_run(v);
+    hv_vm_exitinfo_t code = 0;
+    bool bits[4] = { false, false, false, false };
+    uint64_t rip = 0;
+    hv_return_t er = hv_vcpu_exit_info(v, &code);
+    printf("  %-52s ret=%d code=%u RIP %#llx (run=%s)\n", "INIT run",
+           er, code, (unsigned long long)rvmcs(v, VMCS_GUEST_RIP), hv_name(rr));
+    hv_return_t ir = hv_vcpu_exit_init_ap(v, bits, 4);
+    printf("  %-52s ret=%d bitmap=%d%d%d%d\n", "exit_init_ap", ir,
+           bits[0], bits[1], bits[2], bits[3]);
+    hv_return_t sr = hv_vcpu_exit_startup_ap(v, bits, 4, &rip);
+    printf("  %-52s ret=%d RIP %#llx\n", "exit_startup_ap", sr, (unsigned long long)rip);
+
+    memcpy(ram + 0x1000, sipi_code, sizeof(sipi_code));
+    wreg(v, HV_X86_RIP, 0x1000);
+    rr = hv_vcpu_run(v);
+    code = 0;
+    er = hv_vcpu_exit_info(v, &code);
+    printf("  %-52s ret=%d code=%u RIP %#llx (run=%s)\n", "SIPI run",
+           er, code, (unsigned long long)rvmcs(v, VMCS_GUEST_RIP), hv_name(rr));
+    for (int i = 0; i < 4; i++) bits[i] = false;
+    rip = 0;
+    sr = hv_vcpu_exit_startup_ap(v, bits, 4, &rip);
+    printf("  %-52s ret=%d bitmap=%d%d%d%d RIP %#llx\n", "exit_startup_ap", sr,
+           bits[0], bits[1], bits[2], bits[3], (unsigned long long)rip);
+    ir = hv_vcpu_exit_init_ap(v, bits, 4);
+    printf("  %-52s ret=%d\n", "exit_init_ap (mismatch)", ir);
+
+    hv_vcpu_destroy(v);
+    hv_vm_destroy();
+    munmap(ram, RAM_SIZE);
+}
+
+/** Illegal APIC access reported as INJECT_EXCP. The guest writes the read-only APR (0xFEE00090);
+ * the framework's exit-info helpers must decode code 5, vector #GP (13), valid=1, err=0, restart=0. */
+static void probe_exitinfo_gp(void)
+{
+    uint8_t *ram = mmap(NULL, RAM_SIZE, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE, -1, 0);
+    if (ram == MAP_FAILED) { perror("mmap"); return; }
+    memset(ram, 0, RAM_SIZE);
+    /* mov eax,0; mov [0xFEE00090],eax; hlt */
+    const uint8_t code_gp[] = {
+        0x66, 0xB8, 0x00, 0x00, 0x00, 0x00,
+        0x66, 0x67, 0x89, 0x05, 0x90, 0x00, 0xE0, 0xFE,
+        0xF4
+    };
+    memcpy(ram + 0x1000, code_gp, sizeof(code_gp));
+
+    hv_return_t r = hv_vm_create(HV_VM_ACCEL_APIC);
+    print_call("hv_vm_create(HV_VM_ACCEL_APIC)", r);
+    if (r != HV_SUCCESS) { munmap(ram, RAM_SIZE); return; }
+    print_call("hv_vm_map", hv_vm_map(ram, 0, RAM_SIZE, HV_MEMORY_READ|HV_MEMORY_WRITE|HV_MEMORY_EXEC));
+    hv_vcpuid_t v = 0;
+    r = hv_vcpu_create(&v, HV_VCPU_DEFAULT);
+    print_call("hv_vcpu_create", r);
+    if (r != HV_SUCCESS) { hv_vm_destroy(); munmap(ram, RAM_SIZE); return; }
+    setup_controls(v);
+    setup_real_mode(v, 0x1000);
+    wvmcs(v, VMCS_GUEST_CS_LIMIT, 0xFFFFFFFF);
+    wvmcs(v, VMCS_GUEST_DS_LIMIT, 0xFFFFFFFF);
+
+    hv_return_t rr = hv_vcpu_run(v);
+    hv_vm_exitinfo_t code = 0;
+    hv_return_t er = hv_vcpu_exit_info(v, &code);
+    printf("  %-52s ret=%d code=%u RIP %#llx (%s)\n", "APR write run",
+           er, code, (unsigned long long)rvmcs(v, VMCS_GUEST_RIP), hv_name(rr));
+    uint8_t vec = 0;
+    bool valid = false, restart = false;
+    uint32_t err = 0;
+    hv_return_t xr = hv_vcpu_exit_inject_excp(v, &vec, &valid, &err, &restart);
+    printf("  %-52s ret=%d vec=%#x valid=%d err=%#x restart=%d\n",
+           "exit_inject_excp", xr, vec, valid, err, restart);
+
+    hv_vcpu_destroy(v);
+    hv_vm_destroy();
+    munmap(ram, RAM_SIZE);
+}
+
+/** Paging-enabled APIC MMIO: the guest runs 32-bit protected mode with identity paging, so the
+ * in-kernel APIC path must decode the access from DecodeAssists bytes. Leg 1 reads the LAPIC TPR
+ * (exit-info code 7, value 0x55); leg 2 writes IOAPIC EOI (exit-info code 4, vector 0x30). */
+static void probe_apic_mmio_paging(void)
+{
+    uint8_t *ram = mmap(NULL, RAM_SIZE, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE, -1, 0);
+    if (ram == MAP_FAILED) { perror("mmap"); return; }
+    memset(ram, 0, RAM_SIZE);
+    /* 32-bit mode: mov eax,[0xFEE00080]; hlt */
+    const uint8_t read_code[] = {
+        0x8B, 0x05, 0x80, 0x00, 0xE0, 0xFE,
+        0xF4
+    };
+    /* 32-bit mode: mov eax,0x10; mov [0xFEC00000],eax; mov eax,0x30; mov [0xFEC00010],eax; hlt */
+    const uint8_t eoi_code[] = {
+        0xB8, 0x10, 0x00, 0x00, 0x00,
+        0x89, 0x05, 0x00, 0x00, 0xC0, 0xFE,
+        0xB8, 0x30, 0x00, 0x00, 0x00,
+        0x89, 0x05, 0x10, 0x00, 0xC0, 0xFE,
+        0xF4
+    };
+    memcpy(ram + 0x1000, read_code, sizeof(read_code));
+
+    hv_return_t r = hv_vm_create(HV_VM_ACCEL_APIC);
+    print_call("hv_vm_create(HV_VM_ACCEL_APIC)", r);
+    if (r != HV_SUCCESS) { munmap(ram, RAM_SIZE); return; }
+    print_call("hv_vm_map", hv_vm_map(ram, 0, RAM_SIZE, HV_MEMORY_READ|HV_MEMORY_WRITE|HV_MEMORY_EXEC));
+    hv_vcpuid_t v = 0;
+    r = hv_vcpu_create(&v, HV_VCPU_DEFAULT);
+    print_call("hv_vcpu_create", r);
+    if (r != HV_SUCCESS) { hv_vm_destroy(); munmap(ram, RAM_SIZE); return; }
+    setup_controls(v);
+    setup_paged32(v, ram, 0x1000);
+    printf("  %-52s %s\n", "write TPR", hv_name(hv_vcpu_write_register(v, HV_X86_TPR, 0x55)));
+
+    r = hv_vcpu_run(v);
+    for (int i = 0; i < 1000 && r == HV_SUCCESS &&
+                    (rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF) == 1; i++)
+        r = hv_vcpu_run(v);
+    uint64_t rip = 0, rax = 0;
+    hv_vcpu_read_register(v, HV_X86_RIP, &rip);
+    hv_vcpu_read_register(v, HV_X86_RAX, &rax);
+    hv_vm_exitinfo_t code = 0;
+    uint32_t value = 0;
+    const hv_return_t er = hv_vcpu_exit_info(v, &code);
+    const hv_return_t ar = hv_vcpu_exit_apic_access_read(v, &value);
+    printf("  %-52s exit %" PRIu64 ", RIP %#" PRIx64 ", EAX %#" PRIx64
+           " (want 0x55, RIP 0x1006)\n", "paged MOV EAX,[LAPIC TPR]",
+           rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF, rip, rax);
+    printf("  %-52s ret=%d code=%u value=%#x (%s)\n", "exit_info/read",
+           er, code, value, (er == HV_SUCCESS && code == 7 && ar == HV_SUCCESS && value == 0x55)
+               ? "ok" : "MISMATCH");
+
+    memcpy(ram + 0x1000, eoi_code, sizeof(eoi_code));
+    wreg(v, HV_X86_RIP, 0x1000);
+    r = hv_vcpu_run(v);
+    for (int i = 0; i < 1000 && r == HV_SUCCESS &&
+                    (rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF) == 1; i++)
+        r = hv_vcpu_run(v);
+    hv_vcpu_read_register(v, HV_X86_RIP, &rip);
+    code = 0;
+    uint8_t vec = 0;
+    const hv_return_t er2 = hv_vcpu_exit_info(v, &code);
+    const hv_return_t eo = hv_vcpu_exit_ioapic_eoi(v, &vec);
+    printf("  %-52s exit %" PRIu64 ", RIP %#" PRIx64 " (want RIP 0x1016)\n",
+           "paged IOAPIC EOI write", rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF, rip);
+    printf("  %-52s ret=%d code=%u vec=%#x (%s)\n", "exit_info/eoi",
+           er2, code, vec, (er2 == HV_SUCCESS && code == 4 && eo == HV_SUCCESS && vec == 0x30)
+               ? "ok" : "MISMATCH");
+
+    hv_vcpu_destroy(v);
+    hv_vm_destroy();
+    munmap(ram, RAM_SIZE);
+}
+
 /** PIO notifier: a real-mode guest writes 0x42 to port 0x3f8. The provider should send an
  * hv_ion_message_t to the registered Mach port, suppress the I/O exit and step over the OUT, so
  * the run ends at the following HLT (0x1006) instead of at the OUT (0x1005). */
@@ -1039,15 +1270,16 @@ static void probe_pio_notifier(void)
 }
 
 /** Guest-side LAPIC MMIO: MOV EAX,[0xFEE00080] then HLT. The model's TPR is set to 0x55 first,
- * so an in-kernel NPF emulation returns 0x55 in EAX and resumes at the HLT (0x1006). */
+ * so an in-kernel NPF emulation returns 0x55 in EAX and resumes at the HLT (0x1008). */
 static void probe_apic_mmio(void)
 {
     uint8_t *ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (ram == MAP_FAILED) { perror("mmap"); return; }
     memset(ram, 0, RAM_SIZE);
-    ram[0x1000] = 0x66; ram[0x1001] = 0x8B; ram[0x1002] = 0x05;
-    ram[0x1003] = 0x80; ram[0x1004] = 0x00; ram[0x1005] = 0xE0; ram[0x1006] = 0xFE;
-    ram[0x1007] = 0xF4;                       /* HLT after the emulated load */
+    /* 66 = 32-bit operand, 67 = 32-bit address in real mode (the APIC page is above 64 KiB). */
+    ram[0x1000] = 0x66; ram[0x1001] = 0x67; ram[0x1002] = 0x8B; ram[0x1003] = 0x05;
+    ram[0x1004] = 0x80; ram[0x1005] = 0x00; ram[0x1006] = 0xE0; ram[0x1007] = 0xFE;
+    ram[0x1008] = 0xF4;                       /* HLT after the emulated load */
 
     hv_return_t r = hv_vm_create(HV_VM_ACCEL_APIC);
     print_call("hv_vm_create(HV_VM_ACCEL_APIC)", r);
@@ -1059,6 +1291,8 @@ static void probe_apic_mmio(void)
     if (r != HV_SUCCESS) { hv_vm_destroy(); munmap(ram, RAM_SIZE); return; }
     setup_controls(v);
     setup_real_mode(v, 0x1000);
+    wvmcs(v, VMCS_GUEST_CS_LIMIT, 0xFFFFFFFF);   /* unreal mode: 0xFEE00000 is beyond 64 KiB */
+    wvmcs(v, VMCS_GUEST_DS_LIMIT, 0xFFFFFFFF);
 
     /* The front end mirrors HV_X86_TPR into the LAPIC model on every run, so this is enough to give
      * the emulated MMIO read a non-zero value. */
@@ -1078,8 +1312,82 @@ static void probe_apic_mmio(void)
     hv_vcpu_read_register(v, HV_X86_RAX, &rax);
     printf("  %-52s %s, exit %" PRIu64 ", RIP %#" PRIx64 ", EAX %#" PRIx64 " (%s)\n",
            "guest MOV EAX,[LAPIC TPR]", hv_name(r), rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF,
-           rip, rax, rip == 0x1007 && (rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF) == 12
+           rip, rax, rip == 0x1008 && (rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF) == 12 &&
+                   (rax & 0xFFFFFFFFu) == 0x55
                ? "instruction completed" : "unexpected exit");
+    hv_vcpu_destroy(v);
+    hv_vm_destroy();
+    munmap(ram, RAM_SIZE);
+}
+
+/** Run one guest CPUID through the framework client. The client writes all-ones answers so the
+ * provider's CPUID filter is visible in RCX/RDX after the following HLT. */
+static void probe_cpuid_mask_case(hv_vcpuid_t v, uint8_t *ram, uint32_t leaf, uint32_t sub,
+                                  uint32_t wantEcx, uint32_t wantEdx)
+{
+    static const uint8_t cpuid_hlt[] = { 0x0F, 0xA2, 0xF4 };   /* cpuid; hlt */
+    memcpy(ram + 0x1000, cpuid_hlt, sizeof(cpuid_hlt));
+    setup_real_mode(v, 0x1000);
+    wreg(v, HV_X86_RAX, leaf);
+    wreg(v, HV_X86_RCX, sub);
+
+    int sawCpuid = 0;
+    hv_return_t r = HV_SUCCESS;
+    uint64_t reason = 0;
+    for (int n = 0; n < 100; n++) {
+        r = hv_vcpu_run(v);
+        if (r != HV_SUCCESS)
+            break;
+        reason = rvmcs(v, VMCS_RO_EXIT_REASON) & 0xFFFF;
+        if (reason == 1)
+            continue;
+        if (reason == 10) {
+            const uint64_t len = rvmcs(v, VMCS_RO_VMEXIT_INSTR_LEN);
+            uint64_t rip = 0;
+            hv_vcpu_read_register(v, HV_X86_RIP, &rip);
+            wreg(v, HV_X86_RAX, 0x11111111u);
+            wreg(v, HV_X86_RBX, 0x22222222u);
+            wreg(v, HV_X86_RCX, 0xFFFFFFFFu);
+            wreg(v, HV_X86_RDX, 0xFFFFFFFFu);
+            wreg(v, HV_X86_RIP, rip + len);
+            sawCpuid++;
+            continue;
+        }
+        break;
+    }
+    uint64_t ecx64 = 0, rdx64 = 0;
+    hv_vcpu_read_register(v, HV_X86_RCX, &ecx64);
+    hv_vcpu_read_register(v, HV_X86_RDX, &rdx64);
+    const uint32_t ecx = (uint32_t)ecx64, edx = (uint32_t)rdx64;
+    const bool ok = r == HV_SUCCESS && reason == 12 && sawCpuid == 1 &&
+                    ecx == wantEcx && edx == wantEdx;
+    printf("  leaf %#x.%u: ecx=%#x (want %#x) edx=%#x (want %#x) (%s)\n",
+           leaf, sub, ecx, wantEcx, edx, wantEdx, ok ? "ok" : "MISMATCH");
+}
+
+/** Guest CPUID masking: leaf 7.0 clears PKU/OSPKE, Fn8000_0007 clears TscRateMsr, Fn8000_000A
+ * keeps only AMDHV's SVM whitelist, and unrelated leaves/subleaves pass through unchanged. */
+static void probe_cpuid_mask(void)
+{
+    uint8_t *ram = mmap(NULL, RAM_SIZE, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE, -1, 0);
+    if (ram == MAP_FAILED) { perror("mmap"); return; }
+    memset(ram, 0, RAM_SIZE);
+    hv_return_t r = hv_vm_create(HV_VM_DEFAULT);
+    print_call("hv_vm_create", r);
+    if (r != HV_SUCCESS) { munmap(ram, RAM_SIZE); return; }
+    print_call("hv_vm_map", hv_vm_map(ram, 0, RAM_SIZE, HV_MEMORY_READ|HV_MEMORY_WRITE|HV_MEMORY_EXEC));
+    hv_vcpuid_t v = 0;
+    r = hv_vcpu_create(&v, HV_VCPU_DEFAULT);
+    print_call("hv_vcpu_create", r);
+    if (r != HV_SUCCESS) { hv_vm_destroy(); munmap(ram, RAM_SIZE); return; }
+    setup_controls(v);
+
+    probe_cpuid_mask_case(v, ram, 0x00000007u, 0u, 0xFFFFFFE7u, 0xFFFFFFFFu);
+    probe_cpuid_mask_case(v, ram, 0x00000007u, 1u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    probe_cpuid_mask_case(v, ram, 0x80000007u, 0u, 0xFFFFFFFFu, 0xF7FFFFFFu);
+    probe_cpuid_mask_case(v, ram, 0x8000000Au, 0u, 0xFFFFFFFFu, 0x000014E9u);
+    probe_cpuid_mask_case(v, ram, 0x80000008u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu);
+
     hv_vcpu_destroy(v);
     hv_vm_destroy();
     munmap(ram, RAM_SIZE);
@@ -1140,6 +1448,22 @@ static bool handle_internal_mode(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "--exitinfo-mmio") == 0) {
         probe_exitinfo_mmio();
+        return true;
+    }
+    if (argc > 1 && strcmp(argv[1], "--exitinfo-init") == 0) {
+        probe_exitinfo_init();
+        return true;
+    }
+    if (argc > 1 && strcmp(argv[1], "--exitinfo-gp") == 0) {
+        probe_exitinfo_gp();
+        return true;
+    }
+    if (argc > 1 && strcmp(argv[1], "--apic-mmio-paging") == 0) {
+        probe_apic_mmio_paging();
+        return true;
+    }
+    if (argc > 1 && strcmp(argv[1], "--cpuid-mask") == 0) {
+        probe_cpuid_mask();
         return true;
     }
     if (argc > 1 && strcmp(argv[1], "--apic-mmio") == 0) {

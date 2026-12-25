@@ -3,8 +3,8 @@
 ## Quick summary
 
 - **QEMU works.** Both Windows 10 and Windows 11 reach Windows Setup through
-  HVF/AMDHV on this host (Ryzen 5 3600, macOS, AMDHV kext 0.3.3 at the time; the
-  current tree is v0.6.2).
+  HVF/AMDHV on this host (Ryzen 5 3600, macOS, AMDHV kext 0.3.3 at the time; latest
+  tagged release v0.7.4, revalidated with QEMU 11.1.4 + CirrOS on 2026-12-25).
 - The one real trap: OVMF shows **"Press any key to boot from CD or DVD"** when
   booting from the ISO. If you miss it, the VM continues to the (still empty) disk
   and then to **PXE**. That is firmware/ISO behaviour, **not** an AMDHV failure.
@@ -178,6 +178,10 @@ qemu-system-x86_64 -accel hvf -cpu host -smp 4 -m 8192 -machine pc,hpet=off \
 
 Use `-serial file:...` to see where a Linux guest stopped. Do not use interactive
 serial input with Windows on this host.
+
+On 2026-12-25 with AMDHV 0.7.4, QEMU 11.1.4 `-accel hvf` + CirrOS 0.6.1 (2 vCPU, 512 MiB,
+virtio disk, snapshot) reached `cirros login:` on ttyS0; see
+[SHIPPING.md §7](SHIPPING.md#7-client-retest-history).
 
 ## Troubleshooting
 

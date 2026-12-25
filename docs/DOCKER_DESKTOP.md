@@ -19,7 +19,7 @@ sysctl kern.hv_support                 # must be 1
 sudo build/amdhv-info  # SVM must be "active on" every CPU
 ```
 
-Start Docker Desktop **after** boot. See the [README Install section](../README.md#install) if
+Start Docker Desktop **after** boot. See the [README Install section](../README.md#quick-start) if
 `kern.hv_support` is 0.
 
 ## 2. Use the right Docker CLI

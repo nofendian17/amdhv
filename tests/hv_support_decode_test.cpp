@@ -39,6 +39,24 @@ void testNoFramePointerBuild()
     CHECK(amdhv::hv::decodeSupportPtr(code) == &target);
 }
 
+void testEndbr64Prologues()
+{
+    alignas(4) int target = 7;
+
+    /* endbr64 followed by the frame-pointer layout. */
+    alignas(4) uint8_t framed[20] = {0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x89, 0xe5,
+                                     0x8b, 0x05, 0,    0,    0,    0,    0x5d, 0xc3, 0, 0, 0, 0};
+    int32_t disp = (int32_t)((intptr_t)&target - (intptr_t)(framed + 14));
+    memcpy(framed + 10, &disp, sizeof(disp));
+    CHECK(amdhv::hv::decodeSupportPtr(framed) == &target);
+
+    /* endbr64 followed by the no-frame-pointer layout. */
+    alignas(4) uint8_t plain[16] = {0xf3, 0x0f, 0x1e, 0xfa, 0x8b, 0x05, 0, 0, 0, 0, 0xc3, 0, 0, 0, 0, 0};
+    disp = (int32_t)((intptr_t)&target - (intptr_t)(plain + 10));
+    memcpy(plain + 6, &disp, sizeof(disp));
+    CHECK(amdhv::hv::decodeSupportPtr(plain) == &target);
+}
+
 void testPositiveAndNegativeDisplacements()
 {
     alignas(4) uint8_t region[64] = {};
@@ -98,6 +116,7 @@ int main()
 {
     testFramePointerBuild();
     testNoFramePointerBuild();
+    testEndbr64Prologues();
     testPositiveAndNegativeDisplacements();
     testKernelAddressRange();
     testRejectsUnknownCode();

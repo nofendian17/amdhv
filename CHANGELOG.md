@@ -5,6 +5,37 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [Unreleased]
+
+### Fixed
+
+- **Provider lifecycle serialization:** runtime `setMode()`, `setSysctl()` and `stop()` transitions
+  now hold `gLifecycleLock` across their multi-step checks/updates; `kern.hv_support` pointer state
+  stays consistent on restore/rollback. XNU provider dispatch quiescence, failed-takeover rollback
+  and safe unload remain open (resident-only).
+- **XNU provider compatibility:** `hv_get_support` decoding accepts an optional `endbr64` prefix;
+  `hv_trap_type_t` values are mirrored and covered by host tests.
+- **Guest CPUID masking:** guest CPUID answers hide unsupported PKU/OSPKE, `TscRateMsr`, and SVM
+  features not implemented by AMDHV (`LBRV`, `SVML`, `TSCRATE`, `AVIC`, `vVMSAVE/VMLOAD`, `VGIF`
+  and reserved bits).
+- **Exit-info publication:** clear the vCPU read-only exit-info record every run, publish only for
+  matching in-kernel APIC events, and encode the `+0x48` union/`+0x49` `valid` byte correctly (also
+  preserving read values whose second byte is nonzero).
+
+### Added
+
+- Host coverage: `cpuid_policy_test`, expanded `exitinfo_test` (empty defaults, event builders and
+  corrected wire layout), and extra `hv_kext_abi_test`/`hv_support_decode_test` cases.
+- Probe modes `--cpuid-mask`, `--exitinfo-init`, `--exitinfo-gp` and `--apic-mmio-paging`;
+  `--apic-mmio` now runs with unreal-mode segment limits.
+
+### Tests
+
+- `make test`: 25/25. Live 2026-12-25 validation on the 0.7.4 compatibility build (UUID
+  `C10A2BD6`): `amdhv-smoke` PASS, `--matrix` 79/79, CPUID/exit-info/paging probes pass, and Kiri
+  0.3.4 (VZ) plus QEMU 11.1.4 `-accel hvf` (CirrOS) client retests pass with failure counters 0.
+  See [docs/SHIPPING.md](docs/SHIPPING.md).
+
 ## [0.7.4] — 2026-12-24
 
 ### Fixed

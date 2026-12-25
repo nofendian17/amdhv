@@ -19,6 +19,7 @@
 #include "SVM.hpp"
 #include "Vm.hpp"
 #include "ApicMmio.hpp"
+#include "ApicExitInfo.hpp"
 
 using namespace amdhv;
 using namespace amdhv::vmcb;
@@ -653,79 +654,58 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                     case 7: reg = &fGprs.rdi;  break;
                     default: break;              /* RSP: never used for APIC registers */
                     }
-                    /* An illegal APIC access is reported as #GP through AMDHV_EXITINFO_INJECT_EXCP. */
-                    AMDHVExitInfo xi = {};
-                    xi.code = AMDHV_EXITINFO_INJECT_EXCP;
-                    xi.value = 13;                 /* #GP */
-                    xi.valid = 1;
+                    AMDHVExitInfo xi = amdhv::apic::emptyExitInfo();
                     bool served = false;
                     if (reg) {
                         if (lapic) {
                             if (op.isWrite) {
                                 const uint32_t val = (uint32_t)*reg;
+                                amdhv::apic::IcrDelivery icr = { false, false, false, 0, 0 };
+                                uint32_t eoiVector = 0;
                                 if (offL == 0x300) {          /* ICR: INIT/SIPI are published to the client */
                                     const uint32_t icrHigh = fApicLapic->icr[1];
-                                    const amdhv::apic::IcrDelivery d0 = amdhv::apic::decodeIcrDelivery(
-                                        (uint32_t)val, icrHigh, (uint8_t)fApicLapic->apic_id);
-                                    amdhv::apic::IcrDelivery d = d0;
-                                    if (d.isInitSipi && !d.valid) {
+                                    icr = amdhv::apic::decodeIcrDelivery(val, icrHigh, (uint8_t)fApicLapic->apic_id);
+                                    if (icr.isInitSipi && !icr.valid) {
                                         /* Logical-destination INIT/SIPI: resolve the target bitmap from
                                          * every LAPIC's LDR/DFR instead of leaving the write unserved. */
-                                        d.bitmap = fShared->logicalDestBitmap((icrHigh >> 24) & 0xFFu);
-                                        d.valid = true;
-                                    }
-                                    if (d.valid) {
-                                        xi.code = d.isSipi ? AMDHV_EXITINFO_STARTUP_AP : AMDHV_EXITINFO_INIT_AP;
-                                        xi.bitmap = d.bitmap;
-                                        if (d.isSipi)
-                                            xi.rip = d.rip;
-                                        amdhv::apic::writeReg(*fApicLapic, offL, val);
-                                        served = true;
-                                    } else {
-                                        amdhv::apic::writeReg(*fApicLapic, offL, val);
-                                        served = true;
+                                        icr.bitmap = fShared->logicalDestBitmap((icrHigh >> 24) & 0xFFu);
+                                        icr.valid = true;
                                     }
                                 } else if (offL == 0xB0) {    /* EOI: vector of the interrupt retired */
-                                    xi.code = AMDHV_EXITINFO_IOAPIC_EOI;
-                                    xi.value = amdhv::apic::highestIsrVector(*fApicLapic);
-                                    amdhv::apic::writeReg(*fApicLapic, offL, val);
-                                    served = true;
-                                } else {
-                                    amdhv::apic::writeReg(*fApicLapic, offL, val);
-                                    served = true;
+                                    eoiVector = amdhv::apic::highestIsrVector(*fApicLapic);
                                 }
+                                /* writeReg reports false for read-only/unknown offsets: that is the
+                                 * illegal APIC access path (#GP), not every ordinary register write. */
+                                const bool applied = amdhv::apic::writeReg(*fApicLapic, offL, val);
+                                xi = amdhv::apic::lapicWriteExitInfo(offL, applied, icr, eoiVector);
+                                served = true;
                             } else {
-                                xi.code = AMDHV_EXITINFO_APIC_ACCESS_READ;
-                                xi.value = amdhv::apic::readReg(*fApicLapic, offL);
+                                xi = amdhv::apic::apicAccessReadExitInfo(amdhv::apic::readReg(*fApicLapic, offL));
                                 *reg = xi.value;
                                 served = true;
                             }
                         } else if (offI == 0 || offI == 0x10) {
                             /* IOREGSEL at +0, IOWIN at +0x10. */
                             if (op.isWrite) {
+                                const uint32_t sel = fApicIoApic->ioregsel;
                                 if (offI == 0)
                                     fApicIoApic->ioregsel = (uint32_t)*reg & 0xFF;
-                                else {
-                                    if (fApicIoApic->ioregsel == 0x10) {
-                                        xi.code = AMDHV_EXITINFO_IOAPIC_EOI;
-                                        xi.value = (uint8_t)*reg;
-                                    }
-                                    amdhv::apic::ioWrite(*fApicIoApic, fApicIoApic->ioregsel, (uint32_t)*reg);
-                                }
+                                else
+                                    amdhv::apic::ioWrite(*fApicIoApic, sel, (uint32_t)*reg);
+                                xi = amdhv::apic::ioapicWriteExitInfo(offI, sel, (uint32_t)*reg);
                             } else {
                                 *reg = offI == 0 ? fApicIoApic->ioregsel
                                                  : amdhv::apic::ioRead(*fApicIoApic, fApicIoApic->ioregsel);
-                                if (offI == 0x10) {
-                                    xi.code = AMDHV_EXITINFO_APIC_ACCESS_READ;
-                                    xi.value = (uint32_t)*reg;
-                                }
+                                xi = amdhv::apic::ioapicReadExitInfo(offI, (uint32_t)*reg);
                             }
                             served = true;
                         }
                     }
-                    if (served)
-                        setApicExitInfo(xi);
                     if (served) {
+                        /* Keep a genuine event pending until the front end publishes it at run
+                         * exit; an ordinary APIC access must not erase an earlier event. */
+                        if (xi.code != 0)
+                            setApicExitInfo(xi);
                         if (op.reg == 0)
                             v->save.rax = rax;
                         v->save.rip = amdhv::rip::advanceRip(v->save.rip, op.length);

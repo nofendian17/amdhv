@@ -461,9 +461,11 @@ enum {
     AMDHV_EXITINFO_APIC_ACCESS_READ = 7,
 };
 
-/** Exit-info payload published in the vCPU read-only page. Offsets were decoded from the
- * framework's own helpers (amdhv-probe --exitinfo): 0x20 code, 0x28 target bitmap, 0x48 value/low
- * byte vector, 0x49 valid, 0x4c error code, 0x50 startup RIP (low byte = restart flag). */
+/** Exit-info payload published in the vCPU read-only page. Offsets decoded from the
+ * framework's own helpers: 0x20 code, 0x48 target bitmap (INIT/SIPI) or value/low byte vector,
+ * 0x49 valid (INJECT_EXCP only), 0x4c error code, 0x50 startup RIP (low byte = restart flag).
+ * The payload at 0x48 is an event-dependent union: a 64-bit bitmap for INIT/SIPI, a 32-bit read
+ * value for APIC_ACCESS_READ, and a byte vector plus the valid byte at 0x49 for INJECT_EXCP. */
 typedef struct {
     uint32_t code, value, err;
     uint64_t bitmap, rip;
@@ -473,10 +475,14 @@ typedef struct {
 static inline void amdhv_exitinfo_encode(uint8_t *ro, const AMDHVExitInfo *x)
 {
     memcpy(ro + 0x20, &x->code, 4);
-    memcpy(ro + 0x28, &x->bitmap, 8);
-    memcpy(ro + 0x48, &x->value, 4);
-    ro[0x49] = (uint8_t)(x->valid != 0);
-    memcpy(ro + 0x4c, &x->err, 4);
+    if (x->code == AMDHV_EXITINFO_INIT_AP || x->code == AMDHV_EXITINFO_STARTUP_AP) {
+        memcpy(ro + 0x48, &x->bitmap, 8);
+    } else {
+        memcpy(ro + 0x48, &x->value, 4);
+        if (x->code == AMDHV_EXITINFO_INJECT_EXCP)
+            ro[0x49] = (uint8_t)(x->valid != 0);   /* do not clobber a read value's second byte */
+        memcpy(ro + 0x4c, &x->err, 4);
+    }
     memcpy(ro + 0x50, &x->rip, 8);
 }
 

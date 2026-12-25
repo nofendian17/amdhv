@@ -21,6 +21,7 @@
 #include "KernelDecls.hpp"
 #include "Vm.hpp"
 #include "FpuState.hpp"
+#include "CpuidPolicy.hpp"
 #include "VmcsCaps.hpp"
 #include "VmTargetPolicy.hpp"
 #include "TscOffset.hpp"
@@ -55,8 +56,8 @@ typedef kern_return_t (*hv_trap_t)(void *target, uint64_t arg);
 
 extern int hv_get_support(void);                          /* returns hv_support_available: used to read the result back, and its code names the address */
 extern "C" int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);   /* reads kern.hv_support through its OID */
-extern kern_return_t hv_set_traps(int trap_type, const hv_trap_t *traps, unsigned trap_count);
-extern void hv_release_traps(int trap_type);
+extern kern_return_t hv_set_traps(hv_trap_type_t trap_type, const hv_trap_t *traps, unsigned trap_count);
+extern void hv_release_traps(hv_trap_type_t trap_type);
 extern kern_return_t hv_set_callbacks(hv_callbacks_t callbacks);
 extern void hv_release_callbacks(void);
 extern void hv_set_task_target(void *target);
@@ -69,7 +70,6 @@ namespace {
 
 using namespace amdhv::hv::detail;  /* codes/layout/objects from HvReturnCodes/SharedPageLayout/HvVmObjects */
 
-enum { HV_TASK_TRAP = 0, HV_THREAD_TRAP = 1 };
 constexpr unsigned kTraps = 16;                       /* the framework uses indices 0..13 */
 
 bool gRegistered = false;
@@ -140,6 +140,12 @@ volatile SInt32 gLiveVms = 0;
  * target under this lock instead of using that pointer. Allocated by start(), before any trap is
  * registered. */
 IOLock *gTargetLock = nullptr;
+
+/* Serializes the multi-step provider lifecycle controls (registration, mode,
+ * kern.hv_support, stop). Trap and callback handlers never take this lock, so
+ * gTargetLock remains the only lock in the dispatch path. Allocated once by
+ * start(); never freed because an administrative request can still race stop. */
+IOLock *gLifecycleLock = nullptr;
 
 /* Last pid that was refused hv_vm_create() for lacking the hypervisor entitlement, so the warning is
  * logged once per process instead of on every call. */
@@ -1246,10 +1252,14 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     }
 
     /* 1. What the client changed since the last run: registers from the page, VMCS fields from the dirty slots. */
-    /* No PKU/OSPKE for every client: macOS never enables PKRU in XCR0, so the guest cannot get it in its XSAVE state; a Linux guest that sees
-     * PKU sets CR4.PKE anyway and then fails every signal frame (get_xsave_addr_user(PKRU) is NULL) - the host's leaf 7 passes the bits through. */
-    if (v->cpuidPending && v->cpuidLeaf == 7 && v->cpuidSub == 0)
-        *gprWord(v, R_RCX) &= ~((1ull << 3) | (1ull << 4));
+    /* A CPUID exit goes to the client, which writes the answer and resumes: filter the answer before it
+     * reaches the core. Leaf 7 loses PKU/OSPKE because macOS never enables PKRU in XCR0, so a guest that
+     * sees PKU sets CR4.PKE and then fails every signal frame; Fn8000_0007 loses TscRateMsr because the
+     * core has no guest TSC scaling; Fn8000_000A keeps only the SVM features AMDHV implements. */
+    if (v->cpuidPending) {
+        *gprWord(v, R_RCX) = amdhv::cpuid::filterGuestCpuidEcx(v->cpuidLeaf, v->cpuidSub, (uint32_t)*gprWord(v, R_RCX));
+        *gprWord(v, R_RDX) = amdhv::cpuid::filterGuestCpuidEdx(v->cpuidLeaf, (uint32_t)*gprWord(v, R_RDX));
+    }
     v->cpuidPending = false;
 
     AMDHVRegs regs;
@@ -2205,7 +2215,7 @@ bool fpuCheck() { return gFpuCheck != 0; }
  *
  * @return The bool result.
  */
-bool sysctlTaken() { return gSupportSet; }
+bool sysctlTaken() { return __atomic_load_n(&gSupportSet, __ATOMIC_ACQUIRE); }
 
 /**
  * @brief Register the trap tables and callbacks in place of AppleHV.
@@ -2256,13 +2266,13 @@ static bool registerTraps()
 }
 
 /**
- * @brief Set Mode.
+ * @brief Apply a provider mode change; caller holds gLifecycleLock (or is pre-start).
  *
- * @param m MSR index.
+ * @param m Requested mode (0 refused while registered; values above 2 clamp to 2).
  *
  * @return The bool result.
  */
-bool setMode(uint32_t m)
+static bool setModeLocked(uint32_t m)
 {
     if (m == 0) {
         /*
@@ -2289,6 +2299,26 @@ bool setMode(uint32_t m)
     AMDHV_INFO("hv front end: registered (mode %u: traps answered %s; trap/run tracing at debug log level)", m,
              m >= 2 ? "success" : "HV_UNSUPPORTED");
     return true;
+}
+
+/**
+ * @brief Set Mode.
+ *
+ * @param m Requested mode.
+ *
+ * @return The bool result.
+ */
+bool setMode(uint32_t m)
+{
+    IOLock *lock = gLifecycleLock;
+    if (!lock) {
+        AMDHV_WARN("hv front end: lifecycle lock missing, refusing mode change");
+        return false;
+    }
+    IOLockLock(lock);
+    const bool ok = setModeLocked(m);
+    IOLockUnlock(lock);
+    return ok;
 }
 
 /**
@@ -2356,25 +2386,28 @@ bool locateHvSupport(volatile int **out)
 }
 
 /**
- * @brief Set Sysctl.
+ * @brief Apply a kern.hv_support change; caller holds gLifecycleLock.
  *
  * @param on Whether the feature is enabled.
  *
  * @return The bool result.
  */
-bool setSysctl(bool on)
+static bool setSysctlLocked(bool on)
 {
     if (!on) {
-        if (gSupportSet && gSupportPtr) {
-            *gSupportPtr = gSupportSaved;
-            gSupportSet = false;
-            AMDHV_INFO("hv front end: kern.hv_support back to %d", gSupportSaved);
+        if (sysctlTaken() && gSupportPtr) {
+            const int saved = gSupportSaved;
+            *gSupportPtr = saved;
+            gSupportPtr = nullptr;
+            gSupportSaved = 0;
+            __atomic_store_n(&gSupportSet, false, __ATOMIC_RELEASE);
+            AMDHV_INFO("hv front end: kern.hv_support back to %d", saved);
         }
         return true;
     }
     if (!__atomic_load_n(&gRegistered, __ATOMIC_ACQUIRE))
         return false;
-    if (gSupportSet)
+    if (sysctlTaken())
         return true;
     volatile int *p = nullptr;
     if (!locateHvSupport(&p)) {
@@ -2407,12 +2440,34 @@ bool setSysctl(bool on)
     *p = 1;
     if (hv_get_support() != 1 || !oidValue(&viaOid) || viaOid != 1) {      /* the kernel's accessor and the OID must both see it */
         *p = cur;
+        gSupportPtr = nullptr;
+        gSupportSaved = 0;
         AMDHV_WARN("hv front end: after the write hv_get_support() gives %d and the OID %d, put back %d, refusing", hv_get_support(), viaOid, cur);
         return false;
     }
-    gSupportSet = true;
+    __atomic_store_n(&gSupportSet, true, __ATOMIC_RELEASE);
     AMDHV_INFO("hv front end: kern.hv_support was %d, now 1 (read back through hv_get_support and the OID)", cur);
     return true;
+}
+
+/**
+ * @brief Set Sysctl.
+ *
+ * @param on Whether the feature is enabled.
+ *
+ * @return The bool result.
+ */
+bool setSysctl(bool on)
+{
+    IOLock *lock = gLifecycleLock;
+    if (!lock) {
+        AMDHV_WARN("hv front end: lifecycle lock missing, refusing kern.hv_support change");
+        return false;
+    }
+    IOLockLock(lock);
+    const bool ok = setSysctlLocked(on);
+    IOLockUnlock(lock);
+    return ok;
 }
 
 /**
@@ -2476,8 +2531,10 @@ void start(com_amdhv_AMDHV *service)
     gSvc = service;
     if (!gTargetLock)
         gTargetLock = IOLockAlloc();
-    if (!gTargetLock) {
-        AMDHV_ERR("hv front end: cannot allocate the target lock, not starting");
+    if (!gLifecycleLock)
+        gLifecycleLock = IOLockAlloc();
+    if (!gTargetLock || !gLifecycleLock) {
+        AMDHV_ERR("hv front end: cannot allocate the target/lifecycle lock, not starting");
         return;
     }
     uint32_t v = 0;
@@ -2508,6 +2565,9 @@ void start(com_amdhv_AMDHV *service)
  */
 bool stop()
 {
+    IOLock *lifecycle = gLifecycleLock;
+    if (lifecycle)
+        IOLockLock(lifecycle);
     /*
      * A registered provider cannot be safely detached: XNU release operations
      * do not wait for trap/callback dispatch already in flight. In particular,
@@ -2517,15 +2577,19 @@ bool stop()
      * making KEXT unload safe.
      */
     if (registered()) {
+        if (lifecycle)
+            IOLockUnlock(lifecycle);
         AMDHV_WARN("hv front end: stop refused while provider is registered; provider state must remain resident");
         return false;
     }
-    setSysctl(false);
-    const bool ok = setMode(0);
+    setSysctlLocked(false);
+    const bool ok = setModeLocked(0);
     if (ok && gTargetLock) {
         IOLockFree(gTargetLock);
         gTargetLock = nullptr;
     }
+    if (lifecycle)
+        IOLockUnlock(lifecycle);
     return ok;
 }
 

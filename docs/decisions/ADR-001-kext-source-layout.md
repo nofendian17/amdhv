@@ -70,8 +70,9 @@ split itself removed 1,083 lines from the original `Vm.cpp`.
 - `Frontend.cpp` remains above the usual ~1,000-line inspection threshold. The
   section banners and this ADR are the accepted mitigation.
 
-> The counts above (393 symbols, 18 host tests) are from the 2026-11-23 change. The current tree
-> imports 404 symbols and runs 23 host tests; the decision itself is unchanged.
+> The counts above (393 symbols, 18 host tests) are from the 2026-11-23 change. The 2026-12-11
+> update recorded 404 imported symbols; the tree now runs 25 host tests (2026-12-25). The decision
+> itself is unchanged.
 
 ## Update 2026-12-08: extract the front-end data model
 The rejected "export internals through a header" option was later taken *partially*: the shared-page
@@ -87,8 +88,8 @@ What was *not* carried out is the part the rejection was really about: the mutab
 (`gRegistered`, `gLiveVms`, `gSvc`, the trap tables, the callbacks) stays file-local, so no state has
 external linkage and `Frontend.cpp` is still one translation unit. The modified state model is
 `constexpr` constants and POD-like structs, which carry no init-order or linkage hazard. Imported
-symbols stayed at 404 for this change (403 in the current tree after the unrelated memory-cap
-removal) and all 23 host tests pass. `Frontend.cpp` stays whole; this ADR still governs.
+symbols stayed at 404 for this change (403 in the then-current tree after the unrelated memory-cap
+removal) and all 23 host tests passed. `Frontend.cpp` stays whole; this ADR still governs.
 
 ## Related
 
