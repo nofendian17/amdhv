@@ -9,7 +9,7 @@ XNU source revision reviewed: `xnu-12377.121.6`
 
 **Provider unregister and takeover are not proven safe while the XNU provider interface has no quiescence barrier. Treat native provider takeover as resident-only for now. Do not claim safe runtime unregister, reload, or KEXT unload.**
 
-AMDHW's VM/vCPU object pinning protects many object-lifetime paths after a handler has entered AMDHV. It does not protect provider code from a trap/callback already dispatched by XNU but not yet entered AMDHV.
+AMDHV's VM/vCPU object pinning protects many object-lifetime paths after a handler has entered AMDHV. It does not protect provider code from a trap/callback already dispatched by XNU but not yet entered AMDHV.
 
 ## Findings
 

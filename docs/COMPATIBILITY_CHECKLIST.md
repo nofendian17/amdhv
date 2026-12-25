@@ -30,7 +30,7 @@ for the commands that reproduce each claim. The shorter, client-facing view is
 | xnu provider ABI | **Source-matched; private/unstable** | The declarations and callback layout match the two reviewed XNU tags. This is not a supported or stable third-party KEXT ABI; no runtime whitelist covers all macOS builds. Dispatch/callback release is not a quiescence barrier (see the P0 lifecycle item below). |
 | AMD SVM core on Ryzen | **Yes (subset)** | VMRUN/VMSAVE/VMLOAD, intercepts, NPT 4 KiB, ASID/TLB, clean bits, event injection, TSC and FPU state are real. Full AMD APM Ch.15 is **not** implemented. |
 | Hypervisor.framework API used by real clients | **Yes** | VZ, QEMU HVF, VirtualBox and the Android emulator use the implemented subset. |
-| Whole public Hypervisor.framework surface | **Partial** | 79 functions are probed and answered; not all are real. APIC is opt-in; PIO notifier and the exit-info page are real. Of the six exit-info helpers, `exit_info`, `apic_access_read` and `ioapic_eoi` are live-verified; INIT/SIPI/#GP publication is wired but has no live probe. |
+| Whole public Hypervisor.framework surface | **Partial** | 79 functions are probed and answered; not all are real. APIC is opt-in; PIO notifier and the exit-info page are real. All six exit-info helpers are live-verified, including INIT/SIPI/#GP publication on 2026-12-25. |
 | Whole AMD APM Vol.2 Ch.15 / App.B | **No** | AVIC, SEV, NMI virtualization, SMM, nested virtualization, TSC scaling, large NPT leaves, etc. are absent. |
 
 ### Status meanings
@@ -50,12 +50,12 @@ for the commands that reproduce each claim. The shorter, client-facing view is
 | --- | --- |
 | Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241); re-validated on macOS 26.7.3 (Tahoe, SDK 26.5) |
 | Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`); **0.6.2** on 2026-12-09 (UUID `F164CD93`, Apple-parity batch: lazy fault-in, APIC wire decode, vm_create flags, idle time); **0.7.1 tree** on 2026-12-11 (hardening batch: vCPU lifetime pinning, lazy-registration quota, bounds fixes, SDK/XNU parity re-checks, Kiri + edge-case probers); **0.7.4 compatibility batch** on 2026-12-25 (UUID `C10A2BD6`: CPUID masking, exit-info publication/encoder fix, paging APIC MMIO probe) |
-| Current tree | **v0.7.4** (`CHANGELOG.md`, tag `v0.7.4`; `Info.plist` fallback 0.7.4, stamped from tag at build time) |
-| Audit snapshot 2026-12-25 | Host kernel `xnu-12377.161.15.701.48~2/RELEASE_X86_64` (`25G342`, Darwin 25.6.0); no public XNU tag matches it (GitHub 404). Binary-level evidence: 404/404 imports resolve, `_hv_get_support` disassembly matches the decoder; host tests 24/24. After reboot: kext `com.amdhv.AMDHV` 0.7.4 loaded (`282B1208-42E0-3593-A343-666569A58445`), `kern.hv_support=1`, `amdhv-info hv status` registered/mode 1/sysctl replaced, `amdhv-smoke` PASS, failure counters all 0. Provider headers compared with `xnu-11417.140.69` and `xnu-12377.121.6`. |
-| Current tree compatibility batch, 2026-12-25 | **Built, installed in EFI, rebooted and live-validated; uncommitted:** `make test` 25/25; loaded kext 0.7.4 UUID `C10A2BD6` matches the built artifact. Live PASS: `--cpuid-mask`, `--exitinfo`, `--exitinfo-mmio`, `--exitinfo-init`, `--exitinfo-gp`, `--apic-mmio`, `--apic-mmio-paging`, `--matrix` 79/79, `--apic-inject`, `--apic-run`, `--pio-notifier`, `amdhv-smoke`; failure counters 0. Guest CPUID masking confirmed live (leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, unrelated leaves unchanged). |
+| Current branch | Based on **v0.7.4** (`CHANGELOG.md`, tag `v0.7.4`; `Info.plist` fallback 0.7.4, stamped from the latest tag at build time) plus post-tag commits `3713dea` and `5179156` |
+| Earlier audit snapshot, 2026-12-25 (lifecycle build `3713dea`) | Host kernel `xnu-12377.161.15.701.48~2/RELEASE_X86_64` (`25G342`, Darwin 25.6.0); no public XNU tag matches it (GitHub 404). Binary-level evidence: 404/404 imports resolve, `_hv_get_support` disassembly matches the decoder; host tests 24/24. After reboot: kext `com.amdhv.AMDHV` 0.7.4 loaded (`282B1208-42E0-3593-A343-666569A58445`), `kern.hv_support=1`, `amdhv-info hv status` registered/mode 1/sysctl replaced, `amdhv-smoke` PASS, failure counters all 0. Provider headers compared with `xnu-11417.140.69` and `xnu-12377.121.6`. |
+| Compatibility batch, 2026-12-25 (commit `5179156`) | **Built, installed in EFI, rebooted and live-validated:** `make test` 25/25; loaded kext 0.7.4 UUID `C10A2BD6` matches the built artifact. Live PASS: `--cpuid-mask`, `--exitinfo`, `--exitinfo-mmio`, `--exitinfo-init`, `--exitinfo-gp`, `--apic-mmio`, `--apic-mmio-paging`, `--matrix` 79/79, `--apic-inject`, `--apic-run`, `--pio-notifier`, `amdhv-smoke`; failure counters 0. Guest CPUID masking confirmed live (leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, unrelated leaves unchanged). |
 | Host tests | `make test` → **25/25** (lifetime fix added `vm_target_policy_test`; API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`; hardening batch added `rip_advance_test`; compatibility batch added `cpuid_policy_test` and expanded `exitinfo_test`) |
-| Kext build | `make kext tools` → current compatibility batch built into `build/AMDHV.kext` (0.7.4, UUID `C10A2BD6`) and loaded after reboot on 2026-12-25; last symbol check on an earlier tree was 404/404 imports resolve |
-| Historical figures | `18 tests` / `18/18` (0.2.0), `20/20` and `21/21` (0.3.x), `22/22` (0.5.x) in the records below belong to earlier builds |
+| Kext build | `make kext tools` → compatibility build in `build/AMDHV.kext` (0.7.4, UUID `C10A2BD6`), loaded after reboot on 2026-12-25; last symbol check on an earlier tree was 404/404 imports resolve |
+| Historical figures | `18 tests` / `18/18` (0.2.0), `20/20`–`22/22` (0.3–0.5), `23/23`–`24/24` (0.6 and pre-compatibility 0.7.4) in the records below belong to earlier builds |
 
 `79 of 79` in `amdhv-probe --matrix` means **all 79 calls were probed and answered**, not that all 79
 are fully implemented. The tables below make that distinction.
@@ -151,13 +151,14 @@ and answered `HV_UNSUPPORTED` (mode 2 answers success for debugging only).
 ### 1.5 APIC family (33) — **opt-in**
 
 Default VM: all APIC calls answer `HV_UNSUPPORTED`. With boot-arg `amdhv_apic=1` (set on the
-validation host), `hv_vm_create(HV_VM_ACCEL_APIC)` is accepted. On the **post-reboot validation build of this tree**,
-`amdhv-probe --apic` reports **27 ok, 5 `HV_ERROR`** out of 32 APIC calls: the low-byte tag fix makes
-`hv_vcpu_apic_get_state`/`put_state` work on macOS 15.8.3, where the state pointer's low byte used
-to make the old 16-bit match see `0x9003`/`0x9004` instead of `0x0003`/`0x0004`. With no APIC
-event all six exit-info helpers answer `HV_ERROR`, as on Apple; with a real IOAPIC MMIO event
-`--exitinfo-mmio` verified `exit_info` + `apic_access_read` + `ioapic_eoi` on the earlier live
-build (see the note below; the current encoder fix and new probe modes await runtime validation).
+validation host), `hv_vm_create(HV_VM_ACCEL_APIC)` is accepted. On the reloaded 2026-12-25
+compatibility build (UUID `C10A2BD6`), `amdhv-probe --apic` reports **27 ok, 5 `HV_ERROR`** out of
+32 APIC calls: the low-byte tag fix makes `hv_vcpu_apic_get_state`/`put_state` work on macOS 15.8.3,
+where the state pointer's low byte used to make the old 16-bit match see `0x9003`/`0x9004` instead
+of `0x0003`/`0x0004`. With no APIC event all six exit-info helpers answer `HV_ERROR`, as on Apple;
+with real APIC events the 2026-12-25 probes verified `--exitinfo-mmio` (read + EOI),
+`--exitinfo-init` (INIT + SIPI), `--exitinfo-gp` (#GP) and `--apic-mmio-paging` (read + EOI through
+paging/DecodeAssists); see the note below.
 
 | API | Status (default → opt-in) | Answered by | What AMDHV does |
 | --- | --- | --- | --- |
@@ -195,7 +196,7 @@ build (see the note below; the current encoder fix and new probe modes await run
 | `hv_vcpu_apic_ctrl` | `HV_UNSUPPORTED` → **Yes (stored)** | Thread trap 13 | ctrls (arg16) stored in `apic_controls`; `HV_APIC_CTRL_IOAPIC_EOI` converts EOI handling into a run exit. `NO_TIMER` is inherent (no timer runs); `EOI_ICR_TPR`/`GUEST_IDLE` MSR paths are not modelled. |
 | `hv_vcpu_apic_trigger_lvt` | `HV_UNSUPPORTED` → **Yes** | Thread trap 13 | flavor arg16 must be TIMER (1), else `HV_BAD_ARGUMENT`; raises the LVT timer vector into IRR when unmasked/fixed. |
 
-Note: the five exit helpers are **not** traps — the framework decodes a payload the provider writes
+Note: the six exit-info helpers are **not** traps — the framework decodes a payload the provider writes
 into the vCPU's read-only page. The wire layout was recovered from the framework's own helpers
 (code at `+0x20`; `+0x48` is an event-dependent union: qword target bitmap for INIT/SIPI, dword read
 value for `APIC_ACCESS_READ`, byte vector for EOI/`INJECT_EXCP`; `+0x49` is `valid` only for
@@ -305,11 +306,11 @@ reachable through the calls VZ/QEMU/VirtualBox/Android make on this host.
 | Client | Needs | Status | Evidence |
 | --- | --- | --- | --- |
 | Docker Desktop (VZ) | vm_create, map, vCPU, `run_until`, VMCS reads, interrupt | **Yes** | engine starts; containers serve traffic. |
-| Kiri (VZ) | same | **Yes** | Linux/amd64 containers run. |
+| Kiri (VZ) | same | **Yes** | Linux/amd64 containers run; revalidated on 0.7.4, 2026-12-25 with Kiri 0.3.4 (`KIRI_GUEST_OK`, guest 6.18.58, no PKU/OSPKE flags). |
 | colima `--vm-type vz` | same | **Yes** | 4 vCPU / 8 GiB VM starts; `docker run hello-world` succeeds. |
 | VirtualBox 7.2.22 | VMX controls, NPT, event injection, TPR shadow | **Yes** | Windows 10 boots to desktop; Lubuntu live reaches installer. |
 | Android emulator 37.3.10 | VMX controls, NPT, FPU/XSAVE | **Yes** | Android 17 AVD boots; ADB/input/network work. |
-| QEMU 11.1.3 `-accel hvf` (Linux guest) | VMX controls, NPT | **Yes** | Lubuntu boots with `tsc=reliable`. |
+| QEMU `-accel hvf` (Linux guest) | VMX controls, NPT | **Yes** | Lubuntu boots with `tsc=reliable` on 11.1.3; revalidated on 0.7.4, 2026-12-25 with QEMU 11.1.4 + CirrOS 0.6.1 (2 vCPU, reached `cirros login:`). |
 | QEMU 11.1.3 `-accel hvf` (Windows guest) | OVMF timing, Win11 installer gates | **Verified** | Windows 10/11 reach Setup; press CD boot key; Win11 needs `LabConfig` (HVF refuses SMM). |
 
 Single-host observations, not a support promise. See `docs/CLIENTS.md`.
@@ -359,11 +360,12 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 The 0.3.3 rows were recorded after the 2026-11-26 reboots (UUID `642B927D`); older recorded builds
 stamped 0.3.2 predate the `v0.3.3` tag. Rows marked "Loaded 0.3.3, path untested" contain fixes
 that were present in that kext but whose specific code path had not been exercised on hardware. The
-current tree is **v0.7.4**; the latest hardware re-validation was the compatibility batch on
-2026-12-25 (loaded kext UUID `C10A2BD6`, `make test` 25/25, live CPUID/exit-info/paging probes
-passed; see [§5](#5-verification-commands-and-recorded-evidence)). That run re-ran the standard
-suite plus the new probes, not each individual 0.3.3 path below, so read those labels as the build
-the evidence belongs to rather than as the current version.
+current branch is based on **v0.7.4** plus post-tag commits; the latest hardware re-validation was
+the compatibility batch on 2026-12-25 (loaded kext UUID `C10A2BD6`, `make test` 25/25, live
+CPUID/exit-info/paging probes and Kiri/QEMU client retests passed; see
+[§5](#5-verification-commands-and-recorded-evidence)). That run re-ran the standard suite plus the
+new probes, not each individual 0.3.3 path below, so read those labels as the build the evidence
+belongs to rather than as the current version.
 
 Acceptance for any change: host test + `amdhv-probe` (if API surface changes) + one client run +
 `amdhv-info stats` with `vmInvalidExits = 0` and `assertFailures = 0`.
@@ -395,7 +397,7 @@ A kext change needs a reboot; the running kext cannot be replaced in place.
 | Recorded run | Result | Note |
 | --- | --- | --- |
 | Post-reboot 2026-11-22 | `amdhv-smoke` PASS, `amdhv-probe` matches matrix | no `waitForSystemMapper` warning; counters clean. |
-| Current tree 2026-11-25 (loaded kext 0.3.1) | `make test` 20/20, `make kext tools` OK (393 symbols), `amdhv-info selftest` 12/12, `amdhv-smoke` PASS, `amdhv-probe --matrix` 79/79, all failure counters 0 | `amdhv_apic=1` is set; `--apic` 25 ok / 2 unsupported / 5 error. The 0.3.2 kext with the APIC tag fix is built but not loaded yet. |
+| Snapshot 2026-11-25 (loaded kext 0.3.1) | `make test` 20/20, `make kext tools` OK (393 symbols), `amdhv-info selftest` 12/12, `amdhv-smoke` PASS, `amdhv-probe --matrix` 79/79, all failure counters 0 | `amdhv_apic=1` is set; `--apic` 25 ok / 2 unsupported / 5 error. The 0.3.2 kext with the APIC tag fix is built but not loaded yet. |
 | Reboot 2026-11-26 (validation build of this tree, stamped 0.3.2) | `sysctl kern.hv_support=1`, SVM active on 12/12 CPUs, `amdhv-smoke` PASS, `amdhv-probe --matrix` 79/79, `--apic` 27 ok / 5 `HV_ERROR`, targeted sync check PASS, extra API checks PASS, `amdhv-info selftest` 12/12, `vmInvalidExits=0`, `assertFailures=0` | Boot args unchanged. `amdhv-probe` reports `set_tsc_relative` wired; a separate probe syncing TSC with a vCPU already created saw its VMCB offset go from 0 to the sync value. Extra checks confirmed space destroy while bound is refused, a second `hv_vm_destroy` is refused, managed/native MSR and TPR/CR2 round-trips work; unknown MSRs are rejected by the framework with `HV_BAD_ARGUMENT`. |
 | Reboot 2026-11-26 (direct injection build, UUID `DDE9FE2A`) | `make test` 20/20, `make kext tools` clean (393 symbols), `--apic-inject` both handlers reached, `--apic-run` handler reached, `--matrix` 79/79, `--apic` 31 ok / 5 `HV_ERROR`, `amdhv-smoke` PASS, `enableFailures=0`, `assertFailures=0`, `vmInvalidExits=0`, `vmFpuMismatches=0` | The previous kext (UUID `E359D76F`) failed `--apic-inject` with `MISSED` on both legs, which is the reproduction of the reversed opcode bug. Boot args unchanged; EFI kext installed with `scripts/install-to-efi.sh '/Volumes/EFI 1'`. |
 | Reboot 2026-11-26 (MSI build, UUID `A5468CB4`) | `make test` 20/20, `make kext tools` clean, `--apic-inject` all three handlers reached, `--apic-run` handler reached, `--matrix` 79/79, `--apic` 31 ok / 5 `HV_ERROR`, `amdhv-smoke` PASS, all four failure counters 0 | The previous kext answered `lapic_msi` with `ok` but the guest stayed at the entry HLT (`MISSED`). A two-vCPU probe confirmed physical MSI destination 1 and the redirection hint route to the expected vCPUs. |
@@ -409,9 +411,10 @@ A kext change needs a reboot; the running kext cannot be replaced in place.
 | S3 cycle 2026-12-06 02:13 (kext 0.5.1, suspend-wait fix, UUID `5B9823A3`) | **PASS with live guest** — Normal Sleep, `sleepEvents` 0 -> 1, `wakeEvents` 0 -> 1, `assertFailures` 0, `vmInvalidExits` 0, `amdhv-smoke` PASS | `sleep_abs_time` 0 -> 334199907883 (`--settle 45`). Virtualization.framework guest (pid 1191) kept running across S3: same pid after wake, no new crash reports, `vmRuns` still increasing seconds after wake. An attempt at 02:10 with `--settle 25` aborted during `darkwakelinger` (`DarkWake from Invalid`, counters untouched, `WillSleep` never delivered); 45 s passes reliably. See `docs/SLEEP_S3.md`. |
 | S3 cancel attempts 2026-12-06 02:29-02:32 (kext 0.5.1, suspend-wait fix) | **No cancel-after-WillSleep reachable via demand sleep; guest unharmed in all attempts** | `PreventSystemSleep` assertion on the `sleepEvents` flip and at +33 s arrived too late (real S3 cycles, `sleepEvents`/`wakeEvents` +1 each, 4 total for the boot); at +30 s it vetoed before `WillSleep` (counters untouched). Per XNU, post-`WillSleep` cancel balances via `SystemHasPoweredOn` to root-domain priority clients (`tellChangeUp`), and `WillNotSleep` only fires when nothing was torn down (`cancelSuspend()` no-ops). `vmInvalidExits`/`assertFailures` stayed 0; no new crash reports (latest still 01:52, pre-reboot); boot time unchanged. See `docs/SLEEP_S3.md`. |
 | Post-reboot 2026-12-06 02:58 (v0.6.0, UUID `56DCF586`) | `make test` 23/23, `make kext` clean (404 symbols), `amdhv-info selftest` 12/12, `amdhv-smoke` PASS, `kern.hv_support=1` | First run of the `suspendWait()`-extraction build: one full S3 cycle with a live guest (pid 1174) PASS — Normal Sleep, `sleepEvents`/`wakeEvents` 0 -> 1, same pid after wake, no new crash reports. See `docs/SLEEP_S3.md`. |
-| Post-reboot 2026-12-25 (v0.7.4, UUID `282B1208`) | `make test` 24/24, `make kext tools` clean, symbol check 404/404, `kern.hv_support=1`, `amdhv-info hv status` registered/mode 1/sysctl replaced, `amdhv-smoke` PASS, `enableFailures`/`assertFailures`/`vmInvalidExits`/`vmFpuMismatches` 0 | Runtime validation after reboot on kernel `25G342` (`xnu-12377.161.15.701.48~2`); host tests added `endbr64` decoder coverage and trap-type ABI checks; lifecycle controls serialized by `gLifecycleLock`. |
 | Post-reboot 2026-12-09 (v0.6.2, UUID `F164CD93`) | `make test` 23/23, `make kext` clean (403 symbols), `amdhv-smoke` PASS, `--matrix` 79/79, `--idle` PASS, `--apic-inject` 3/3 handlers, Kiri/VZ container run PASS, `vmInvalidExits`/`assertFailures`/`vmFpuMismatches` 0 | Apple-parity batch: memory caps removed, lazy fault-in registration, `hv_vm_create` flag validation, real idle time, thread-13 wire decode (apic_read/write round-trips), DFR cluster destinations, RDPMC create flag, stored bus frequency. |
-| Post-reboot 2026-12-25 (v0.7.4 compatibility batch, UUID `C10A2BD6`) | `make test` 25/25; `amdhv-smoke` PASS; `--matrix` 79/79; `--exitinfo` all six `HV_ERROR`/code 0; `--exitinfo-mmio` code 7 value `0x10000`, code 4 vec `0x30`; `--exitinfo-init` code 2 bitmap `0x1000`, code 3 bitmap `0x1000`/RIP `0x8000`; `--exitinfo-gp` code 5 vec `0xd` valid 1 err 0 restart 0; `--apic-mmio` EAX `0x55` RIP `0x1008`; `--apic-mmio-paging` code 7 value `0x55` RIP `0x1006`, code 4 vec `0x30` RIP `0x1016`; `--cpuid-mask` PASS (leaf 7.0 `0xffffffe7`, Fn8000_0007 `0xf7ffffff`, Fn8000_000A `0x14e9`); `--apic-inject` 3/3; `--apic-run` RIP `0x1200`; `--pio-notifier` ok; failure counters 0 | Loaded kext UUID matches `build/AMDHV.kext` (0.7.4); `--apic` had the expected five `HV_ERROR` exit helpers. Host-only phase earlier the same day: 25/25 including new `cpuid_policy_test` and expanded `exitinfo_test`. Probe source updated for `--cpuid-mask` and unreal-mode `--apic-mmio`. |
+| Earlier post-reboot 2026-12-25 (v0.7.4 lifecycle build, UUID `282B1208`) | `make test` 24/24, `make kext tools` clean, symbol check 404/404, `kern.hv_support=1`, `amdhv-info hv status` registered/mode 1/sysctl replaced, `amdhv-smoke` PASS, `enableFailures`/`assertFailures`/`vmInvalidExits`/`vmFpuMismatches` 0 | Runtime validation after reboot on kernel `25G342` (`xnu-12377.161.15.701.48~2`); host tests added `endbr64` decoder coverage and trap-type ABI checks; lifecycle controls serialized by `gLifecycleLock`. |
+| Client retest 2026-12-25 (v0.7.4, UUID `C10A2BD6`) | Kiri 0.3.4 (VZ) fresh container PASS; QEMU 11.1.4 `-accel hvf` + CirrOS 0.6.1 PASS to login (2 vCPU); failure counters 0 | Kiri's 12-vCPU VM booted on 0.7.4 (`VM 1`); `vmRuns`/`vmExits` grew, `vmCreates` unchanged during container run, `--cpuid-mask` effect visible as no `pku`/`ospke` in guest flags. VirtualBox/Android/Docker Desktop/colima unavailable; `kiri raw run` excluded (data.img locked by daemon VM). |
+| Compatibility post-reboot 2026-12-25 (v0.7.4, commit `5179156`, UUID `C10A2BD6`) | `make test` 25/25; `amdhv-smoke` PASS; `--matrix` 79/79; `--exitinfo` all six `HV_ERROR`/code 0; `--exitinfo-mmio` code 7 value `0x10000`, code 4 vec `0x30`; `--exitinfo-init` code 2 bitmap `0x1000`, code 3 bitmap `0x1000`/RIP `0x8000`; `--exitinfo-gp` code 5 vec `0xd` valid 1 err 0 restart 0; `--apic-mmio` EAX `0x55` RIP `0x1008`; `--apic-mmio-paging` code 7 value `0x55` RIP `0x1006`, code 4 vec `0x30` RIP `0x1016`; `--cpuid-mask` PASS (leaf 7.0 `0xffffffe7`, Fn8000_0007 `0xf7ffffff`, Fn8000_000A `0x14e9`); `--apic-inject` 3/3; `--apic-run` RIP `0x1200`; `--pio-notifier` ok; failure counters 0 | Loaded kext UUID matches `build/AMDHV.kext` (0.7.4); `--apic` had the expected five `HV_ERROR` answers from the event-specific exit helpers it probes. Host-only phase earlier the same day: 25/25 including new `cpuid_policy_test` and expanded `exitinfo_test`. Probe source updated for `--cpuid-mask` and unreal-mode `--apic-mmio`. |
 
 Open issues and their root-cause notes (thread-trap labels, `waitForSystemMapper`, QEMU boot key,
 host RTC, TSC write hazard, ASID/clean-bit/space ABI checks, S3 procedure) are kept in the git

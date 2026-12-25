@@ -28,7 +28,7 @@ sudo build/amdhv-info  # SVM must be "active on" every CPU
 ```
 
 If `kern.hv_support` is 0, the kext is not loaded or the boot-args are missing — see the
-[README](../README.md#install) Install section first.
+[README](../README.md#quick-start) Install section first.
 
 ## 3. Start colima
 

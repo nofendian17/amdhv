@@ -58,8 +58,8 @@ headers would otherwise overwrite each other's `.gcov` files).
 - `make coverage` writes instrumented binaries and gcov data under `build/cov/`,
   which is gitignored.
 
-> The 18 tests and 99.24% figures are from the original decision. The current tree runs 22 host
-> tests; re-run `make coverage` for current numbers instead of quoting these.
+> The 18 tests and 99.24% figures are from the original decision. The tree now runs 25 host
+> tests (2026-12-25); re-run `make coverage` for current numbers instead of quoting these.
 
 ## Related
 

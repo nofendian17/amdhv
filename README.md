@@ -6,7 +6,7 @@ AMDHV registers with XNU **in place of AppleHV** at boot, then maps Intel-flavou
 
 > **Experimental.** Test on a USB stick with its own OpenCore EFI first. Keep a working EFI **without** this kext. A kernel bug = panic.
 
-**Version:** v0.7.4 ([CHANGELOG](CHANGELOG.md)) · **Docs index:** [docs/README.md](docs/README.md)
+**Latest release:** v0.7.4 ([CHANGELOG](CHANGELOG.md)) · **Docs index:** [docs/README.md](docs/README.md)
 
 ## Quick start
 
@@ -36,13 +36,13 @@ Start the client **after boot** (`kern.hv_support=1`). Per-client guide: [docs/C
 | Client | Guide | Observed (this host) |
 | --- | --- | --- |
 | Docker Desktop 4.100.0 (VZ) | [docs/DOCKER_DESKTOP.md](docs/DOCKER_DESKTOP.md) | Engine works; containers serve traffic |
-| Kiri 0.2.2 (VZ) | [docs/KIRI.md](docs/KIRI.md) | Linux/amd64; Docker API works |
+| Kiri 0.2.2 / 0.3.4 (VZ) | [docs/KIRI.md](docs/KIRI.md) | Linux/amd64; Docker API works; 0.3.4 retested on 0.7.4 |
 | colima 0.10.3 (`--vm-type vz`) | [docs/COLIMA.md](docs/COLIMA.md) | VM starts; `docker run hello-world` OK |
 | VirtualBox 7.2.22 | [docs/VIRTUALBOX.md](docs/VIRTUALBOX.md) | Windows 10 (4 vCPU/8 GiB) boots |
 | Android Studio emulator 37.3.10 | [docs/ANDROID_STUDIO.md](docs/ANDROID_STUDIO.md) | Android 17 boots; ADB/input/network OK |
-| QEMU 11.1.3 (`-accel hvf`) | [docs/QEMU.md](docs/QEMU.md) | Win10/11 reach Setup; Linux boots (`tsc=reliable`) |
+| QEMU 11.1.3 / 11.1.4 (`-accel hvf`) | [docs/QEMU.md](docs/QEMU.md) | Win10/11 reach Setup; Linux boots (`tsc=reliable`); 11.1.4 + CirrOS reached login |
 
-*Single-host observations, not official support.* Live API surface: `build/amdhv-probe` / [docs/CAPABILITIES.md](docs/CAPABILITIES.md).
+*Single-host observations, not official support.* Live API surface: `build/amdhv-probe` / [docs/CAPABILITIES.md](docs/CAPABILITIES.md). Latest retest (2026-12-25, 0.7.4): Kiri 0.3.4 and QEMU 11.1.4 passed; see [docs/CLIENTS.md](docs/CLIENTS.md).
 
 **Notes**
 - **Windows on QEMU:** press key at OVMF CD prompt or it falls to PXE/empty disk. Windows 11 needs `LabConfig` bypass (HVF does not support SMM). See [docs/QEMU.md](docs/QEMU.md).
@@ -85,7 +85,7 @@ If a RyzenHV kext is installed, remove it first (conflicts over SVM/provider reg
 - `hv_vm_map` is lazy (wired on first guest fault), 4 KiB NPT leaves only.
 - `hv_vm_create` requires Hypervisor entitlement (`HV_DENIED` without it).
 - Sleep/wake with a running VM: validated on test host (S3). S4/hibernate untested. See [docs/SLEEP_S3.md](docs/SLEEP_S3.md).
-- Verified: Zen 2 (Ryzen 5 3600, Sequoia) + macOS 26.7.3/Tahoe (0.6.0/v0.7.0 smoke checks). Re-test with `amdhv-smoke` / `amdhv-probe`. See [docs/CPU_SUPPORT.md](docs/CPU_SUPPORT.md).
+- Verified: Zen 2 (Ryzen 5 3600, Sequoia) + macOS 26.7.3/Tahoe with the 0.7.4 compatibility batch (2026-12-25: smoke/probes and Kiri/QEMU retests). Re-test with `amdhv-smoke` / `amdhv-probe`. See [docs/CPU_SUPPORT.md](docs/CPU_SUPPORT.md).
 
 ## Source layout
 

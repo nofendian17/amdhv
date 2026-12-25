@@ -16,7 +16,7 @@ one task.
 **How to read this page.** "Yes" means a real code path with a host test and/or live probe;
 "Framework" means Hypervisor.framework answers it in userspace; "No-op" returns success without a
 VM effect; "No" is an unsupported stub. The full status vocabulary is in the
-[docs index](README.md#status-vocabulary). For the long-form evidence and open-work register, see
+[docs index](README.md#status-words). For the long-form evidence and open-work register, see
 [COMPATIBILITY_CHECKLIST.md](COMPATIBILITY_CHECKLIST.md).
 
 ## Contents
@@ -31,12 +31,12 @@ VM effect; "No" is an unsupported stub. The full status vocabulary is in the
 - [A framework quirk worth knowing](#a-framework-quirk-worth-knowing)
 
 Version caveat: the probe records below were measured on the 2026-11-23 validation build (AMDHV
-0.2.0). The current tree is **v0.7.4** (`CHANGELOG.md`, tag `v0.7.4`; `kext/Makefile` stamps that
-tag into the built `Info.plist`); the latest hardware re-validation is the compatibility batch
-(0.7.4, UUID `C10A2BD6-85CE-3BE4-9AE7-C8B290953FB0`) on 2026-12-25 on macOS 26.7.3 (SDK 26.5):
-`make test` 25/25, `amdhv-smoke` PASS, `--matrix` 79/79, and the live CPUID-mask, exit-info and
-APIC-MMIO paging probes all passed. The older counts in the records below are from earlier
-validation builds.
+0.2.0). The latest tagged release is **v0.7.4** (`CHANGELOG.md`; `kext/Makefile` stamps the latest
+`v*` tag into the built `Info.plist`). The current branch carries post-tag lifecycle, CPUID-masking
+and exit-info fixes; its latest hardware re-validation is the compatibility batch (0.7.4, UUID
+`C10A2BD6-85CE-3BE4-9AE7-C8B290953FB0`) on 2026-12-25 on macOS 26.7.3 (SDK 26.5): `make test`
+25/25, `amdhv-smoke` PASS, `--matrix` 79/79, and the live CPUID-mask, exit-info and APIC-MMIO
+paging probes all passed. Older counts in the records below are from earlier validation builds.
 
 ## What VZ actually calls
 
@@ -358,6 +358,10 @@ the 0.1.x kext loaded:
 | Lubuntu 24.04, 4 vCPU, QEMU `tsc=reliable` | QEMU 11.1.3 `-accel hvf` | boots to login prompt |
 | Windows 10 and 11 | QEMU 11.1.3 `-accel hvf` | OVMF, `BOOTX64.EFI` and `cdboot.efi` load and Windows Setup starts; a missed CD boot-key press falls through to PXE, and Win11 needs the `LabConfig` requirements bypass |
 
+On the 2026-12-25 0.7.4 retest, Kiri 0.3.4 (VZ) and QEMU 11.1.4 `-accel hvf` (CirrOS 0.6.1)
+passed; see [CLIENTS.md](CLIENTS.md) and
+[SHIPPING.md §7](SHIPPING.md#7-client-retest-history).
+
 The VirtualBox and Android results are not guesses from a window being open: `com.amdhv.AMDHV`'s
 `vmExits` counter stops increasing while the VirtualBox VM is paused or the emulator process is
 suspended, and resumes when each is allowed to run. No other VBox kernel extension is loaded, and
@@ -393,7 +397,8 @@ frequency) and task 11's `(data << 32) | addr` MSI argument. Task traps 10/11 ar
 register model, and thread trap 13's sub-ops are decoded from the live-captured bit-stream encoding
 (read/write are real register accesses, ctrl/trigger_lvt act on the model, LSC stays an accepted
 no-op). On the installed kext, `--apic` shows **27 `ok`** answers out of 32 calls; the five
-`hv_vcpu_exit_*` helpers answer `HV_ERROR` without an exit-info event. The front end now publishes
+event-specific `hv_vcpu_exit_*` helpers it probes answer `HV_ERROR` without an exit-info event.
+The front end now publishes
 `HV_VM_EXITINFO_*` in the ro page, and on the 2026-12-25 reloaded kext the exit-info probes
 live-validated `exit_info` empty defaults, `init_ap`, `startup_ap`, `ioapic_eoi`, `apic_access_read`
 and `inject_excp`; `--apic-mmio-paging` also live-validated the paging/DecodeAssists MMIO path.

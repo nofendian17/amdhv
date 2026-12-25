@@ -31,6 +31,13 @@ Observed results for the tested versions:
 | Android Studio emulator 37.3.10 | HVF | Android 17 AVD boots; ADB, input and network work |
 | QEMU 11.1.3 (`-accel hvf`) | HVF | Windows 10/11 reach Setup; Linux boots with `tsc=reliable` |
 
+**Latest retest — 2026-12-25, AMDHV 0.7.4 (UUID `C10A2BD6`):** **Kiri 0.3.4** (VZ) and **QEMU
+11.1.4 `-accel hvf`** passed. Kiri's fresh `alpine:latest` container printed `KIRI_GUEST_OK` (guest
+Linux 6.18.58, CPU flags without `pku`/`ospke`); QEMU's CirrOS 0.6.1 guest (2 vCPU) reached
+`cirros login:`. Failure counters remained 0. VirtualBox, Android, Docker Desktop and colima were
+unavailable on this host; see
+[SHIPPING.md §7](SHIPPING.md#7-client-retest-history) for the full matrix and exclusions.
+
 For the low-level API surface, see [CAPABILITIES.md](CAPABILITIES.md), or run `build/amdhv-probe`
 on a live machine.
 
@@ -46,7 +53,7 @@ sudo build/amdhv-info selftest           # optional: verify SVM on every CPU
 ```
 
 Start the VM client **after** boot. If `kern.hv_support` is 0, fix the kext/boot-args first — see
-the [README Install section](../README.md#install).
+the [README Quick start section](../README.md#quick-start).
 
 ## How to confirm a client really uses AMDHV
 

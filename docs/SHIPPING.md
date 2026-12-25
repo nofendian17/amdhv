@@ -13,7 +13,7 @@ action by itself** — each stage needs a human decision.
 - [4. Monitoring and observability](#4-monitoring-and-observability)
 - [5. Rollback plan](#5-rollback-plan)
 - [6. Pre-launch sign-off](#6-pre-launch-sign-off)
-- [7. Client retest history](#7-client-retest-history-2026-11-23-kext-fcf902db-030)
+- [7. Client retest history](#7-client-retest-history)
 
 ## 1. Current state (evidence, not intent)
 
@@ -22,7 +22,7 @@ action by itself** — each stage needs a human decision.
 | Host tests | `make test`: 25/25 (includes `cpuid_policy_test` and expanded `exitinfo_test`) | Green |
 | Kext build | Compatibility batch built into `build/AMDHV.kext` (0.7.4, UUID `C10A2BD6`) and loaded after the 2026-12-25 reboot; last symbol check on an earlier tree: 404/404 imports resolve | Green |
 | Public API probe | `amdhv-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
-| APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, 5 expected `HV_ERROR` exit helpers; `--apic-inject` reaches all three handlers; `--apic-run` reaches RIP `0x1200` | Green (verified 2026-12-25) |
+| APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, plus 5 expected `HV_ERROR` answers from the event-specific exit helpers it probes; `--apic-inject` reaches all three handlers; `--apic-run` reaches RIP `0x1200` | Green (verified 2026-12-25) |
 | PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (verified 2026-12-25) |
 | Exit info | Live 2026-12-25: `--exitinfo` all six `HV_ERROR` with no event; `--exitinfo-mmio` code 7 + value `0x10000`, code 4 + `vec=0x30`; `--exitinfo-init` code 2 bitmap `0x1000`, code 3 bitmap `0x1000`/RIP `0x8000`; `--exitinfo-gp` code 5/vector `0xd`/valid 1/err 0/restart 0; `--apic-mmio-paging` code 7 `0x55`/RIP `0x1006` then code 4 `0x30`/RIP `0x1016` | Green |
 | Guest CPUID filtering | Live 2026-12-25 `--cpuid-mask`: leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, unrelated leaves unchanged; `cpuid_policy_test` host coverage | Green |
@@ -30,8 +30,8 @@ action by itself** — each stage needs a human decision.
 | Smoke | `amdhv-smoke`: `PASS` | Green (verified 2026-12-25) |
 | Host sanity | `amdhv-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green |
 | Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 after the 2026-12-25 probe runs | Green |
-| Repository state | `v0.6.0` tag at `c6a4b73` (2026-12-06); GitHub release `AMDHV v0.6.0` published with three assets | **Published** |
-| Client re-test | Recorded 2026-11-23 on the 0.3.0 kext (§7); the 2026-11-28 0.5.0 run covered tests, probe and selftest, not clients; the 2026-12-06 0.6.0 run added a live VZ guest across S3 | **Partial** |
+| Repository state | Latest tag `v0.7.4` at `a44a25c` (2026-12-24); GitHub release `AMDHV v0.7.4` published with three assets. Current branch adds post-tag lifecycle, CPUID and exit-info commits (`3713dea`, `5179156`); not yet tagged. | **Published; post-tag work pending** |
+| Client re-test | 2026-11-23 0.3.0 (§7); 2026-11-28 0.5.0 covered tests/probe/selftest; 2026-12-06 0.6.0 added a live VZ guest across S3; **2026-12-25 0.7.4 retest: Kiri 0.3.4 (VZ) and QEMU 11.1.4 `-accel hvf` (CirrOS) PASS** (§7) | **Partial** — VirtualBox, Android, Docker Desktop and colima unavailable; `kiri raw run` excluded (local disk lock) |
 
 The `v*` tag is the source of truth for the version. `kext/Makefile` writes it into the built
 `Info.plist`; the value committed in `kext/Info.plist` is only a fallback for source archives
@@ -57,8 +57,7 @@ both states in CI terms: the full probe runs with the default VM, `--apic*` runs
 
 ## 3. Staged rollout
 
-The steps are version-agnostic. Let `<tag>` be the release tag you are shipping; the current tree is
-`v0.6.2`.
+The steps are version-agnostic. Let `<tag>` be the release tag you are shipping (latest: `v0.7.4`).
 
 1. **Merge and tag.** Merge the release PR into `main`, confirm `git describe --tags --abbrev=0`
    shows the intended `v*` tag, and check that `CHANGELOG.md` has a matching section. The kext
@@ -110,7 +109,20 @@ No data migration is involved — guest disks belong to the clients, not AMDHV.
 - [ ] Previous release kext and config backup verified present
 - [ ] Documentation updated: README boot-args table, CAPABILITIES, COMPATIBILITY_CHECKLIST, APIC_PENDING
 
-## 7. Client retest history (2026-11-23, kext `FCF902DB`, 0.3.0)
+## 7. Client retest history
+
+### 2026-12-25 — AMDHV 0.7.4 compatibility build (UUID `C10A2BD6`)
+
+| Client | Result | Evidence |
+| --- | --- | --- |
+| Kiri 0.3.4 (VZ) | **Pass** | Kiri's 12-vCPU VZ VM booted after the 2026-12-25 reboot on 0.7.4 (`VM 1`, all 12 vCPUs created at 25.5 s). Fresh `kiri run --rm alpine:latest` printed `KIRI_GUEST_OK`, `Linux 6.18.58 x86_64`; guest CPU flags contained neither `pku` nor `ospke`. `vmCreates` stayed unchanged, `vmRuns`/`vmExits` grew, failure counters 0. |
+| QEMU 11.1.4 `-accel hvf` | **Pass** | CirrOS 0.6.1 (2 vCPU, 512 MiB, virtio disk, snapshot) booted Linux 5.15.0-48 to `cirros login:` on ttyS0; no kernel panic. `vmCreates` 31 -> 33, failure counters 0. The Alpine 3.22 virt ISO reached the kernel banner but its serial console did not reach a login prompt before timeout, so CirrOS is the recorded guest. |
+| `kiri raw run` | **Excluded** | Still fails before VM creation with `data disk .../Kiri/vm/data.img is still locked by a stopping VM` while the Kiri daemon VM is running (`vmCreates` unchanged); local Kiri disk lock, not an AMDHV result. |
+| VirtualBox | **Blocked** | `/usr/local/bin/VBoxManage` wrapper exists but `/Applications/VirtualBox.app` is gone. |
+| Android emulator | **Blocked** | No emulator binary/AVD installed. |
+| Docker Desktop / colima | **Blocked** | Not installed on this host. |
+
+### 2026-11-23 — AMDHV 0.3.0 (UUID `FCF902DB`)
 
 | Client | Result | Evidence |
 | --- | --- | --- |
@@ -120,8 +132,8 @@ No data migration is involved — guest disks belong to the clients, not AMDHV.
 | QEMU `-accel hvf` | **Blocked** | No `qemu-system-x86_64` anywhere on this host. |
 | Android emulator | **Blocked** | No emulator binary/AVD installed. |
 
-`kern.hv_support=1`; failure counters remain 0; no new AMDHV panic since this boot (the only
-recent panic file is the older SMAP one from 17:16, already fixed and documented).
+For the 2026-11-23 run: `kern.hv_support=1`; failure counters remained 0; the only recent panic
+file was the older SMAP one from 17:16, already fixed and documented.
 
 ## Related
 
