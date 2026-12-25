@@ -37,12 +37,15 @@ The InstLatx64 `AuthenticAMD` table contains CPUID dumps for Zen-family CPUs (K1
 - **Guest-physical width:** taken from `CPUID 8000_0008:EAX[23:16]` (or physical width when reported as zero), intersected across usable CPUs. Invalid/unknown widths fail closed.
 - **ASIDs:** minimum ASID count is intersected across usable CPUs; a VM cannot be created when no valid common ASID pool is available.
 - **Optional SVM features:** NRIP save, decode assists, flush-by-ASID, VMCB clean, etc. are consumed when present; absence is handled by the existing feature checks/fallbacks.
+- **Guest CPUID feature masking:** the client's CPUID answer is filtered before guest re-entry (`kext/Source/policy/CpuidPolicy.hpp`, host-tested by `tests/cpuid_policy_test.cpp`). CPUID leaf 7 subleaf 0 ECX clears PKU/OSPKE (macOS never enables PKRU in XCR0); Fn8000_0007 EDX clears `TscRateMsr` (no guest TSC scaling); Fn8000_000A EDX is intersected with the SVM features AMDHV implements (`NP`, `NRIPS`, `VMCB_CLEAN`, `FLUSH_BY_ASID`, `DECODE_ASSISTS`, `PAUSE_FILTER`, `PAUSE_THRESH`). `LBRV`, `SVML`, `TSCRATE`, `AVIC`, `vVMSAVE/VMLOAD`, `VGIF` and reserved bits are hidden from the guest. This masking is host-tested by `cpuid_policy_test` and was live-validated on 2026-12-25 with
+`amdhv-probe --cpuid-mask` (leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX
+`0x14e9`; unrelated leaves/subleaves unchanged).
 
 ## Not covered / not modeled
 
 - Non-AMD CPUs.
 - AMD CPUs without SVM, or with SVM disabled by BIOS/firmware.
-- SEV / SEV-ES / SEV-SNP, AVIC, VGIF, LBRV, SVML, TSC scaling (not required for the current Hypervisor.framework/VZ path).
+- SEV / SEV-ES / SEV-SNP, AVIC, VGIF, LBRV, SVML, TSC scaling (not required for the current Hypervisor.framework/VZ path). Unsupported SVM/TSC-rate bits are hidden from the guest CPUID answer even when the host CPU reports them.
 - "Code coverage" does not replace hardware validation. If you test a Zen model not listed as validated, record the exact CPU model, macOS build, `kern.osversion`, and `amdhv-info`/probe output.
 
 ## References

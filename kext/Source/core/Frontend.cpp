@@ -21,6 +21,7 @@
 #include "KernelDecls.hpp"
 #include "Vm.hpp"
 #include "FpuState.hpp"
+#include "CpuidPolicy.hpp"
 #include "VmcsCaps.hpp"
 #include "VmTargetPolicy.hpp"
 #include "TscOffset.hpp"
@@ -1251,10 +1252,14 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     }
 
     /* 1. What the client changed since the last run: registers from the page, VMCS fields from the dirty slots. */
-    /* No PKU/OSPKE for every client: macOS never enables PKRU in XCR0, so the guest cannot get it in its XSAVE state; a Linux guest that sees
-     * PKU sets CR4.PKE anyway and then fails every signal frame (get_xsave_addr_user(PKRU) is NULL) - the host's leaf 7 passes the bits through. */
-    if (v->cpuidPending && v->cpuidLeaf == 7 && v->cpuidSub == 0)
-        *gprWord(v, R_RCX) &= ~((1ull << 3) | (1ull << 4));
+    /* A CPUID exit goes to the client, which writes the answer and resumes: filter the answer before it
+     * reaches the core. Leaf 7 loses PKU/OSPKE because macOS never enables PKRU in XCR0, so a guest that
+     * sees PKU sets CR4.PKE and then fails every signal frame; Fn8000_0007 loses TscRateMsr because the
+     * core has no guest TSC scaling; Fn8000_000A keeps only the SVM features AMDHV implements. */
+    if (v->cpuidPending) {
+        *gprWord(v, R_RCX) = amdhv::cpuid::filterGuestCpuidEcx(v->cpuidLeaf, v->cpuidSub, (uint32_t)*gprWord(v, R_RCX));
+        *gprWord(v, R_RDX) = amdhv::cpuid::filterGuestCpuidEdx(v->cpuidLeaf, (uint32_t)*gprWord(v, R_RDX));
+    }
     v->cpuidPending = false;
 
     AMDHVRegs regs;

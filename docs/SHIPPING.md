@@ -19,16 +19,17 @@ action by itself** — each stage needs a human decision.
 
 | Gate | Evidence | Status |
 | --- | --- | --- |
-| Host tests | `make test`: 23/23 | Green |
-| Kext build | `make kext`, `check-kext-symbols`: 403/403 symbols resolve | Green |
+| Host tests | `make test`: 25/25 (includes `cpuid_policy_test` and expanded `exitinfo_test`) | Green |
+| Kext build | Compatibility batch built into `build/AMDHV.kext` (0.7.4, UUID `C10A2BD6`) and loaded after the 2026-12-25 reboot; last symbol check on an earlier tree: 404/404 imports resolve | Green |
 | Public API probe | `amdhv-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
-| APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, 5 `HV_ERROR`; `--apic-inject` reaches all three handlers | Green (last recorded 2026-11-26) |
-| PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (last recorded 2026-11-26) |
-| Exit info | `--exitinfo`: all six `HV_ERROR` with no event; `--exitinfo-mmio`: code 7 + `0x10100`, code 4 + `vec=0x30` | Green (INIT/SIPI/#GP pending) |
-| Guest delivery | `--apic-run`: IRQ0 → vector `0x30`, exit at `RIP 0x1200` | Green (last recorded 2026-11-26) |
-| Smoke | `amdhv-smoke`: `PASS` | Green |
+| APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, 5 expected `HV_ERROR` exit helpers; `--apic-inject` reaches all three handlers; `--apic-run` reaches RIP `0x1200` | Green (verified 2026-12-25) |
+| PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (verified 2026-12-25) |
+| Exit info | Live 2026-12-25: `--exitinfo` all six `HV_ERROR` with no event; `--exitinfo-mmio` code 7 + value `0x10000`, code 4 + `vec=0x30`; `--exitinfo-init` code 2 bitmap `0x1000`, code 3 bitmap `0x1000`/RIP `0x8000`; `--exitinfo-gp` code 5/vector `0xd`/valid 1/err 0/restart 0; `--apic-mmio-paging` code 7 `0x55`/RIP `0x1006` then code 4 `0x30`/RIP `0x1016` | Green |
+| Guest CPUID filtering | Live 2026-12-25 `--cpuid-mask`: leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, unrelated leaves unchanged; `cpuid_policy_test` host coverage | Green |
+| Guest delivery | `--apic-run`: IRQ0 → vector `0x30`, exit at `RIP 0x1200` | Green (verified 2026-12-25) |
+| Smoke | `amdhv-smoke`: `PASS` | Green (verified 2026-12-25) |
 | Host sanity | `amdhv-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green |
-| Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 | Green |
+| Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 after the 2026-12-25 probe runs | Green |
 | Repository state | `v0.6.0` tag at `c6a4b73` (2026-12-06); GitHub release `AMDHV v0.6.0` published with three assets | **Published** |
 | Client re-test | Recorded 2026-11-23 on the 0.3.0 kext (§7); the 2026-11-28 0.5.0 run covered tests, probe and selftest, not clients; the 2026-12-06 0.6.0 run added a live VZ guest across S3 | **Partial** |
 
@@ -67,7 +68,9 @@ The steps are version-agnostic. Let `<tag>` be the release tag you are shipping;
    selftest`, the failure counters, and the clients you can run (VZ/Kiri, VirtualBox, Android, QEMU
    Linux). This is the production gate.
 3. **Beta gate (flag on).** On a small set of test hosts add `amdhv_apic=1`, then run `--apic`,
-   `--apic-run` and `--apic-mmio`. Monitor for one boot cycle and one guest session.
+   `--apic-run`, `--apic-mmio`, `--apic-mmio-paging`, `--exitinfo`, `--exitinfo-mmio`,
+   `--exitinfo-init` and `--exitinfo-gp`. Monitor for one boot cycle and one guest session. All
+   listed probes were live-validated on the 2026-12-25 reloaded kext (UUID `C10A2BD6`).
 4. **Publish.** Only if baseline and beta are green. Keep `amdhv_apic` opt-in; "full rollout" means
    users can run `<tag>`, not that every host enables APIC.
 
@@ -80,8 +83,8 @@ counter spiking above zero.
 - `amdhv-info stats`: `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` must be 0.
 - `amdhv-info log` / panic log: no new AMDHV frames after a guest run.
 - `amdhv-info info`: SVM active on all logical CPUs after boot and after wake.
-- Sleep/wake remains a documented untested path: check `sleepEvents` / `wakeEvents` only after a
-  real S3 run; do not claim it from the code fix alone.
+- Sleep/wake: S3 is verified with a live guest (see COMPATIBILITY_CHECKLIST.md); check
+  `sleepEvents` / `wakeEvents` after any S3 run. S4/hibernation remains untested.
 
 ## 5. Rollback plan
 

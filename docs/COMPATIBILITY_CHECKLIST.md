@@ -49,11 +49,12 @@ for the commands that reproduce each claim. The shorter, client-facing view is
 | Item | Value |
 | --- | --- |
 | Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241); re-validated on macOS 26.7.3 (Tahoe, SDK 26.5) |
-| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`); **0.6.2** on 2026-12-09 (UUID `F164CD93`, Apple-parity batch: lazy fault-in, APIC wire decode, vm_create flags, idle time); **0.7.1 tree** on 2026-12-11 (hardening batch: vCPU lifetime pinning, lazy-registration quota, bounds fixes, SDK/XNU parity re-checks, Kiri + edge-case probers) |
+| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`); **0.6.2** on 2026-12-09 (UUID `F164CD93`, Apple-parity batch: lazy fault-in, APIC wire decode, vm_create flags, idle time); **0.7.1 tree** on 2026-12-11 (hardening batch: vCPU lifetime pinning, lazy-registration quota, bounds fixes, SDK/XNU parity re-checks, Kiri + edge-case probers); **0.7.4 compatibility batch** on 2026-12-25 (UUID `C10A2BD6`: CPUID masking, exit-info publication/encoder fix, paging APIC MMIO probe) |
 | Current tree | **v0.7.4** (`CHANGELOG.md`, tag `v0.7.4`; `Info.plist` fallback 0.7.4, stamped from tag at build time) |
 | Audit snapshot 2026-12-25 | Host kernel `xnu-12377.161.15.701.48~2/RELEASE_X86_64` (`25G342`, Darwin 25.6.0); no public XNU tag matches it (GitHub 404). Binary-level evidence: 404/404 imports resolve, `_hv_get_support` disassembly matches the decoder; host tests 24/24. After reboot: kext `com.amdhv.AMDHV` 0.7.4 loaded (`282B1208-42E0-3593-A343-666569A58445`), `kern.hv_support=1`, `amdhv-info hv status` registered/mode 1/sysctl replaced, `amdhv-smoke` PASS, failure counters all 0. Provider headers compared with `xnu-11417.140.69` and `xnu-12377.121.6`. |
-| Host tests | `make test` → **24/24** (lifetime fix added `vm_target_policy_test`; API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`; hardening batch added `rip_advance_test`) |
-| Kext build | `make kext tools` → **404** imported symbols resolve against the running kernel; no ABI change |
+| Current tree compatibility batch, 2026-12-25 | **Built, installed in EFI, rebooted and live-validated; uncommitted:** `make test` 25/25; loaded kext 0.7.4 UUID `C10A2BD6` matches the built artifact. Live PASS: `--cpuid-mask`, `--exitinfo`, `--exitinfo-mmio`, `--exitinfo-init`, `--exitinfo-gp`, `--apic-mmio`, `--apic-mmio-paging`, `--matrix` 79/79, `--apic-inject`, `--apic-run`, `--pio-notifier`, `amdhv-smoke`; failure counters 0. Guest CPUID masking confirmed live (leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, unrelated leaves unchanged). |
+| Host tests | `make test` → **25/25** (lifetime fix added `vm_target_policy_test`; API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`; hardening batch added `rip_advance_test`; compatibility batch added `cpuid_policy_test` and expanded `exitinfo_test`) |
+| Kext build | `make kext tools` → current compatibility batch built into `build/AMDHV.kext` (0.7.4, UUID `C10A2BD6`) and loaded after reboot on 2026-12-25; last symbol check on an earlier tree was 404/404 imports resolve |
 | Historical figures | `18 tests` / `18/18` (0.2.0), `20/20` and `21/21` (0.3.x), `22/22` (0.5.x) in the records below belong to earlier builds |
 
 `79 of 79` in `amdhv-probe --matrix` means **all 79 calls were probed and answered**, not that all 79
@@ -155,7 +156,8 @@ validation host), `hv_vm_create(HV_VM_ACCEL_APIC)` is accepted. On the **post-re
 `hv_vcpu_apic_get_state`/`put_state` work on macOS 15.8.3, where the state pointer's low byte used
 to make the old 16-bit match see `0x9003`/`0x9004` instead of `0x0003`/`0x0004`. With no APIC
 event all six exit-info helpers answer `HV_ERROR`, as on Apple; with a real IOAPIC MMIO event
-`--exitinfo-mmio` verifies `exit_info` + `apic_access_read` + `ioapic_eoi` (see the note below).
+`--exitinfo-mmio` verified `exit_info` + `apic_access_read` + `ioapic_eoi` on the earlier live
+build (see the note below; the current encoder fix and new probe modes await runtime validation).
 
 | API | Status (default → opt-in) | Answered by | What AMDHV does |
 | --- | --- | --- | --- |
@@ -181,12 +183,12 @@ event all six exit-info helpers answer `HV_ERROR`, as on Apple; with a real IOAP
 | `hv_vcpu_apic_write` | `HV_UNSUPPORTED` → **Yes** | Thread trap 13 | Same encoding; the 32-bit value sits at bits 40–71 crossing w0/w1. Writes apply via `writeReg()`; `no_side_effect` reports read-only/unknown offsets. |
 | `hv_vcpu_apic_get_state` | `HV_UNSUPPORTED` → **Yes (0.3.3)** | Thread trap 13 | Real LAPIC state, SDK layout, `copyout` from a kernel buffer; verified after the 2026-11-26 reboot. |
 | `hv_vcpu_apic_put_state` | `HV_UNSUPPORTED` → **Yes (0.3.3)** | Thread trap 13 | Real LAPIC state, `copyin` into a kernel buffer; same tag fix, verified after the reboot. |
-| `hv_vcpu_exit_info` | **Yes (framework page)** | Framework | Reads `HV_VM_EXITINFO_*` from ro page `+0x20`; the front end clears it every run and publishes it when the in-kernel APIC handles a matching event. |
-| `hv_vcpu_exit_init_ap` | **Wired, live event pending** | Framework | ICR INIT write publishes code 2 and the target bitmap at `+0x28`. |
-| `hv_vcpu_exit_startup_ap` | **Wired, live event pending** | Framework | ICR SIPI write publishes code 3, bitmap and RIP at `+0x50`. |
-| `hv_vcpu_exit_ioapic_eoi` | **Yes (verified 2026-11-26)** | Framework | IOAPIC EOI write publishes code 4 and the vector at `+0x48`; `amdhv-probe --exitinfo-mmio` returns `vec=0x30`. |
-| `hv_vcpu_exit_apic_access_read` | **Yes (verified 2026-11-26)** | Framework | In-kernel IOAPIC MMIO read publishes code 7 and the value at `+0x48`; `--exitinfo-mmio` returns `0x10100`. |
-| `hv_vcpu_exit_inject_excp` | **Wired, live event pending** | Framework | Illegal APIC access publishes code 5, #GP vector, `valid` at `+0x49` and error code at `+0x4c`. |
+| `hv_vcpu_exit_info` | **Yes (framework page)** | Framework | Reads `HV_VM_EXITINFO_*` from ro page `+0x20`; the front end clears it every run and publishes it only when the in-kernel APIC handles a matching event. |
+| `hv_vcpu_exit_init_ap` | **Yes (live 2026-12-25)** | Framework | ICR INIT write publishes code 2 and the target bitmap at `+0x48` (qword union, not `+0x28`); `--exitinfo-init` returned bitmap `0x1000`. |
+| `hv_vcpu_exit_startup_ap` | **Yes (live 2026-12-25)** | Framework | ICR SIPI write publishes code 3, target bitmap at `+0x48` and startup RIP at `+0x50`; `--exitinfo-init` returned bitmap `0x1000` and RIP `0x8000`. |
+| `hv_vcpu_exit_ioapic_eoi` | **Yes (live 2026-12-25)** | Framework | LAPIC/IOAPIC EOI write publishes code 4 and the vector at `+0x48`; `--exitinfo-mmio` and `--apic-mmio-paging` both returned `vec=0x30`. |
+| `hv_vcpu_exit_apic_access_read` | **Yes (live 2026-12-25)** | Framework | In-kernel APIC MMIO read publishes code 7 and the 32-bit value at `+0x48`; `--exitinfo-mmio` returned `0x10000` and `--apic-mmio-paging` returned `0x55`. |
+| `hv_vcpu_exit_inject_excp` | **Yes (live 2026-12-25)** | Framework | A write rejected by `writeReg()` publishes code 5, #GP vector 13 at `+0x48`, `valid=1` at `+0x49`, error code 0 at `+0x4c`, restart 0 at `+0x50`; `--exitinfo-gp` confirmed all fields. |
 | `hv_vcpu_apic_lsc_enter_r32` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded and accepted; no deeper effect. |
 | `hv_vcpu_apic_lsc_enter_imm32` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded and accepted; no deeper effect. |
 | `hv_vcpu_apic_lsc_invalidate` | `HV_UNSUPPORTED` → **No-op** | Thread trap 13 | Decoded and accepted; no deeper effect. |
@@ -194,15 +196,24 @@ event all six exit-info helpers answer `HV_ERROR`, as on Apple; with a real IOAP
 | `hv_vcpu_apic_trigger_lvt` | `HV_UNSUPPORTED` → **Yes** | Thread trap 13 | flavor arg16 must be TIMER (1), else `HV_BAD_ARGUMENT`; raises the LVT timer vector into IRR when unmasked/fixed. |
 
 Note: the five exit helpers are **not** traps — the framework decodes a payload the provider writes
-into the vCPU's read-only page. The wire layout was recovered with `amdhv-probe --exitinfo` (code at
-`+0x20`, target bitmap `+0x28`, value/vector `+0x48`, `valid` `+0x49`, error code `+0x4c`, startup
-RIP `+0x50`). `amdhv_exitinfo_encode()` in `AMDHVShared.h` has host tests in `exitinfo_test.cpp`.
-With no APIC event all six helpers still answer `HV_ERROR`, as on Apple. `amdhv-probe --exitinfo-mmio`
+into the vCPU's read-only page. The wire layout was recovered from the framework's own helpers
+(code at `+0x20`; `+0x48` is an event-dependent union: qword target bitmap for INIT/SIPI, dword read
+value for `APIC_ACCESS_READ`, byte vector for EOI/`INJECT_EXCP`; `+0x49` is `valid` only for
+`INJECT_EXCP`; error code `+0x4c`; startup RIP/restart `+0x50`). The older notes that put the bitmap
+at `+0x28` were wrong. `amdhv_exitinfo_encode()` in `AMDHVShared.h` now writes that layout, and
+`tests/exitinfo_test.cpp` covers the empty default, every event builder and the wire offsets
+(including preserving a read value such as `0x10100` whose second byte is nonzero). With no APIC
+event all six helpers still answer `HV_ERROR`, as on Apple; ordinary LAPIC/IOAPIC writes and reads
+publish no event, and a rejected write publishes `INJECT_EXCP`. `amdhv-probe --exitinfo-mmio`
 drives a real guest MOV through the IOAPIC window (CS/DS limit raised to 4 GiB, `66 67 89 05` /
-`66 67 8B 05` encodings) and verifies codes 7 and 4 end-to-end. INIT/SIPI and #GP publication is
-wired but has no live probe yet. Two bugs found on the way: `decodeMmio()` now accepts `0x67` (32-bit
-address prefix) with an 8-byte fetch buffer, and `VmShared::guestBytes()` adds the intra-page offset
-that `Npt::lookup()` strips.
+`66 67 8B 05` encodings); on the reloaded 2026-12-25 kext (UUID `C10A2BD6`) it returned code 7
+value `0x10000` (the default masked IOAPIC RTE) and code 4 value `0x30`. The same boot passed
+`--exitinfo` (all six `HV_ERROR`, code 0), `--exitinfo-init` (code 2 bitmap `0x1000`; code 3
+bitmap `0x1000`, RIP `0x8000`), `--exitinfo-gp` (code 5, vector `0xd`, `valid=1`, error 0,
+restart 0) and `--apic-mmio-paging` (code 7 value `0x55` at RIP `0x1006`; code 4 vector `0x30` at
+RIP `0x1016`). Two older bugs fixed on the way:
+`decodeMmio()` now accepts `0x67` (32-bit address prefix) with an 8-byte fetch buffer, and
+`VmShared::guestBytes()` adds the intra-page offset that `Npt::lookup()` strips.
 
 ### 1.6 PIO notifier (2)
 
@@ -259,7 +270,8 @@ that `Npt::lookup()` strips.
 | NPF exit info | **Yes** | `EXITINFO2` always holds the faulting GPA. APM §15.25.7 defines `EXITINFO1[32]` as a fault on the final translation and `[33]` as a guest page-table walk; `VmxMap.hpp` uses those for VMX qualification bits 7/8 while always reporting the GPA. Instruction length comes from VMCB `0xD0` (APM §15.8.4) because `nRIP` is zero for NPF (§15.7.1). APM Table 15-3 confirms MOV DRx has no bit-63 validity flag — reading GPR from bits 3:0 without checking it is correct. |
 | Guest state save/restore | **Yes** | `VMSAVE host → VMLOAD guest → VMRUN → VMSAVE guest → VMLOAD host`. |
 | Guest EFER, PAT, DR6/DR7, DR0–DR3, `TSC_AUX` | **Yes** | DR0–DR3 manually saved/restored around VMRUN (`VmRun.cpp`); `TSC_AUX` swapped because VMRUN does not. |
-| x87/SSE/AVX + XCR0 | **Yes** | XSAVE areas swapped by hand; PKU bits masked on CPUID leaf 7 because macOS never enables PKRU. |
+| x87/SSE/AVX + XCR0 | **Yes** | XSAVE areas swapped by hand; PKU/OSPKE masked on CPUID leaf 7 subleaf 0 because macOS never enables PKRU. |
+| Guest CPUID feature exposure | **Yes (host-tested + live 2026-12-25)** | `CpuidPolicy.hpp` filters the client's CPUID answer on re-entry: leaf 7.0 ECX clears PKU (`bit 3`)/OSPKE (`bit 4`); Fn8000_0007 EDX clears `TscRateMsr` (`bit 27`); Fn8000_000A EDX intersects with AMDHV's SVM whitelist (`NP`, `NRIPS`, `VMCB_CLEAN`, `FLUSH_BY_ASID`, `DECODE_ASSISTS`, `PAUSE_FILTER`, `PAUSE_THRESH`) and hides `LBRV`, `SVML`, `TSCRATE`, `AVIC`, `vVMSAVE/VMLOAD`, `VGIF` and reserved bits. Other leaves/subleaves pass through unchanged. `cpuid_policy_test` covers the masks; live `--cpuid-mask` confirmed leaf 7.0 ECX `0xffffffe7`, leaf 7.1 unchanged, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, and Fn8000_0008 unchanged. |
 | Guest TSC offset / `WRMSR 10h` | **Yes** | `VMCB.tscOffset`; `WRMSR 10h` emulated so the guest cannot write the host TSC. `hv_vm_sync_tsc` is applied immediately before VMRUN through a seqlock, and host TSC loss across sleep is folded into the offset so guest TSC stays monotonic. |
 | `SPEC_CTRL` / `PRED_CMD` | **Yes** | `SPEC_CTRL` (0x48) uses VMCB save `0x2E0` when the host swaps it in hardware, otherwise a manual swap around VMRUN; `PRED_CMD` (0x49) runs IBPB on the host and predictors are flushed on a VM switch. |
 | NRIPS / `VMEXIT_INVALID` diagnostics | **Yes** | NRIPS required at creation; `dumpVmcb()` prints the rejected state. |
@@ -275,16 +287,16 @@ reachable through the calls VZ/QEMU/VirtualBox/Android make on this host.
 | 15.15/15.16 | TLB flush 0x07 (non-global) | **No** | Only `0x01`/`0x03` emitted; per-vCPU ASID makes it unnecessary. |
 | 15.21 | NMI virtualization | **No** | No `V_NMI` control; physical NMI exits go to the client. |
 | 15.22/15.32 | SMM, SMM key | **No** | SMI is intercepted; no in-kernel SMM state machine and no HVF API for one. |
-| 15.23/15.38 | LBR virtualization, IBS | **No** | LBRV bit reported but unused; IBS not probed. |
+| 15.23/15.38 | LBR virtualization, IBS | **No** | Host LBRV bit is hidden from the guest by the Fn8000_000A whitelist; no LBR virtualization code; IBS not probed. |
 | 15.24 | DEV / device exclusion | **n/a** | HVF has no IOMMU surface; devices live in the client. |
 | 15.25 | GMET, shadow stacks, INVLPGB, vector-5 intercepts | **No** | No CPUID probe or VMCB control write. |
 | 15.27/15.28/15.31 | SKINIT, #SX, SVM key | **No** | Intercept reported to client; no secure loader. |
-| 15.29 | AVIC / x2AVIC | **No** | Feature bit reported but unused. The in-kernel APIC path is opt-in, but AVIC itself is not enabled. |
-| 15.30 | `TscRateMsr` / TSC scaling | **No** | Guest TSC uses offset only. The CPUID bit is still passed through, so a guest that writes `0xC0000104` gets an emulated no-op instead of scaled TSC. |
+| 15.29 | AVIC / x2AVIC | **No** | Host AVIC bit is hidden from the guest by the Fn8000_000A whitelist. The in-kernel APIC path is opt-in, but AVIC itself is not enabled. |
+| 15.30 | `TscRateMsr` / TSC scaling | **No** | Guest TSC uses offset only. `TscRateMsr` (`Fn8000_0007:EDX[27]`) is now cleared on the guest CPUID answer so guests do not program the ratio MSR; the core still has no TSC scaling. |
 | 15.33 | Nested virtualization (VGIF, vVMSAVE/VMLOAD) | **No** | Host keeps CLGI/STGI; no nested VMRUN path. |
 | 15.34–15.36 | SEV / SEV-ES / SEV-SNP | **No** | No CPUID `8000_001F`, key management, GHCB or RMP handling; Apple exposes no API. |
 | NPT | 2 MiB / 1 GiB leaves, execute-only, A/D bits | **No** | `encodeLeaf()` never sets PS; not advertised in capability words. |
-| 2.2 | `TSCRATE`, `LBRV`, `SVML`, `VGIF`, `vVMSAVE/VMLOAD` | **No** | Probed in `AMDHVInfo.svmFeatures`, no enabling code path. |
+| 2.2 | `TSCRATE`, `LBRV`, `SVML`, `VGIF`, `vVMSAVE/VMLOAD` | **No** | Still probed in `AMDHVInfo.svmFeatures` for diagnostics, but removed from the guest's Fn8000_000A EDX answer by the SVM whitelist; no enabling code path. |
 
 ---
 
@@ -325,7 +337,7 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | P1 | `rescan` during suspend | **Loaded 0.3.3, path untested** | Host-save pages are allocated for CPUs that come online while suspended; only the enable rendezvous is gated on `!gSuspended`. |
 | P1 | `enableAll` after partial enable | **Loaded 0.3.3, path untested** | A partial enable is retried for CPUs still off; the stats counter records the delta instead of recounting. |
 | P2 | TSC sync vs. concurrent run | **Verified on 0.3.3** | A dedicated `vm->tscLock`, a VM-wide sync generation and a per-vCPU applied generation serialise `tVmSyncTsc` with `vcpuRun`'s flags snapshot and VMCB offset write. A sync wins whether it lands before, during or between runs; lock order stays `vm->lock → tscLock → fLock` with no inverse path. `tsc_offset_test` covers the decision; a post-reboot probe with a pre-existing vCPU confirmed the VMCB offset changes from 0 to the sync value. |
-| P2 | In-kernel APIC MMIO decode | **Loaded 0.6.0, paging path untested** | With DecodeAssists the faulting instruction bytes come from VMCB `0xD1` and are independent of guest paging, so the APIC shortcut also runs when CR0.PG is set. Without DecodeAssists and with paging on, the NPF goes to the userspace VMM because guest linear RIP is not a guest physical address (`guestBytesLocked()` needs the physical one). |
+| P2 | In-kernel APIC MMIO decode | **Yes (paging path live-validated 2026-12-25)** | With DecodeAssists the faulting instruction bytes come from VMCB `0xD1` and are independent of guest paging, so the APIC shortcut also runs when CR0.PG is set. Without DecodeAssists and with paging on, the NPF goes to the userspace VMM because guest linear RIP is not a guest physical address (`guestBytesLocked()` needs the physical one). `amdhv-probe --apic-mmio-paging` (32-bit PSE identity map, LAPIC TPR read then IOAPIC EOI write) passed live on the reloaded kext: code 7/value `0x55` at RIP `0x1006`, then code 4/vector `0x30` at RIP `0x1016`. `--apic-mmio` also passed (`EAX=0x55` at RIP `0x1008`). |
 | P2 | Latent `find()` UAF | **Closed** | The VM registry lookup was never called and did not own a reference, so it could retain a VM whose refcount had already reached zero. Removed instead of giving the registry another owner. |
 | P1 | Intel-only MSRs enabled native | **Verified on 0.3.3** | `mustIntercept()` keeps every MSR the AMD core does not model intercepted (`K_UNKNOWN`), covering `0xDA0`, `0xDC0..0xDDF`, `0x680..0x6DF`, so a forwarded request cannot clear the MSRPM bits and make a Zen guest #GP. `msr_map_test` covers the rule. On this macOS 15.8.3 SDK the framework itself rejects those indices with `HV_BAD_ARGUMENT` before the trap, so the guard is defensive for the calls that do reach the kext. |
 | P2 | Untranslated SVM exits | **Partly fixed** | SMI `0x62` now maps to VMX reason 6 (`OTHER_SMI`), no longer `AMDHV_EXIT_UNHANDLED`; `vmx_map_test` covers it. Other untranslated intercepts still fall back to UNHANDLED with RIP unchanged. NPF no longer reports `instrLen = 0`: APM §15.7.1 makes `nRIP` zero for NPF, so the length now comes from VMCB `0xD0` (APM §15.8.4); `vmx_map_test` and `vmcs_state_test` cover it. |
@@ -342,15 +354,16 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 | P2 | PIO notifier | **Done, verified 2026-11-26** | Each VM owns an xnu `hv_ion_grp_t` (freed with the VM); task traps 8/9 add/remove entries, and an `OUT` exit matching an entry fires `hv_io_notifier_grp_fire()` and steps over the instruction. `amdhv-probe --pio-notifier` receives `addr=0x3f8 size=1 value=0x42` and ends at the following HLT. VZ still uses I/O exits; only an IN still goes to the client. |
 | P2 | Full APIC semantics | **Mostly done** | read/write/ctrl/trigger_lvt decoded live and implemented for opt-in VMs; `inject_extint` delivers the 8259A pending vector (the encoding carries no vector); LSC sub-ops stay accepted no-ops (no AMD equivalent); no APIC timer runs, so `HV_APIC_CTRL_NO_TIMER` behavior is inherent and `set_apic_bus_freq` only records the value. |
 | P2 | `hv_vcpu_flush` | **Closed by design** | Apple deprecated it; use `hv_vcpu_invalidate_tlb`. |
-| P3 | AVIC, VGIF, LBRV, SVML, TSC scaling, large NPT leaves | **Open** | Would change the model; not reachable from current clients. |
+| P3 | AVIC, VGIF, LBRV, SVML, TSC scaling, large NPT leaves | **Open** | Would change the model; not reachable from current clients. The unsupported SVM/TSC-rate CPUID bits are now hidden from guests, so a guest should not attempt them. |
 
 The 0.3.3 rows were recorded after the 2026-11-26 reboots (UUID `642B927D`); older recorded builds
 stamped 0.3.2 predate the `v0.3.3` tag. Rows marked "Loaded 0.3.3, path untested" contain fixes
 that were present in that kext but whose specific code path had not been exercised on hardware. The
-current tree is **v0.7.4**; the latest hardware re-validation was the **v0.7.1** tree on 2026-12-11
-(see [§5](#5-verification-commands-and-recorded-evidence)); that run re-ran the standard suite, not
-each individual path below, so read the 0.3.3 labels as the build the evidence belongs to rather
-than as the current version.
+current tree is **v0.7.4**; the latest hardware re-validation was the compatibility batch on
+2026-12-25 (loaded kext UUID `C10A2BD6`, `make test` 25/25, live CPUID/exit-info/paging probes
+passed; see [§5](#5-verification-commands-and-recorded-evidence)). That run re-ran the standard
+suite plus the new probes, not each individual 0.3.3 path below, so read those labels as the build
+the evidence belongs to rather than as the current version.
 
 Acceptance for any change: host test + `amdhv-probe` (if API surface changes) + one client run +
 `amdhv-info stats` with `vmInvalidExits = 0` and `assertFailures = 0`.
@@ -361,7 +374,7 @@ Acceptance for any change: host test + `amdhv-probe` (if API surface changes) + 
 
 | Command | Purpose |
 | --- | --- |
-| `make test` | 24 host tests; runs anywhere. |
+| `make test` | 25 host tests; runs anywhere. |
 | `make kext tools` | builds `AMDHV.kext`, `amdhv-info`, `amdhv-smoke`, `amdhv-probe`. |
 | `sudo build/amdhv-info selftest` | verifies `EFER.SVME` / `VM_HSAVE_PA` on every CPU. |
 | `sudo build/amdhv-info stats` | `enableFailures`, `vmInvalidExits`, `assertFailures`, `vmFpuMismatches` must stay 0. |
@@ -370,7 +383,11 @@ Acceptance for any change: host test + `amdhv-probe` (if API surface changes) + 
 | `build/amdhv-probe --apic-inject` | guest reaches `0x1200` via `hv_vm_lapic_set_intr`, `0x1250` via `hv_vm_send_ioapic_intr`, and `0x1260` via `hv_vm_lapic_msi`; all three must say `handler reached`. |
 | `build/amdhv-probe --pio-notifier` | add/remove return `ok`, the guest's `OUT` is suppressed (`RIP 0x1006`), and the Mach message carries `addr=3f8 size=1 value=42`. |
 | `build/amdhv-probe --exitinfo` | with no APIC event all six exit helpers answer `HV_ERROR`, as on Apple. |
-| `build/amdhv-probe --exitinfo-mmio` | a real guest IOAPIC MMIO read publishes code 7 (`value=0x10100`) and an EOI write publishes code 4 (`vec=0x30`); both helpers must return `ok`. |
+| `build/amdhv-probe --exitinfo-mmio` | a real guest IOAPIC MMIO read publishes code 7 (default masked RTE value `0x10000`) and an EOI write publishes code 4 (`vec=0x30`); both helpers must return `ok`. Live-validated 2026-12-25. Host `exitinfo_test` also covers a read value `0x10100` whose second byte is nonzero. |
+| `build/amdhv-probe --exitinfo-init` | ICR INIT/SIPI publishes codes 2/3, bitmap at `+0x48` (live `0x1000`) and SIPI RIP `0x8000`. Live-validated 2026-12-25. |
+| `build/amdhv-probe --exitinfo-gp` | read-only APR write publishes code 5/#GP vector 13 with `valid=1`, err 0, restart 0. Live-validated 2026-12-25. |
+| `build/amdhv-probe --apic-mmio-paging` | 32-bit paged guest reads LAPIC TPR (code 7, `0x55`, RIP `0x1006`) and writes IOAPIC EOI (code 4, `vec=0x30`, RIP `0x1016`) through DecodeAssists. Live-validated 2026-12-25. |
+| `build/amdhv-probe --cpuid-mask` | guest CPUID filtering: leaf 7.0 ECX `0xffffffe7`, leaf 7.1 unchanged, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, Fn8000_0008 unchanged. Live-validated 2026-12-25. |
 | `sysctl kern.hv_support` | must print 1 after registration. |
 
 A kext change needs a reboot; the running kext cannot be replaced in place.
@@ -394,6 +411,7 @@ A kext change needs a reboot; the running kext cannot be replaced in place.
 | Post-reboot 2026-12-06 02:58 (v0.6.0, UUID `56DCF586`) | `make test` 23/23, `make kext` clean (404 symbols), `amdhv-info selftest` 12/12, `amdhv-smoke` PASS, `kern.hv_support=1` | First run of the `suspendWait()`-extraction build: one full S3 cycle with a live guest (pid 1174) PASS — Normal Sleep, `sleepEvents`/`wakeEvents` 0 -> 1, same pid after wake, no new crash reports. See `docs/SLEEP_S3.md`. |
 | Post-reboot 2026-12-25 (v0.7.4, UUID `282B1208`) | `make test` 24/24, `make kext tools` clean, symbol check 404/404, `kern.hv_support=1`, `amdhv-info hv status` registered/mode 1/sysctl replaced, `amdhv-smoke` PASS, `enableFailures`/`assertFailures`/`vmInvalidExits`/`vmFpuMismatches` 0 | Runtime validation after reboot on kernel `25G342` (`xnu-12377.161.15.701.48~2`); host tests added `endbr64` decoder coverage and trap-type ABI checks; lifecycle controls serialized by `gLifecycleLock`. |
 | Post-reboot 2026-12-09 (v0.6.2, UUID `F164CD93`) | `make test` 23/23, `make kext` clean (403 symbols), `amdhv-smoke` PASS, `--matrix` 79/79, `--idle` PASS, `--apic-inject` 3/3 handlers, Kiri/VZ container run PASS, `vmInvalidExits`/`assertFailures`/`vmFpuMismatches` 0 | Apple-parity batch: memory caps removed, lazy fault-in registration, `hv_vm_create` flag validation, real idle time, thread-13 wire decode (apic_read/write round-trips), DFR cluster destinations, RDPMC create flag, stored bus frequency. |
+| Post-reboot 2026-12-25 (v0.7.4 compatibility batch, UUID `C10A2BD6`) | `make test` 25/25; `amdhv-smoke` PASS; `--matrix` 79/79; `--exitinfo` all six `HV_ERROR`/code 0; `--exitinfo-mmio` code 7 value `0x10000`, code 4 vec `0x30`; `--exitinfo-init` code 2 bitmap `0x1000`, code 3 bitmap `0x1000`/RIP `0x8000`; `--exitinfo-gp` code 5 vec `0xd` valid 1 err 0 restart 0; `--apic-mmio` EAX `0x55` RIP `0x1008`; `--apic-mmio-paging` code 7 value `0x55` RIP `0x1006`, code 4 vec `0x30` RIP `0x1016`; `--cpuid-mask` PASS (leaf 7.0 `0xffffffe7`, Fn8000_0007 `0xf7ffffff`, Fn8000_000A `0x14e9`); `--apic-inject` 3/3; `--apic-run` RIP `0x1200`; `--pio-notifier` ok; failure counters 0 | Loaded kext UUID matches `build/AMDHV.kext` (0.7.4); `--apic` had the expected five `HV_ERROR` exit helpers. Host-only phase earlier the same day: 25/25 including new `cpuid_policy_test` and expanded `exitinfo_test`. Probe source updated for `--cpuid-mask` and unreal-mode `--apic-mmio`. |
 
 Open issues and their root-cause notes (thread-trap labels, `waitForSystemMapper`, QEMU boot key,
 host RTC, TSC write hazard, ASID/clean-bit/space ABI checks, S3 procedure) are kept in the git

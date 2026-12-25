@@ -40,7 +40,7 @@ struct HvVcpu {
     AMDHVFpuState fpu;
     uint8_t *msrPage;          /* this vCPU's 4 KiB page in the ro area: managed MSR list, 16-byte entries {msr, value} */
     uint32_t nManaged;
-    bool     cpuidPending;     /* last exit was CPUID leaf 7 subleaf 0: answer loses PKU/OSPKE on the way back in */
+    bool     cpuidPending;     /* last exit was CPUID: filter the guest's answer before re-entry */
     uint32_t cpuidLeaf;
     uint32_t cpuidSub;
     uint64_t idleNs;           /* cumulative HLT idle time, published at ro+8 for hv_vcpu_get_idle_time */

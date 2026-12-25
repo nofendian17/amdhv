@@ -32,10 +32,11 @@ VM effect; "No" is an unsupported stub. The full status vocabulary is in the
 
 Version caveat: the probe records below were measured on the 2026-11-23 validation build (AMDHV
 0.2.0). The current tree is **v0.7.4** (`CHANGELOG.md`, tag `v0.7.4`; `kext/Makefile` stamps that
-tag into the built `Info.plist`); the latest hardware re-validation was the **v0.7.1** tree on
-2026-12-11 on macOS 26.7.3 (SDK 26.5). The
-current tree's `make test` runs 24 host tests and the kext imports 404 symbols; the older counts
-in the records below are from the 2026-11-23 validation build.
+tag into the built `Info.plist`); the latest hardware re-validation is the compatibility batch
+(0.7.4, UUID `C10A2BD6-85CE-3BE4-9AE7-C8B290953FB0`) on 2026-12-25 on macOS 26.7.3 (SDK 26.5):
+`make test` 25/25, `amdhv-smoke` PASS, `--matrix` 79/79, and the live CPUID-mask, exit-info and
+APIC-MMIO paging probes all passed. The older counts in the records below are from earlier
+validation builds.
 
 ## What VZ actually calls
 
@@ -264,10 +265,17 @@ Three `ok` answers need a careful reading before they become a compatibility cla
 `hv_capability` reports `VCPUMAX=64`, matching `AMDHV_MAX_VCPUS_PER_VM`; `hv_tsc_clock` returns a
 monotonic value; `hv_vmx_get_msr_info` answers 0 for the Intel-only `IA32_ARCH_CAPABILITIES` info
 field. `hv_vcpu_vmx_status` answers `HV_ERROR` because ro page `+0x30` stays 0, as on Apple. The
-exit-info helpers are framework decoders of a payload at ro `+0x20/0x28/0x48/0x49/0x4c/0x50`;
-without a matching in-kernel APIC event all six answer `HV_ERROR`. With `amdhv_apic=1`,
-`amdhv-probe --exitinfo-mmio` verifies `exit_info`, `hv_vcpu_exit_apic_access_read` and
-`hv_vcpu_exit_ioapic_eoi`; INIT/SIPI and #GP publication is wired but has no live probe.
+exit-info helpers are framework decoders of a payload at ro `+0x20` (code), `+0x48` (event-dependent
+union: qword target bitmap for INIT/SIPI, dword read value for `APIC_ACCESS_READ`, byte vector for
+EOI/`INJECT_EXCP`), `+0x49` (`valid`, only for `INJECT_EXCP`), `+0x4c` (error code) and `+0x50`
+(startup RIP/restart flag). Without a matching in-kernel APIC event all six answer `HV_ERROR`.
+On the 2026-12-25 reloaded kext (UUID `C10A2BD6`), `--exitinfo` confirmed all six helpers answer
+`HV_ERROR` with no event; `--exitinfo-mmio` returned code 7 with value `0x10000` and code 4 with
+`vec=0x30`; `--exitinfo-init` returned code 2 with bitmap `0x1000`, then code 3 with bitmap
+`0x1000` and RIP `0x8000`; and `--exitinfo-gp` returned code 5, vector `0xd`, `valid=1`, err 0,
+restart 0. The encoder was fixed in the same tree (the old one wrote the bitmap at `+0x28` and
+clobbered `+0x49` for non-`INJECT_EXCP` events); `tests/exitinfo_test.cpp` covers the wire layout,
+including a read value `0x10100` whose second byte is nonzero.
 
 ## Capability words follow the implementation
 
@@ -288,6 +296,22 @@ table advertised them, and VirtualBox/QEMU may write them directly), but they ar
 control write with any other unadvertised bit is refused by `VmcsState::write()` and logged by the front
 end instead of being silently stored; `tests/vmcs_state_test.cpp` covers both the words and the refusal.
 NMI-window exiting stays advertised because `Frontend.cpp` answers it immediately.
+
+### Guest CPUID feature exposure
+
+The front end filters the client's CPUID answer before re-entering the guest
+(`kext/Source/policy/CpuidPolicy.hpp`, host-tested by `tests/cpuid_policy_test.cpp`):
+
+- CPUID leaf 7 subleaf 0 ECX clears PKU (`bit 3`) and OSPKE (`bit 4`) because macOS never enables
+  PKRU in XCR0.
+- CPUID Fn8000_0007 EDX clears `TscRateMsr` (`bit 27`) because the core has no guest TSC scaling.
+- CPUID Fn8000_000A EDX is intersected with AMDHV's SVM whitelist (`NP`, `NRIPS`, `VMCB_CLEAN`,
+  `FLUSH_BY_ASID`, `DECODE_ASSISTS`, `PAUSE_FILTER`, `PAUSE_THRESH`); `LBRV`, `SVML`, `TSCRATE`,
+  `AVIC`, `vVMSAVE/VMLOAD`, `VGIF` and reserved bits are hidden. Other leaves are unchanged.
+
+Live-validated on 2026-12-25 via `amdhv-probe --cpuid-mask`: leaf 7.0 ECX answered `0xffffffe7`,
+leaf 7.1 stayed all-ones, Fn8000_0007 EDX answered `0xf7ffffff`, Fn8000_000A EDX answered
+`0x14e9`, and Fn8000_0008 stayed all-ones.
 
 ### Verified with 0.1.2
 
@@ -370,9 +394,11 @@ register model, and thread trap 13's sub-ops are decoded from the live-captured 
 (read/write are real register accesses, ctrl/trigger_lvt act on the model, LSC stays an accepted
 no-op). On the installed kext, `--apic` shows **27 `ok`** answers out of 32 calls; the five
 `hv_vcpu_exit_*` helpers answer `HV_ERROR` without an exit-info event. The front end now publishes
-`HV_VM_EXITINFO_*` in the ro page, and `--exitinfo-mmio` live-verifies `exit_info`,
-`apic_access_read` and `ioapic_eoi`; INIT/SIPI/#GP publication remains unprobed. IOAPIC get/put
-state used the wrong word of the arg block; the fix is live-verified (both calls answer `ok`).
+`HV_VM_EXITINFO_*` in the ro page, and on the 2026-12-25 reloaded kext the exit-info probes
+live-validated `exit_info` empty defaults, `init_ap`, `startup_ap`, `ioapic_eoi`, `apic_access_read`
+and `inject_excp`; `--apic-mmio-paging` also live-validated the paging/DecodeAssists MMIO path.
+IOAPIC get/put state used the wrong word of the arg block; the fix is live-verified (both calls
+answer `ok`).
 
 The guest path is now live-verified with `amdhv-probe --apic-run`: a real-mode guest with an IVT entry
 for vector `0x30` and an IOAPIC redirect from IRQ0 exits with RIP `0x1200` (the handler), not the
@@ -381,14 +407,17 @@ the `hv_ioapic_state_ext_t` layout: state starts at offset `+8`, not `+4`; the 4
 mask bit appear set. `offsetof` on the macOS 15 SDK gives `ioapic=8`, `apic=8`, `atpic=4`.
 
 The exit helpers never reach a trap: the framework decodes the `HV_VM_EXITINFO_*` payload written
-into the ro page. With no event all six answer `HV_ERROR`; `exit_info`, `apic_access_read` and
-`ioapic_eoi` are live-verified via `amdhv-probe --exitinfo-mmio`. LAPIC `get_state`/`put_state` use the SDK layout (state at
-`+8`) and are real; `hv_vcpu_apic_read`/`write` decode the live-captured bit-stream encoding
-(sub-op byte, arg16 offset, 32-bit value crossing two words, result pointer at bit 72) and are
-real LAPIC register accesses on opt-in VMs. An earlier
+into the ro page. With no event all six answer `HV_ERROR`; `exit_info`, `apic_access_read`,
+`ioapic_eoi`, `init_ap`, `startup_ap` and `inject_excp` were live-verified on the 2026-12-25
+reloaded kext. LAPIC
+`get_state`/`put_state` use the SDK layout (state at `+8`) and are real; `hv_vcpu_apic_read`/`write`
+decode the live-captured bit-stream encoding (sub-op byte, arg16 offset, 32-bit value crossing two
+words, result pointer at bit 72) and are real LAPIC register accesses on opt-in VMs. An earlier
 get_state version caused an SMAP panic by copying straight to a user pointer; the current code uses
 `copyout`/`copyin` through a kernel buffer. Guest-visible routing is exercised only for the
-8259A/IOAPIC → LAPIC IRR path above.
+8259A/IOAPIC → LAPIC IRR path above. The exit-info encoder fix (union at `+0x48`, `valid` at `+0x49`
+only for `INJECT_EXCP`) and `--exitinfo-init`/`--exitinfo-gp`/`--apic-mmio-paging` passed live after
+the 2026-12-25 reload; see [APIC_PENDING.md](APIC_PENDING.md).
 
 Limited to the 8259A/IOAPIC → LAPIC IRR path. See [APIC_PENDING.md](APIC_PENDING.md) for the
 decoded wire format and the verified results.
