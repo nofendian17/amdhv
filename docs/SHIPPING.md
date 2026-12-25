@@ -30,7 +30,7 @@ action by itself** — each stage needs a human decision.
 | Smoke | `amdhv-smoke`: `PASS` | Green (verified 2026-12-25) |
 | Host sanity | `amdhv-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green |
 | Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 after the 2026-12-25 probe runs | Green |
-| Repository state | Latest tag `v0.7.4` at `a44a25c` (2026-12-24); GitHub release `AMDHV v0.7.4` published with three assets. Current branch adds post-tag lifecycle, CPUID and exit-info commits (`3713dea`, `5179156`); not yet tagged. | **Published; post-tag work pending** |
+| Repository state | Latest tag `v0.7.5` (2026-12-25); GitHub release `AMDHV v0.7.5` ships the validated lifecycle, CPUID-masking and exit-info work (the 2026-12-25 live build was stamped 0.7.4, UUID `C10A2BD6`). | **Published** |
 | Client re-test | 2026-11-23 0.3.0 (§7); 2026-11-28 0.5.0 covered tests/probe/selftest; 2026-12-06 0.6.0 added a live VZ guest across S3; **2026-12-25 0.7.4 retest: Kiri 0.3.4 (VZ) and QEMU 11.1.4 `-accel hvf` (CirrOS) PASS** (§7) | **Partial** — VirtualBox, Android, Docker Desktop and colima unavailable; `kiri raw run` excluded (local disk lock) |
 
 The `v*` tag is the source of truth for the version. `kext/Makefile` writes it into the built
@@ -57,7 +57,7 @@ both states in CI terms: the full probe runs with the default VM, `--apic*` runs
 
 ## 3. Staged rollout
 
-The steps are version-agnostic. Let `<tag>` be the release tag you are shipping (latest: `v0.7.4`).
+The steps are version-agnostic. Let `<tag>` be the release tag you are shipping (latest: `v0.7.5`).
 
 1. **Merge and tag.** Merge the release PR into `main`, confirm `git describe --tags --abbrev=0`
    shows the intended `v*` tag, and check that `CHANGELOG.md` has a matching section. The kext
@@ -112,6 +112,9 @@ No data migration is involved — guest disks belong to the clients, not AMDHV.
 ## 7. Client retest history
 
 ### 2026-12-25 — AMDHV 0.7.4 compatibility build (UUID `C10A2BD6`)
+
+The kext validated in this run was stamped `0.7.4` (UUID `C10A2BD6`); `v0.7.5` releases that
+validated code with the updated version stamp.
 
 | Client | Result | Evidence |
 | --- | --- | --- |

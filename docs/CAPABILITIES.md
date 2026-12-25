@@ -31,10 +31,10 @@ VM effect; "No" is an unsupported stub. The full status vocabulary is in the
 - [A framework quirk worth knowing](#a-framework-quirk-worth-knowing)
 
 Version caveat: the probe records below were measured on the 2026-11-23 validation build (AMDHV
-0.2.0). The latest tagged release is **v0.7.4** (`CHANGELOG.md`; `kext/Makefile` stamps the latest
-`v*` tag into the built `Info.plist`). The current branch carries post-tag lifecycle, CPUID-masking
-and exit-info fixes; its latest hardware re-validation is the compatibility batch (0.7.4, UUID
-`C10A2BD6-85CE-3BE4-9AE7-C8B290953FB0`) on 2026-12-25 on macOS 26.7.3 (SDK 26.5): `make test`
+0.2.0). The latest tagged release is **v0.7.5** (2026-12-25; `CHANGELOG.md`; `kext/Makefile` stamps
+the latest `v*` tag into the built `Info.plist`). It ships the lifecycle, CPUID-masking and
+exit-info fixes; the latest hardware re-validation is the compatibility batch (build stamped 0.7.4,
+UUID `C10A2BD6-85CE-3BE4-9AE7-C8B290953FB0`) on 2026-12-25 on macOS 26.7.3 (SDK 26.5): `make test`
 25/25, `amdhv-smoke` PASS, `--matrix` 79/79, and the live CPUID-mask, exit-info and APIC-MMIO
 paging probes all passed. Older counts in the records below are from earlier validation builds.
 

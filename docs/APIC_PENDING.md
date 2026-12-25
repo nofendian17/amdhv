@@ -11,11 +11,11 @@ are real register accesses on opt-in VMs — the thread-13 encoding was decoded 
 listed below. See [COMPATIBILITY_CHECKLIST.md §1.5](COMPATIBILITY_CHECKLIST.md#15-apic-family-33--opt-in)
 for the per-call matrix.
 
-The compatibility batch (0.7.4, commit `5179156`, UUID `C10A2BD6`) is **installed and
-live-validated** on 2026-12-25: `make test` passes 25 tests, and the reloaded kext passed the
-CPUID-mask probe, the exit-info probes (`--exitinfo`, `--exitinfo-mmio`, `--exitinfo-init`,
-`--exitinfo-gp`), `--apic-mmio`, `--apic-mmio-paging`, `--matrix` 79/79, `--apic-inject`,
-`--apic-run`, `--pio-notifier` and `amdhv-smoke`.
+The compatibility batch (commit `5179156`, UUID `C10A2BD6`; tested as a 0.7.4 build, released as
+`v0.7.5` on 2026-12-25) is **installed and live-validated** on 2026-12-25: `make test` passes 25
+tests, and the reloaded kext passed the CPUID-mask probe, the exit-info probes (`--exitinfo`,
+`--exitinfo-mmio`, `--exitinfo-init`, `--exitinfo-gp`), `--apic-mmio`, `--apic-mmio-paging`,
+`--matrix` 79/79, `--apic-inject`, `--apic-run`, `--pio-notifier` and `amdhv-smoke`.
 
 ## Contents
 

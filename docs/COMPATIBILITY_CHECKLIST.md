@@ -49,8 +49,8 @@ for the commands that reproduce each claim. The shorter, client-facing view is
 | Item | Value |
 | --- | --- |
 | Validation host | AMD Ryzen 5 3600, 12 logical CPUs, macOS 15.8.3 (24H241); re-validated on macOS 26.7.3 (Tahoe, SDK 26.5) |
-| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`); **0.6.2** on 2026-12-09 (UUID `F164CD93`, Apple-parity batch: lazy fault-in, APIC wire decode, vm_create flags, idle time); **0.7.1 tree** on 2026-12-11 (hardening batch: vCPU lifetime pinning, lazy-registration quota, bounds fixes, SDK/XNU parity re-checks, Kiri + edge-case probers); **0.7.4 compatibility batch** on 2026-12-25 (UUID `C10A2BD6`: CPUID masking, exit-info publication/encoder fix, paging APIC MMIO probe) |
-| Current branch | Based on **v0.7.4** (`CHANGELOG.md`, tag `v0.7.4`; `Info.plist` fallback 0.7.4, stamped from the latest tag at build time) plus post-tag commits `3713dea` and `5179156` |
+| Validation build | AMDHV 0.2.0, 2026-11-23 run; 0.3.3 runtime checks on 2026-11-26; **0.5.0** on 2026-11-28; **0.6.0** on 2026-12-06 (UUID `56DCF586`); **0.6.2** on 2026-12-09 (UUID `F164CD93`, Apple-parity batch: lazy fault-in, APIC wire decode, vm_create flags, idle time); **0.7.1 tree** on 2026-12-11 (hardening batch: vCPU lifetime pinning, lazy-registration quota, bounds fixes, SDK/XNU parity re-checks, Kiri + edge-case probers); **0.7.4 compatibility batch** on 2026-12-25 (UUID `C10A2BD6`: CPUID masking, exit-info publication/encoder fix, paging APIC MMIO probe; released as **0.7.5** on 2026-12-25) |
+| Current tree | **v0.7.5** (tag `v0.7.5`, 2026-12-25; `Info.plist` fallback 0.7.5, stamped from the latest tag at build time); contains the post-0.7.4 lifecycle (`3713dea`), CPUID/exit-info (`5179156`) and docs (`8c8b657`) commits |
 | Earlier audit snapshot, 2026-12-25 (lifecycle build `3713dea`) | Host kernel `xnu-12377.161.15.701.48~2/RELEASE_X86_64` (`25G342`, Darwin 25.6.0); no public XNU tag matches it (GitHub 404). Binary-level evidence: 404/404 imports resolve, `_hv_get_support` disassembly matches the decoder; host tests 24/24. After reboot: kext `com.amdhv.AMDHV` 0.7.4 loaded (`282B1208-42E0-3593-A343-666569A58445`), `kern.hv_support=1`, `amdhv-info hv status` registered/mode 1/sysctl replaced, `amdhv-smoke` PASS, failure counters all 0. Provider headers compared with `xnu-11417.140.69` and `xnu-12377.121.6`. |
 | Compatibility batch, 2026-12-25 (commit `5179156`) | **Built, installed in EFI, rebooted and live-validated:** `make test` 25/25; loaded kext 0.7.4 UUID `C10A2BD6` matches the built artifact. Live PASS: `--cpuid-mask`, `--exitinfo`, `--exitinfo-mmio`, `--exitinfo-init`, `--exitinfo-gp`, `--apic-mmio`, `--apic-mmio-paging`, `--matrix` 79/79, `--apic-inject`, `--apic-run`, `--pio-notifier`, `amdhv-smoke`; failure counters 0. Guest CPUID masking confirmed live (leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, unrelated leaves unchanged). |
 | Host tests | `make test` → **25/25** (lifetime fix added `vm_target_policy_test`; API/ABI hardening added `hv_api_constants_test`/`hv_kext_abi_test`; PIO notifier added `ion_test`, exit-info added `exitinfo_test`; hardening batch added `rip_advance_test`; compatibility batch added `cpuid_policy_test` and expanded `exitinfo_test`) |
@@ -360,12 +360,12 @@ Single-host observations, not a support promise. See `docs/CLIENTS.md`.
 The 0.3.3 rows were recorded after the 2026-11-26 reboots (UUID `642B927D`); older recorded builds
 stamped 0.3.2 predate the `v0.3.3` tag. Rows marked "Loaded 0.3.3, path untested" contain fixes
 that were present in that kext but whose specific code path had not been exercised on hardware. The
-current branch is based on **v0.7.4** plus post-tag commits; the latest hardware re-validation was
-the compatibility batch on 2026-12-25 (loaded kext UUID `C10A2BD6`, `make test` 25/25, live
-CPUID/exit-info/paging probes and Kiri/QEMU client retests passed; see
-[§5](#5-verification-commands-and-recorded-evidence)). That run re-ran the standard suite plus the
-new probes, not each individual 0.3.3 path below, so read those labels as the build the evidence
-belongs to rather than as the current version.
+current tree is **v0.7.5** (released 2026-12-25; the compatibility batch was built and validated
+while stamped 0.7.4). The latest hardware re-validation was the compatibility batch on 2026-12-25
+(loaded kext UUID `C10A2BD6`, `make test` 25/25, live CPUID/exit-info/paging probes and Kiri/QEMU
+client retests passed; see [§5](#5-verification-commands-and-recorded-evidence)). That run re-ran
+the standard suite plus the new probes, not each individual 0.3.3 path below, so read those labels
+as the build the evidence belongs to rather than as the current version.
 
 Acceptance for any change: host test + `amdhv-probe` (if API surface changes) + one client run +
 `amdhv-info stats` with `vmInvalidExits = 0` and `assertFailures = 0`.

@@ -5,7 +5,7 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
-## [Unreleased]
+## [0.7.5] — 2026-12-25
 
 ### Fixed
 
@@ -31,10 +31,11 @@ made with `git archive`, which have no tag metadata.
 
 ### Tests
 
-- `make test`: 25/25. Live 2026-12-25 validation on the 0.7.4 compatibility build (UUID
+- `make test`: 25/25. Live 2026-12-25 validation on the compatibility build (stamped 0.7.4, UUID
   `C10A2BD6`): `amdhv-smoke` PASS, `--matrix` 79/79, CPUID/exit-info/paging probes pass, and Kiri
   0.3.4 (VZ) plus QEMU 11.1.4 `-accel hvf` (CirrOS) client retests pass with failure counters 0.
-  See [docs/SHIPPING.md](docs/SHIPPING.md).
+  `v0.7.5` ships that validated code with the release version stamp. See
+  [docs/SHIPPING.md](docs/SHIPPING.md).
 
 ## [0.7.4] — 2026-12-24
 
