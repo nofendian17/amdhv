@@ -19,19 +19,19 @@ action by itself** — each stage needs a human decision.
 
 | Gate | Evidence | Status |
 | --- | --- | --- |
-| Host tests | `make test`: 25/25 (includes `cpuid_policy_test` and expanded `exitinfo_test`) | Green |
-| Kext build | Compatibility batch built into `build/AMDHV.kext` (0.7.4, UUID `C10A2BD6`) and loaded after the 2026-12-25 reboot; last symbol check on an earlier tree: 404/404 imports resolve | Green |
+| Host tests | `make test`: 25/25 (includes `cpuid_policy_test`, expanded `exitinfo_test`, post-wake HLT and lock-free TSC cases) | Green |
+| Kext build | Representative performance-fix build (stamped 0.7.5, UUID `D4B4726B`) loaded after the 2026-12-27 reboot; 404/404 imports resolve | Green |
 | Public API probe | `amdhv-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
 | APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, plus 5 expected `HV_ERROR` answers from the event-specific exit helpers it probes; `--apic-inject` reaches all three handlers; `--apic-run` reaches RIP `0x1200` | Green (verified 2026-12-25) |
 | PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (verified 2026-12-25) |
 | Exit info | Live 2026-12-25: `--exitinfo` all six `HV_ERROR` with no event; `--exitinfo-mmio` code 7 + value `0x10000`, code 4 + `vec=0x30`; `--exitinfo-init` code 2 bitmap `0x1000`, code 3 bitmap `0x1000`/RIP `0x8000`; `--exitinfo-gp` code 5/vector `0xd`/valid 1/err 0/restart 0; `--apic-mmio-paging` code 7 `0x55`/RIP `0x1006` then code 4 `0x30`/RIP `0x1016` | Green |
 | Guest CPUID filtering | Live 2026-12-25 `--cpuid-mask`: leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, unrelated leaves unchanged; `cpuid_policy_test` host coverage | Green |
 | Guest delivery | `--apic-run`: IRQ0 → vector `0x30`, exit at `RIP 0x1200` | Green (verified 2026-12-25) |
-| Smoke | `amdhv-smoke`: `PASS` | Green (verified 2026-12-25) |
-| Host sanity | `amdhv-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green |
-| Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 after the 2026-12-25 probe runs | Green |
-| Repository state | Latest tag `v0.7.5` (2026-12-25); GitHub release `AMDHV v0.7.5` ships the validated lifecycle, CPUID-masking and exit-info work (the 2026-12-25 live build was stamped 0.7.4, UUID `C10A2BD6`). | **Published** |
-| Client re-test | 2026-11-23 0.3.0 (§7); 2026-11-28 0.5.0 covered tests/probe/selftest; 2026-12-06 0.6.0 added a live VZ guest across S3; **2026-12-25 0.7.4 retest: Kiri 0.3.4 (VZ) and QEMU 11.1.4 `-accel hvf` (CirrOS) PASS** (§7) | **Partial** — VirtualBox, Android, Docker Desktop and colima unavailable; `kiri raw run` excluded (local disk lock) |
+| Smoke | `amdhv-smoke`: `PASS` | Green (verified 2026-12-27) |
+| Host sanity | `amdhv-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green (verified 2026-12-27) |
+| Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 after the 2026-12-27 performance validation | Green |
+| Repository state | Latest tag `v0.7.6` (2026-12-27); GitHub release `AMDHV v0.7.6` ships the Docker Desktop / Virtualization.framework performance regression fix (the 2026-12-27 live build was stamped 0.7.5, UUID `D4B4726B`). | **Published** |
+| Client re-test | 2026-11-23 0.3.0 (§7); 2026-11-28 0.5.0 covered tests/probe/selftest; 2026-12-06 0.6.0 added a live VZ guest across S3; **2026-12-27 Docker Desktop 4.103.0 (VZ) PASS on the performance fix**; 2026-12-25 0.7.4 retest: Kiri 0.3.4 (VZ) and QEMU 11.1.4 `-accel hvf` (CirrOS) PASS (§7) | **Partial** — VirtualBox, Android and colima unavailable; `kiri raw run` excluded (local disk lock) |
 
 The `v*` tag is the source of truth for the version. `kext/Makefile` writes it into the built
 `Info.plist`; the value committed in `kext/Info.plist` is only a fallback for source archives
@@ -57,7 +57,7 @@ both states in CI terms: the full probe runs with the default VM, `--apic*` runs
 
 ## 3. Staged rollout
 
-The steps are version-agnostic. Let `<tag>` be the release tag you are shipping (latest: `v0.7.5`).
+The steps are version-agnostic. Let `<tag>` be the release tag you are shipping (latest: `v0.7.6`).
 
 1. **Merge and tag.** Merge the release PR into `main`, confirm `git describe --tags --abbrev=0`
    shows the intended `v*` tag, and check that `CHANGELOG.md` has a matching section. The kext
@@ -110,6 +110,17 @@ No data migration is involved — guest disks belong to the clients, not AMDHV.
 - [ ] Documentation updated: README boot-args table, CAPABILITIES, COMPATIBILITY_CHECKLIST, APIC_PENDING
 
 ## 7. Client retest history
+
+### 2026-12-27 — AMDHV 0.7.5 performance-fix build (UUID `D4B4726B`)
+
+The kext validated in this run was stamped `0.7.5` (UUID `D4B4726B`); `v0.7.6` releases that code
+with the updated version stamp. The run validated the HLT backoff gate and lock-free TSC fast path.
+
+| Client | Result | Evidence |
+| --- | --- | --- |
+| Docker Desktop 4.103.0 (VZ) | **Pass** | Server 29.10.2, guest `7.0.14-linuxkit`; engine `linux/virtualization-framework` ready after 7.505 s (hypervisor process up 1.177 s), daemon ready after 7.493 s. `docker run -d` 0.78 s, `docker exec true` 0.18-0.32 s, 200x `/bin/true` 0.30-0.33 s, `docker exec ... sleep 2` 2.17-2.18 s. Guest loadavg idle 0.05, VZ CPU idle ~3.9%. `amdhv-smoke` PASS, SVM active 12/12, `vmInvalidExits`/`assertFailures`/`enableFailures`/`vmFpuMismatches` all 0. |
+| Kiri 0.3.4 / QEMU 11.1.4 | **Not re-tested** | Last live pass was the 2026-12-25 compatibility build (below); the performance fix changes sleep policy and TSC locking only. |
+| S3 wake | **Policy tests only** | Post-wake HLT backoff and sync-generation tests pass; live suspend/resume was not re-exercised in this run. |
 
 ### 2026-12-25 — AMDHV 0.7.4 compatibility build (UUID `C10A2BD6`)
 

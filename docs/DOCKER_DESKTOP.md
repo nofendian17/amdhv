@@ -52,6 +52,28 @@ sudo build/amdhv-info stats  # vmCreates/vmRuns/vmExits grow while the VM runs;
                            # vmInvalidExits, assertFailures and vmFpuMismatches must stay 0
 ```
 
+## 5. Performance regression check (v0.7.6)
+
+Docker Desktop startup and container operations were re-measured on the reference host (Ryzen 5
+3600, 12 vCPU / 8192 MiB VM, Docker Desktop 4.103.0, Server 29.10.2, guest `7.0.14-linuxkit`) on
+2026-12-27 with the representative performance-fix build (stamped 0.7.5, UUID `D4B4726B`):
+
+| Metric | v0.7.2 baseline | v0.7.6 performance fix |
+| --- | ---: | ---: |
+| Engine ready | 10.37 s | **7.51 s** |
+| Docker daemon ready | 10.33 s | **7.49 s** |
+| `docker run -d` | 0.90 s | **0.78 s** |
+| `docker exec true` | — | **0.18-0.32 s** |
+| 200x `/bin/true` in guest | 0.344 s | **0.30-0.33 s** |
+| `docker exec ... sleep 2` | 2.39 s | **2.17-2.18 s** |
+| Guest idle loadavg | 0.1-0.5 | **0.05** |
+| VZ idle CPU | — | **~3.9%** |
+
+The regression after v0.7.2 came from the HLT STI-shadow backoff sleeping on rapid shadowed HLT
+returns during normal operation, plus the VM-wide `tscLock` on the normal run path. v0.7.6 gates
+the backoff to post-suspend wakes (`sleepEpoch != 0`) and skips `tscLock` when host TSC loss is
+unchanged. See [CHANGELOG.md](../CHANGELOG.md).
+
 ## Troubleshooting
 
 | symptom | cause and fix |

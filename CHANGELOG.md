@@ -5,6 +5,29 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.7.6] — 2026-12-27
+
+### Fixed
+
+- **Docker Desktop / Virtualization.framework performance regression:** gate the HLT STI-shadow
+  backoff (`IOSleep(1)`) to post-suspend wakes (`sleepEpoch != 0`), restoring sleep-free normal boot
+  and idle exits while keeping the S3 wake-storm guard. On the reference host Docker engine startup
+  dropped from ~31 s to ~7.5 s and 200 shell forks from ~2.6-5 s to ~0.30 s.
+- **Lock-free normal run path:** skip the VM-wide `tscLock` when host TSC loss is unchanged; take it
+  only for relative TSC writes and re-check the sync generation.
+
+### Tests
+
+- Added TDD coverage in `tests/sleep_policy_test.cpp` and `tests/tsc_offset_test.cpp` for the
+  post-wake HLT backoff policy and the lock-free TSC fold check.
+- `make test`: 25/25. Live 2026-12-27 validation on the 0.7.5-stamped representative build (UUID
+  `D4B4726B`): `amdhv-smoke` PASS, failure counters 0, SVM active 12/12; Docker Desktop 4.103.0
+  engine ready in 7.51 s, daemon ready in 7.49 s, `docker run -d` 0.78 s, `docker exec true`
+  0.18-0.32 s, 200x `/bin/true` 0.30-0.33 s, and `docker exec ... sleep 2` 2.17-2.18 s. The S3
+  wake path is covered by host policy tests; live suspend/resume was not re-exercised in this
+  validation. `v0.7.6` ships the validated code with the release version stamp. See
+  [docs/SHIPPING.md](docs/SHIPPING.md).
+
 ## [0.7.5] — 2026-12-25
 
 ### Fixed
