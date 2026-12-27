@@ -73,6 +73,26 @@ static inline HltShadowAction hltShadowAction(uint32_t savedEventInj, uint32_t i
 }
 
 /*
+ * Host-side backoff for repeated shadowed HLT returns from one vCPU. The S3 wake storm this
+ * guards against only exists after a suspend/resume cycle (the sleep epoch has moved); on a
+ * fresh boot returning HLT to userspace must stay lock- and sleep-free like v0.7.2. After a
+ * wake, a normal idle guest still exits HLT at the timer rate (milliseconds apart), so only a
+ * rapid same-vCPU return pays the 1ms backoff.
+ */
+enum class HltShadowBackoff : uint8_t { None, Backoff };
+
+static constexpr uint64_t kHltShadowBackoffNs = 1000000ull; /* 1 ms */
+
+static inline HltShadowBackoff hltShadowBackoff(bool postWake, bool havePrevious,
+                                                uint64_t previousNs, uint64_t nowNs)
+{
+    if (!postWake || !havePrevious || nowNs < previousNs)
+        return HltShadowBackoff::None;
+    return (nowNs - previousNs) < kHltShadowBackoffNs
+        ? HltShadowBackoff::Backoff : HltShadowBackoff::None;
+}
+
+/*
  * What a vCPU that cannot enter the guest should do. The error return is fatal to the
  * client, so only a real teardown (SVM stopped or never enabled) may produce None:
  * a sleep in progress means wait, and a resume that has not reached every usable CPU

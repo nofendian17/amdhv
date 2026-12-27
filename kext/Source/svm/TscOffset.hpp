@@ -37,6 +37,13 @@ inline uint64_t sleepDuration(uint64_t wallAdvanced, uint64_t awakeAdvanced)
     return wallAdvanced > awakeAdvanced ? wallAdvanced - awakeAdvanced : 0;
 }
 
+/** Whether the commpage clock still needs the current host TSC loss folded in. The
+ * per-run fast path only takes the VM-wide tscLock when this is true. */
+inline bool clockFoldPending(uint64_t hostTscLoss, uint64_t appliedHostTscLoss)
+{
+    return hostTscLoss != appliedHostTscLoss;
+}
+
 /* The framework sets flag bit 0x100 in the rw slice for hv_vcpu_set_tsc_relative. */
 constexpr uint64_t kRelativeFlag = 0x100ull;
 

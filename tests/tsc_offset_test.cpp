@@ -129,6 +129,16 @@ void testSyncCellGenerations()
     CHECK(sync.offset == 0x5678 && sync.hostTscLoss == 9 && sync.generation == 2);
 }
 
+void testClockFoldOnlyNeedsTheLockWhenTheLossChanged()
+{
+    /* The per-run path compares the current host TSC loss with the loss already folded into
+     * hv_tsc_clock(); an unchanged loss must skip the VM-wide tscLock completely. */
+    CHECK(!amdhv::tsc::clockFoldPending(0, 0));
+    CHECK(!amdhv::tsc::clockFoldPending(1234, 1234));
+    CHECK(amdhv::tsc::clockFoldPending(1234, 0));      /* first post-S3 wake */
+    CHECK(amdhv::tsc::clockFoldPending(2000, 1234));   /* a later wake */
+}
+
 } // namespace
 
 int main()
@@ -143,6 +153,7 @@ int main()
     testSleepDurationFromWallAndAwakeTime();
     testSyncIsRebasedOntoLaterSleepLoss();
     testSyncCellGenerations();
+    testClockFoldOnlyNeedsTheLockWhenTheLossChanged();
     if (fails) {
         printf("tsc_offset_test: %d failure(s)\n", fails);
         return 1;

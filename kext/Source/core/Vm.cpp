@@ -271,6 +271,8 @@ bool com_amdhv_AMDHVVm::init()
     __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELAXED);
     fFirstRun    = true;
     fHaveNextRip = false;
+    fHaveHltShadowTs = false;
+    fHltShadowTs = 0;
     fExecAbs     = 0;
 
     fLock = IOLockAlloc();
