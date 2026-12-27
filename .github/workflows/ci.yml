@@ -10,8 +10,8 @@ on:
 
 jobs:
   build-and-test:
-    # The kext is x86_64; plain macos-15 is arm64 and its hosted queue stalls.
-    runs-on: macos-15-intel
+    # The kext is x86_64; plain macos-26 is arm64, so use the Intel runner.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
 
