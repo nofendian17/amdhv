@@ -937,8 +937,8 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                  * Shadow latched with no deliverable pending event: clear it so the next VMRUN can
                  * make progress, but return the HLT exit to VZ (do not spin in-kernel). VZ may
                  * re-run HLT immediately after S3 if no timer/interrupt is pending (VZ-side storm),
-                 * but returning to VZ is required so VZ can inject interrupts. Rate-limit to 1ms to
-                 * avoid burning a host CPU while still letting VZ make progress/inject.
+                 * but returning to VZ is required so VZ can inject interrupts. Only a rapid
+                 * same-vCPU repeat pays a 1ms backoff; normal idle exits return without sleeping.
                  */
                 static volatile SInt32 hltLogged;
                 SInt32 hn = OSIncrementAtomic(&hltLogged) + 1;
@@ -953,9 +953,20 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 fVmcs.clearInterruptShadow();
                 v->control.intState &= ~1u;
                 AMDHV_STAT_INC(vmHltShadowReturns);
-                IOLockUnlock(fLock);
-                IOSleep(1);
-                IOLockLock(fLock);
+                /* Normal idle STI;HLT returns are milliseconds apart and must return immediately;
+                 * only a rapid same-vCPU storm pays the 1ms backoff. Timestamp after the sleep so
+                 * consecutive storm exits keep backing off. */
+                uint64_t hltNs = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time(), &hltNs);
+                if (amdhv::svm::hltShadowBackoff(fSleepEpoch != 0, fHaveHltShadowTs, fHltShadowTs, hltNs) ==
+                    amdhv::svm::HltShadowBackoff::Backoff) {
+                    IOLockUnlock(fLock);
+                    IOSleep(1);
+                    IOLockLock(fLock);
+                    absolutetime_to_nanoseconds(mach_absolute_time(), &hltNs);
+                }
+                fHaveHltShadowTs = true;
+                fHltShadowTs = hltNs;
                 break;
             }
             fVmcs.clearInterruptShadow();

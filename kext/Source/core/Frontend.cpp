@@ -288,6 +288,19 @@ inline void vcpuUnregisterLocked(HvVcpu *v)
 }
 void foldHostTscLossIntoClockLocked(HvVm *vm);   /* defined with the TSC traps below */
 
+/* Fast path for every trap: the VM-wide tscLock is only needed when the host TSC loss actually
+ * changed (a sleep/wake), not on the ordinary run path where it would serialise all vCPUs. */
+inline void foldHostTscLossIfChanged(HvVm *vm)
+{
+    const uint64_t hostTscLoss = amdhv::svm::hostTscLoss();
+    if (!amdhv::tsc::clockFoldPending(hostTscLoss,
+            __atomic_load_n(&vm->clockHostTscLoss, __ATOMIC_ACQUIRE)))
+        return;
+    IOLockLock(vm->tscLock);
+    foldHostTscLossIntoClockLocked(vm);
+    IOLockUnlock(vm->tscLock);
+}
+
 /* Live VMs, for the wake-time repair of every hv_tsc_clock() commpage copy. gTargetLock is the
  * outermost lock of the VM lifetime; tscLock is only taken after it has been released elsewhere,
  * so holding both here (target first) cannot invert with a vCPU or a sync trap. */
@@ -339,11 +352,9 @@ inline bool vcpuPin(HvVcpu *v)
          * wake, so a copy that has not been folded yet steps backwards by the time
          * since the previous wake; a client that turns that into a timer deadline
          * can lose the timer entirely. Fold before the caller uses the vCPU, not
-         * only in the first hv_vcpu_run after the wake.
+         * only in the first hv_vcpu_run after the wake; unchanged loss skips the lock.
          */
-        IOLockLock(vm->tscLock);
-        foldHostTscLossIntoClockLocked(vm);
-        IOLockUnlock(vm->tscLock);
+        foldHostTscLossIfChanged(vm);
     }
     return ok;
 }
@@ -456,7 +467,7 @@ HvVm *vmCreate(uint64_t *info, IOReturn *err)
         vmFree(vm);
         return nullptr;
     }
-    vm->clockHostTscLoss = amdhv::svm::hostTscLoss();
+    __atomic_store_n(&vm->clockHostTscLoss, amdhv::svm::hostTscLoss(), __ATOMIC_RELEASE);
 
     uint32_t fpStride = (xsaveBytes() + 63u) & ~63u;
     uint32_t roOffArr = roundPage(kRoFpOff + kMaxVcpus * fpStride);
@@ -1178,12 +1189,13 @@ kern_return_t tSetMsrAccess(void *target, uint64_t arg)
 void foldHostTscLossIntoClockLocked(HvVm *vm)
 {
     const uint64_t hostTscLoss = amdhv::svm::hostTscLoss();
-    if (hostTscLoss == vm->clockHostTscLoss)
+    const uint64_t applied = __atomic_load_n(&vm->clockHostTscLoss, __ATOMIC_ACQUIRE);
+    if (!amdhv::tsc::clockFoldPending(hostTscLoss, applied))
         return;
     uint64_t *clockAdjust = reinterpret_cast<uint64_t *>(vm->kva[2] + 8);
-    const uint64_t rebased = __atomic_load_n(clockAdjust, __ATOMIC_RELAXED) + (hostTscLoss - vm->clockHostTscLoss);
+    const uint64_t rebased = __atomic_load_n(clockAdjust, __ATOMIC_RELAXED) + (hostTscLoss - applied);
     __atomic_store_n(clockAdjust, rebased, __ATOMIC_RELEASE);
-    vm->clockHostTscLoss = hostTscLoss;
+    __atomic_store_n(&vm->clockHostTscLoss, hostTscLoss, __ATOMIC_RELEASE);
 }
 
 /** hv_vm_sync_tsc: the guest sees `tsc` now; every vCPU gets the same offset. */
@@ -1274,11 +1286,9 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     uint64_t *r8_15[8] = {&regs.r8, &regs.r9, &regs.r10, &regs.r11, &regs.r12, &regs.r13, &regs.r14, &regs.r15};
     for (unsigned i = 0; i < 8; i++)
         *r8_15[i] = *gprWord(v, R_R8 + i);
-    IOLockLock(v->vm->tscLock);
     const uint64_t flags = *reinterpret_cast<uint64_t *>(v->rw);   /* 0x01 slots, 0x04 MSRs, 0x08 misc; 0x20 XCR0, 0x40 DRs, 0x80 FP state, 0x100 TSC */
     const uint64_t tscGenAtEntry = v->vm->shared->tscSyncGeneration();
-    foldHostTscLossIntoClockLocked(v->vm);
-    IOLockUnlock(v->vm->tscLock);
+    foldHostTscLossIfChanged(v->vm);
     uint64_t dirty[2] = {*dirtyWord(v, 0), *dirtyWord(v, 1)};
     auto isDirty = [&](unsigned slot) { return (dirty[slot >> 6] >> (slot & 63)) & 1; };
     if (isDirty(kSlotRsp))
@@ -1330,23 +1340,30 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     /* hv_vcpu_set_tsc_relative: the framework records the requested value in the rw slice and sets
      * flag 0x100. The guest must read hv_tsc_clock() + value, and hv_tsc_clock() is rdtsc plus the
      * commpage's (adjust - base), so both terms go into the VMCB TSC offset. */
-    IOLockLock(v->vm->tscLock);
     const uint64_t tscGenNow = v->vm->shared->tscSyncGeneration();
     const amdhv::tsc::OffsetChoice tscChoice =
         amdhv::tsc::chooseOffset(flags, tscGenAtEntry, tscGenNow, cpu->tscSyncApplied());
     if (tscChoice == amdhv::tsc::OffsetChoice::Relative) {
-        const volatile uint64_t *comm = reinterpret_cast<const volatile uint64_t *>(v->vm->kva[2]);
-        const uint64_t rel = *reinterpret_cast<const uint64_t *>(v->rw + kRwTscRelative);
-        const uint64_t off = amdhv::tsc::guestOffset(comm[0], comm[1], rel);
-        IOReturn tr = cpu->vmcsWrite(0x2010, off);
-        if (tr != kIOReturnSuccess) {
-            static volatile SInt32 tscLogged;
-            if (OSIncrementAtomic(&tscLogged) < 3)
-                AMDHV_INFO("hv front end: TSC offset %#llx refused by the core (0x%x)", (unsigned long long)off,
-                         (unsigned)tr);
+        /* Only a relative TSC request needs the lock: normal runs and pending syncs (handled in
+         * the core's run loop) stay lock-free. Re-check the generation under the lock so a
+         * concurrent hv_vm_sync_tsc wins over the captured relative request. */
+        IOLockLock(v->vm->tscLock);
+        if (amdhv::tsc::chooseOffset(flags, tscGenAtEntry,
+                v->vm->shared->tscSyncGeneration(), cpu->tscSyncApplied()) ==
+            amdhv::tsc::OffsetChoice::Relative) {
+            const volatile uint64_t *comm = reinterpret_cast<const volatile uint64_t *>(v->vm->kva[2]);
+            const uint64_t rel = *reinterpret_cast<const uint64_t *>(v->rw + kRwTscRelative);
+            const uint64_t off = amdhv::tsc::guestOffset(comm[0], comm[1], rel);
+            IOReturn tr = cpu->vmcsWrite(0x2010, off);
+            if (tr != kIOReturnSuccess) {
+                static volatile SInt32 tscLogged;
+                if (OSIncrementAtomic(&tscLogged) < 3)
+                    AMDHV_INFO("hv front end: TSC offset %#llx refused by the core (0x%x)", (unsigned long long)off,
+                             (unsigned)tr);
+            }
         }
+        IOLockUnlock(v->vm->tscLock);
     }
-    IOLockUnlock(v->vm->tscLock);
     /* Debug registers (DR7 is a slot and went with the others). */
     if (flags & 0x40) {
         for (unsigned n = 0; n < 4; n++)

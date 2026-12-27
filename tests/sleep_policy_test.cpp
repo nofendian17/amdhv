@@ -107,6 +107,19 @@ int main()
         CHECK(hltShadowAction(hwExc, 1, 0x246) == HltShadowAction::ReturnToClient);
     }
 
+    /* Normal idle STI;HLT exits are spaced by the guest timer (milliseconds), so returning HLT to
+     * userspace must not sleep. The post-S3 VZ storm only exists after a suspend cycle has happened;
+     * on a fresh boot (epoch 0) there must never be a 1ms backoff even if two HLT exits are close. */
+    {
+        CHECK(hltShadowBackoff(false, false, 0, 0) == HltShadowBackoff::None);
+        CHECK(hltShadowBackoff(false, true, 1000000, 1100000) == HltShadowBackoff::None);  /* pre-S3: never sleep */
+        CHECK(hltShadowBackoff(true, false, 0, 0) == HltShadowBackoff::None);
+        CHECK(hltShadowBackoff(true, true, 1000000, 3000000) == HltShadowBackoff::None);     /* normal idle: 2ms */
+        CHECK(hltShadowBackoff(true, true, 1000000, 2000000) == HltShadowBackoff::None);     /* exactly 1ms */
+        CHECK(hltShadowBackoff(true, true, 1000000, 1100000) == HltShadowBackoff::Backoff);  /* storm: 100us */
+        CHECK(hltShadowBackoff(true, true, 2000000, 1000000) == HltShadowBackoff::None);     /* clock went back */
+    }
+
     /* ---- Apple's root-domain message sequences (IOPMrootDomain.cpp) ---- */
 
     /* Normal S3 with a full wake: WillSleep -> [power off] -> WillPowerOn -> HasPoweredOn. */

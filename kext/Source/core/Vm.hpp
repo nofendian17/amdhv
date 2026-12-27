@@ -282,6 +282,8 @@ private:
     amdhv::GuestGprs            fGprs;
     bool                      fFirstRun;
     bool                      fHaveNextRip;
+    bool                      fHaveHltShadowTs;  /* a shadowed HLT return has been observed */
+    uint64_t                  fHltShadowTs;      /* its time in ns, for storm-only backoff */
     uint64_t                  fExecAbs;          /* total time inside VMRUN, mach absolute units */
 };
 
