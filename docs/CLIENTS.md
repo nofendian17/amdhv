@@ -31,12 +31,15 @@ Observed results for the tested versions:
 | Android Studio emulator 37.3.10 | HVF | Android 17 AVD boots; ADB, input and network work |
 | QEMU 11.1.3 (`-accel hvf`) | HVF | Windows 10/11 reach Setup; Linux boots with `tsc=reliable` |
 
-**Latest retest — 2026-12-25, AMDHV 0.7.4 (UUID `C10A2BD6`):** **Kiri 0.3.4** (VZ) and **QEMU
-11.1.4 `-accel hvf`** passed. Kiri's fresh `alpine:latest` container printed `KIRI_GUEST_OK` (guest
-Linux 6.18.58, CPU flags without `pku`/`ospke`); QEMU's CirrOS 0.6.1 guest (2 vCPU) reached
-`cirros login:`. Failure counters remained 0. VirtualBox, Android, Docker Desktop and colima were
-unavailable on this host; see
-[SHIPPING.md §7](SHIPPING.md#7-client-retest-history) for the full matrix and exclusions.
+**Latest retest — 2026-12-29, AMDHV hot-path batch (0.7.6 stamps, UUIDs `60CD0F8F` / diagnostic
+`F9DA9F9B`):** **Kiri 0.3.4** (VZ) passed a 6-run nginx 1.26.2 `--no-cache` rebuild benchmark
+(median 43.05 s, per-build `vmExits` halved vs UUID `0A9D9262`); smoke and `--matrix` 79/79 passed
+with failure counters 0. Earlier, **2026-12-25, AMDHV 0.7.4 (UUID `C10A2BD6`):** **Kiri 0.3.4**
+(VZ) and **QEMU 11.1.4 `-accel hvf`** passed. Kiri's fresh `alpine:latest` container printed
+`KIRI_GUEST_OK` (guest Linux 6.18.58, CPU flags without `pku`/`ospke`); QEMU's CirrOS 0.6.1 guest
+(2 vCPU) reached `cirros login:`. VirtualBox, Android, Docker Desktop and colima were unavailable
+on this host; see [SHIPPING.md §7](SHIPPING.md#7-client-retest-history) for the full matrix and
+exclusions.
 
 For the low-level API surface, see [CAPABILITIES.md](CAPABILITIES.md), or run `build/amdhv-probe`
 on a live machine.

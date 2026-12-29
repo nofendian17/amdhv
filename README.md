@@ -6,7 +6,7 @@ AMDHV registers with XNU **in place of AppleHV** at boot, then maps Intel-flavou
 
 > **Experimental.** Test on a USB stick with its own OpenCore EFI first. Keep a working EFI **without** this kext. A kernel bug = panic.
 
-**Latest release:** v0.7.6 ([CHANGELOG](CHANGELOG.md)) · **Docs index:** [docs/README.md](docs/README.md)
+**Latest release:** v0.7.7 ([CHANGELOG](CHANGELOG.md)) · **Docs index:** [docs/README.md](docs/README.md)
 
 ## Quick start
 
@@ -42,7 +42,7 @@ Start the client **after boot** (`kern.hv_support=1`). Per-client guide: [docs/C
 | Android Studio emulator 37.3.10 | [docs/ANDROID_STUDIO.md](docs/ANDROID_STUDIO.md) | Android 17 boots; ADB/input/network OK |
 | QEMU 11.1.3 / 11.1.4 (`-accel hvf`) | [docs/QEMU.md](docs/QEMU.md) | Win10/11 reach Setup; Linux boots (`tsc=reliable`); 11.1.4 + CirrOS reached login |
 
-*Single-host observations, not official support.* Live API surface: `build/amdhv-probe` / [docs/CAPABILITIES.md](docs/CAPABILITIES.md). Latest retest (2026-12-25, 0.7.4): Kiri 0.3.4 and QEMU 11.1.4 passed; see [docs/CLIENTS.md](docs/CLIENTS.md).
+*Single-host observations, not official support.* Live API surface: `build/amdhv-probe` / [docs/CAPABILITIES.md](docs/CAPABILITIES.md). Latest retest: Kiri 0.3.4 (VZ) nginx rebuild benchmark on 2026-12-29 (hot-path batch), QEMU 11.1.4 on 2026-12-25; see [docs/CLIENTS.md](docs/CLIENTS.md).
 
 **Notes**
 - **Windows on QEMU:** press key at OVMF CD prompt or it falls to PXE/empty disk. Windows 11 needs `LabConfig` bypass (HVF does not support SMM). See [docs/QEMU.md](docs/QEMU.md).
