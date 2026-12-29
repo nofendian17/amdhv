@@ -210,7 +210,22 @@ static int cmd_stats(io_connect_t conn)
     P(vmLapicMmioTmrInit);
     P(vmLapicMmioTmrDiv);
     P(vmLapicMmioNpf);
+    P(vmInternalContinues);
+    P(vmNptGuardDrops);
+    P(vmExitCpuid);
+    P(vmExitMsr);
+    P(vmExitIoio);
+    P(vmExitHlt);
+    P(vmExitIntr);
+    P(vmExitVmcall);
+    P(vmExitCr);
+    P(vmExitOther);
 #undef P
+    for (unsigned b = 0; b < 64; b++) {
+        if (s.vmLapicMmioBucket[b])
+            printf("  vmLapicMmioBucket[%03x-%03x]: %llu\n", b * 0x40, b * 0x40 + 0x3f,
+                   (unsigned long long)s.vmLapicMmioBucket[b]);
+    }
     return 0;
 }
 

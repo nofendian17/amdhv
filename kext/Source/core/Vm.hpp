@@ -70,6 +70,10 @@ public:
      * range covering it, wire its chunk and install the chunk's pages. `skip` is the faulting vCPU
      * (not kicked). kIOReturnSuccess when the fault is handled and the guest should retry. */
     IOReturn faultInLazyGpa(com_amdhv_AMDHVVm *skip, uint32_t space, uint64_t gpa, uint32_t needPerm);
+    /* True when a lazily registered range of `space` covers `gpa`. Caller holds rw() for
+     * reading (VmRun's NptReadGuard). Lets the NPF path reject unregistered GPAs (e.g. the
+     * LAPIC MMIO page) without faultInLazyGpa()'s kick-all and write lock. */
+    bool     lazyCoversLocked(uint32_t space, uint64_t gpa);
 
     /* hv_vm_space_create / destroy. Extra address spaces are nested page table roots of their own. */
     IOReturn spaceCreate(uint32_t *id);
@@ -188,12 +192,17 @@ public:
 
     IOReturn getRegs(AMDHVRegs *out);
     IOReturn setRegs(const AMDHVRegs *in);
+    IOReturn getControlRegs(uint64_t *rsp, uint64_t *rip, uint64_t *rflags);
     IOReturn run(bool skipInstruction, AMDHVExit *out, uint64_t deadline = 0);
     IOReturn runEx(const AMDHVRunIn *in, AMDHVRunOut *out, uint64_t deadline = 0);            /* apply, run, report in one call */
 
     /* The Hypervisor.framework (VMX-shaped) view of the guest. */
     IOReturn vmcsRead(uint32_t field, uint64_t *value);
     IOReturn vmcsWrite(uint32_t field, uint64_t value);
+    /* Apply a batch of VMCS writes under one lock. Every write is attempted; `failed` counts
+     * the refused ones, `firstFailed` is the index of the first refusal and `firstRc` its IOReturn. */
+    IOReturn vmcsWriteMany(const AMDHVVmcsWrite *writes, uint32_t n, uint32_t *failed,
+                           uint32_t *firstFailed, IOReturn *firstRc);
 
     /* Guest x87/SSE/AVX/AVX-512 state and XCR0. */
     IOReturn msrOp(uint32_t op, uint32_t msr, uint64_t value, uint64_t *out);
@@ -223,6 +232,8 @@ public:
 
     IOReturn getFpu(AMDHVFpuState *out);
     IOReturn setFpu(const AMDHVFpuState *in);
+    /* Copy just the FP area (up to `cap` bytes) into dst and report XCR0; no intermediate buffer. */
+    IOReturn getFpuArea(void *dst, uint32_t cap, uint64_t *xcr0);
 
     /*
      * hv_vcpu_get_exec_time reads two words straight out of the read-only shared page (offset 0 and
@@ -240,6 +251,10 @@ private:
     uint64_t guestSpecCtrl() const;
     bool     writeGuestSpecCtrl(uint64_t value);
     bool     writeGuestPredCmd(uint64_t value);
+    IOReturn getRegsLocked(AMDHVRegs *out);
+    IOReturn setRegsLocked(const AMDHVRegs *in);
+    IOReturn vmcsWriteLocked(uint32_t field, uint64_t value);
+    IOReturn runLocked(bool skipInstruction, AMDHVExit *out, uint64_t deadline);
 
     IOLock                   *fLock;
     com_amdhv_AMDHVVmShared *fShared;

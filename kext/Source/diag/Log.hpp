@@ -20,11 +20,25 @@
 #include <stdint.h>
 #include <libkern/OSAtomic.h>
 #include "../../../include/AMDHVShared.h"
+#include "../arch/KernelDecls.hpp"
+#include "Stats.hpp"
 
 namespace amdhv {
 
 /* Defined in Log.cpp. */
 extern AMDHVStats gStats;
+
+namespace stats {
+/* Defined in Log.cpp: one cacheline-aligned counter block per CPU, plus overflow. */
+extern CpuCounters gCpuCounters[kNumBlocks];
+
+inline void add(unsigned field, int64_t n)
+{
+    int cpu = cpu_number();
+    unsigned block = (cpu >= 0 && static_cast<unsigned>(cpu) < kMaxCpus) ? static_cast<unsigned>(cpu) : kMaxCpus;
+    addAt(&gCpuCounters[block], field, n);
+}
+} // namespace stats
 
 namespace log {
 
@@ -42,9 +56,11 @@ uint32_t level();
 } // namespace log
 } // namespace amdhv
 
-/* Atomic bumps of the counters exposed by `amdhv-info stats`. */
-#define AMDHV_STAT_INC(field) OSIncrementAtomic64((volatile SInt64 *)&amdhv::gStats.field)
-#define AMDHV_STAT_ADD(field, n) OSAddAtomic64((SInt64)(n), (volatile SInt64 *)&amdhv::gStats.field)
+/* Per-CPU bumps of the counters exposed by `amdhv-info stats`; getStats() sums them. */
+#define AMDHV_STAT_INC(field) amdhv::stats::add(amdhv::stats::fieldIndexOf(offsetof(AMDHVStats, field)), 1)
+#define AMDHV_STAT_ADD(field, n) amdhv::stats::add(amdhv::stats::fieldIndexOf(offsetof(AMDHVStats, field)), (int64_t)(n))
+#define AMDHV_STAT_INC_LAPIC_BUCKET(off) \
+    amdhv::stats::add(amdhv::stats::fieldIndexOf(offsetof(AMDHVStats, vmLapicMmioBucket)) + amdhv::stats::lapicBucket(off), 1)
 
 #define AMDHV_ERR(...)   amdhv::log::write(AMDHV_LOG_ERROR, __VA_ARGS__)
 #define AMDHV_WARN(...)  amdhv::log::write(AMDHV_LOG_WARN, __VA_ARGS__)

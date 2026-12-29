@@ -12,6 +12,10 @@ namespace amdhv {
 
 AMDHVStats gStats;
 
+namespace stats {
+alignas(64) CpuCounters gCpuCounters[kNumBlocks];
+} // namespace stats
+
 namespace log {
 namespace {
 

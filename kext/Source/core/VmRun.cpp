@@ -14,6 +14,7 @@
 #include "RunDeadline.hpp"
 #include "SleepPolicy.hpp"
 #include "TlbPolicy.hpp"
+#include "TscAuxPolicy.hpp"
 #include "X86.hpp"
 #include "Log.hpp"
 #include "SVM.hpp"
@@ -86,10 +87,18 @@ static uint32_t classify(uint64_t code)
 
 IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t deadline)
 {
+    IOLockLock(fLock);
+    IOReturn rc = runLocked(skipInstruction, out, deadline);
+    IOLockUnlock(fLock);
+    return rc;
+}
+
+/* Caller holds fLock; it may be dropped and reacquired around sleeps, rescans and lazy faults. */
+IOReturn com_amdhv_AMDHVVm::runLocked(bool skipInstruction, AMDHVExit *out, uint64_t deadline)
+{
     IOReturn rc = kIOReturnSuccess;
     Vmcb *v = (Vmcb *)fVmcb.va;
 
-    IOLockLock(fLock);
     AMDHV_STAT_INC(vmRuns);
 
     /* --- Phase 1: pre-run bookkeeping (skip instruction / first-run trace) --- */
@@ -212,6 +221,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 takePendingEvent();
                 break;
             }
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;                        /* the resume finished: re-check and run */
         }
         if (needRescan) {             /* outside the page-table lock and with interrupts on: it runs a rendezvous and may allocate */
@@ -280,6 +290,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         if (__atomic_load_n(&fKick, __ATOMIC_ACQUIRE) && !injectionWaiting()) {   /* a kick that arrived before fRunCpu was visible */
             __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
             ml_set_interrupts_enabled(ints);
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;
         }
         if (!svm::activeOnAllUsable() && !rescanned) {
@@ -287,14 +298,17 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             ml_set_interrupts_enabled(ints);
             rescanned  = true;
             needRescan = true;
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;
         }
         if (!svm::activeOnAllUsable()) {
             __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
             ml_set_interrupts_enabled(ints);
             const svm::CpuWait wait = svm::cpuWait(svm::isSuspended(), svm::wantEnabled(), svm::stopping());
-            if (wait == svm::CpuWait::Suspended)
+            if (wait == svm::CpuWait::Suspended) {
+                AMDHV_STAT_INC(vmInternalContinues);
                 continue;                     /* the top of the loop waits for the resume */
+            }
             if (wait == svm::CpuWait::Rescan) {
                 /*
                  * The resume has not put every usable CPU back yet, or a CPU appeared late.
@@ -311,6 +325,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 rescanned  = false;
                 needRescan = true;
                 IOSleep(10);
+                AMDHV_STAT_INC(vmInternalContinues);
                 continue;
             }
             AMDHV_ERR("VmRun: SVM was turned off under us, not entering the guest");
@@ -327,11 +342,13 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             rescanned  = true;
             needRescan = true;
             AMDHV_INFO("VmRun: cpu %d was not known to the SVM code, rescanning", runCpu);
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;
         }
         if (svmFix == -3) {                   /* a suspend started between the check and here */
             __atomic_store_n(&fRunCpu, -1, __ATOMIC_RELEASE);
             ml_set_interrupts_enabled(ints);
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;                         /* the top of the loop waits for the resume */
         }
         if (svmFix < 0) {
@@ -407,11 +424,14 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         for (unsigned i = 0; i < 4; i++)
             amdhv_write_dr(i, fVmcs.dr(i));
 
-        /* RDTSCP reads IA32_TSC_AUX, which VMRUN does not switch: put the guest's value in for the run. */
-        uint64_t hostTscAux = 0;
+        /* RDTSCP reads IA32_TSC_AUX, which VMRUN does not switch: put the guest's value in for the run.
+         * Skip the WRMSR when the real MSR already holds it (macOS leaves TSC_AUX at 0). */
+        uint32_t hostTscAux = 0;
         if (fHasTscAux) {
-            hostTscAux = amdhv_rdmsr(amdhv::msr::MSR_TSC_AUX);
-            amdhv_wrmsr(amdhv::msr::MSR_TSC_AUX, fVmcs.tscAux());
+            hostTscAux = amdhv::tscaux::fromMsr(amdhv_rdmsr(amdhv::msr::MSR_TSC_AUX));
+            const uint32_t guestTscAux = static_cast<uint32_t>(fVmcs.tscAux());
+            if (amdhv::tscaux::needsSwap(hostTscAux, guestTscAux))
+                amdhv_wrmsr(amdhv::msr::MSR_TSC_AUX, guestTscAux);
         }
 
         /*
@@ -431,7 +451,9 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         if (fHasVmcbClean && fLastCpu != runCpu)
             fVmcs.markAllDirty();
         const uint64_t tlbGen = fShared->tlbGen();
-        const bool     forced = __atomic_exchange_n(&fForceTlbFlush, 0, __ATOMIC_ACQ_REL) != 0;
+        bool forced = false;
+        if (__atomic_load_n(&fForceTlbFlush, __ATOMIC_ACQUIRE) != 0)
+            forced = __atomic_exchange_n(&fForceTlbFlush, 0, __ATOMIC_ACQ_REL) != 0;
         const amdhv::vmcb::TlbState tlb = { fAsid != 0, fHasFlushByAsid, fAsidMode, fTlbGenSeen,
                                             tlbGen, forced, fLastCpu, runCpu };
         v->control.tlbCtl = amdhv::vmcb::tlbControl(tlb);
@@ -484,8 +506,13 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             amdhv_wrmsr(amdhv::msr::MSR_SPEC_CTRL, hostSpecCtrl);
 
         if (fHasTscAux) {
-            fVmcs.setTscAux(amdhv_rdmsr(amdhv::msr::MSR_TSC_AUX));
-            amdhv_wrmsr(amdhv::msr::MSR_TSC_AUX, hostTscAux);
+            const uint32_t currentTscAux = amdhv::tscaux::fromMsr(amdhv_rdmsr(amdhv::msr::MSR_TSC_AUX));
+            const amdhv::tscaux::RestorePlan plan =
+                amdhv::tscaux::planRestore(currentTscAux, hostTscAux, static_cast<uint32_t>(fVmcs.tscAux()));
+            if (plan.updateGuest)
+                fVmcs.setTscAux(plan.guest);
+            if (plan.restoreHost)
+                amdhv_wrmsr(amdhv::msr::MSR_TSC_AUX, hostTscAux);
         }
 
         for (unsigned i = 0; i < 4; i++)
@@ -548,6 +575,29 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 fVmcs.markAllClean();
         }
         AMDHV_STAT_INC(vmExits);
+        switch (code) {
+        case EXIT_CPUID:   AMDHV_STAT_INC(vmExitCpuid); break;
+        case EXIT_MSR:     AMDHV_STAT_INC(vmExitMsr); break;
+        case EXIT_IOIO:    AMDHV_STAT_INC(vmExitIoio); break;
+        case EXIT_HLT:     AMDHV_STAT_INC(vmExitHlt); break;
+        case EXIT_INTR:
+        case EXIT_NMI:     AMDHV_STAT_INC(vmExitIntr); break;
+        case EXIT_VMMCALL: AMDHV_STAT_INC(vmExitVmcall); break;
+        case 0x00: case 0x01: case 0x02: case 0x03:
+        case 0x04: case 0x05: case 0x06: case 0x07:
+        case 0x08: case 0x09: case 0x0a: case 0x0b:
+        case 0x0c: case 0x0d: case 0x0e: case 0x0f:
+        case 0x10: case 0x11: case 0x12: case 0x13:
+        case 0x14: case 0x15: case 0x16: case 0x17:
+        case 0x18: case 0x19: case 0x1a: case 0x1b:
+        case 0x1c: case 0x1d: case 0x1e: case 0x1f:
+            AMDHV_STAT_INC(vmExitCr); break; /* CR/DR/SEL access range */
+        default:
+            /* NPF and others counted as other; NPF already has vmNptFaults */
+            if (code != EXIT_NPF)
+                AMDHV_STAT_INC(vmExitOther);
+            break;
+        }
         /* PIO notifier: Apple suppresses the guest exit when a notifier matches and sends a Mach
          * message instead. Only OUT carries a value to report; an IN still goes to the client. */
         if (code == EXIT_IOIO && fShared->ionGroup() && !amdhv_ioio_is_in(v->control.exitInfo1)) {
@@ -558,6 +608,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 if (hv_io_notifier_grp_fire(fShared->ionGroup(), port, size, value) == KERN_SUCCESS &&
                     v->control.nextRip) {
                     v->save.rip = v->control.nextRip;    /* step over the matched OUT */
+                    AMDHV_STAT_INC(vmInternalContinues);
                     continue;
                 }
             }
@@ -572,6 +623,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
 
         if (code == EXIT_EXCP_MC) {
             reinjectInterruptedEvent();
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;
         }
         if (code == EXIT_EXCP_DB || code == EXIT_EXCP_AC) {
@@ -588,6 +640,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 v->control.eventInj    = eventInjFromVmx(INTR_VALID | (INTR_HW_EXC << 8) | vector |
                                                          (vectorHasErrorCode(vector) ? INTR_ERRCODE : 0), &software);
                 v->control.eventInjErr = 0;
+                AMDHV_STAT_INC(vmInternalContinues);
                 if (amdhv::run::expired(mach_absolute_time(), sliceDeadline)) {
                     timeslice = true;
                     if (deadlineIsStop)
@@ -614,6 +667,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             const uint32_t offL = amdhv::apic::mmioOffset(fault, 0xFEE00000ull);
             if (offL != 0xFFFFFFFFu) {
                 AMDHV_STAT_INC(vmLapicMmioNpf);
+                AMDHV_STAT_INC_LAPIC_BUCKET(offL);
                 switch (offL) {
                 case 0x0B0: AMDHV_STAT_INC(vmLapicMmioEoi);     break;
                 case 0x300: AMDHV_STAT_INC(vmLapicMmioIcr);     break;
@@ -716,6 +770,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                             break;
                         /* Same preservation as the lazy fault-in path: a transparent MMIO serve
                          * must not eat an event queued for this entry. */
+                        AMDHV_STAT_INC(vmInternalContinues);
                         if (!v->control.eventInj) {
                             if (savedEventInj) {
                                 v->control.eventInj    = savedEventInj;
@@ -752,6 +807,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                     stepOverMsrInstruction();
                 else
                     injectGeneralProtection();
+                AMDHV_STAT_INC(vmInternalContinues);
                 continue;
             }
         }
@@ -773,6 +829,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 fGprs.rdx   = 0;
             }
             stepOverMsrInstruction();
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;
         }
 
@@ -799,6 +856,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             v->save.rip  = v->control.nextRip ? v->control.nextRip
                                   : amdhv::rip::advanceRip(v->save.rip, v->control.insnLen);
             fHaveNextRip = false;
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;
         }
 
@@ -809,6 +867,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
          */
         if (code == 0x80 || (code >= 0x82 && code <= 0x86)) {
             v->control.eventInj = (1u << 31) | (3u << 8) | 6;
+            AMDHV_STAT_INC(vmInternalContinues);
             continue;
         }
 
@@ -816,6 +875,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             /* An event that was being delivered when the host interrupt came in must be injected again. */
             reinjectInterruptedEvent();
             /* The host needed the CPU. It has it now; run on unless the slice is over. */
+            AMDHV_STAT_INC(vmInternalContinues);
             if (amdhv::run::expired(mach_absolute_time(), sliceDeadline) && !injectionWaiting()) {
                 timeslice = true;
                 if (deadlineIsStop)
@@ -856,6 +916,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 v->control.intCtl = (v->control.intCtl & ~0xFFu) | (uint32_t)val;
                 v->save.rip       = v->control.nextRip;
                 reinjectInterruptedEvent();                 /* an event that was being delivered goes in again */
+                AMDHV_STAT_INC(vmInternalContinues);
                 if (val < fVmcs.tprThreshold()) {
                     timeslice = true;
                     syntheticReason = amdhv::vmx::VMX_TPR_BELOW_THRESHOLD;
@@ -886,18 +947,28 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
             const uint32_t need  = amdhv_npf_is_fetch(v->control.exitInfo1) ? amdhv::npt::PERM_X
                                    : amdhv_npf_is_write(v->control.exitInfo1) ? amdhv::npt::PERM_W
                                                                               : amdhv::npt::PERM_R;
-            nptGuard.release();
-            if (fShared->faultInLazyGpa(this, fSpace, fault, need) == kIOReturnSuccess) {
-                AMDHV_STAT_INC(vmNptFaults);
-                /* Still owed to the guest on re-entry: either the VMCB still holds it, or the
-                 * hardware moved it to exitIntInfo when delivery itself faulted (IDT read). */
-                if (savedEventInj) {
-                    v->control.eventInj    = savedEventInj;
-                    v->control.eventInjErr = savedEventInjErr;
-                } else {
-                    reinjectInterruptedEvent();
+            /*
+             * Check the lazy registrations while still holding the NPT read lock: a GPA with
+             * no registration (the LAPIC MMIO page on every APIC access, for instance) is an
+             * ordinary NPF exit for the client. Releasing the guard and calling faultInLazyGpa()
+             * there would kick every other vCPU and take the write lock just to find nothing.
+             */
+            if (fShared->lazyCoversLocked(fSpace, fault)) {
+                AMDHV_STAT_INC(vmNptGuardDrops);
+                nptGuard.release();
+                if (fShared->faultInLazyGpa(this, fSpace, fault, need) == kIOReturnSuccess) {
+                    AMDHV_STAT_INC(vmNptFaults);
+                    /* Still owed to the guest on re-entry: either the VMCB still holds it, or the
+                     * hardware moved it to exitIntInfo when delivery itself faulted (IDT read). */
+                    if (savedEventInj) {
+                        v->control.eventInj    = savedEventInj;
+                        v->control.eventInjErr = savedEventInjErr;
+                    } else {
+                        reinjectInterruptedEvent();
+                    }
+                    AMDHV_STAT_INC(vmInternalContinues);
+                    continue;    /* the faulting instruction did not advance: it re-executes installed */
                 }
-                continue;    /* the faulting instruction did not advance: it re-executes installed */
             }
         }
 
@@ -916,12 +987,14 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                  * blocks EVENTINJ delivery on the intercepted HLT. Emulate HLT completion and
                  * requeue the event for the next VMRUN (no VZ exit), otherwise VZ spins forever.
                  */
-                static volatile SInt32 sHltReinject;
-                const SInt32 n = OSIncrementAtomic(&sHltReinject) + 1;
-                if ((n <= 10 || (n % 5000) == 0) && amdhv::log::level() >= AMDHV_LOG_INFO)
-                    AMDHV_INFO("HLT reinject break #%d vcpu%u rip=%#llx vec=%#x",
-                               (int)n, fIndex, (unsigned long long)v->save.rip,
-                               (unsigned)(savedEventInj & 0xff));
+                if (amdhv::log::level() >= AMDHV_LOG_INFO) {
+                    static volatile SInt32 sHltReinject;
+                    const SInt32 n = OSIncrementAtomic(&sHltReinject) + 1;
+                    if (n <= 10 || (n % 5000) == 0)
+                        AMDHV_INFO("HLT reinject break #%d vcpu%u rip=%#llx vec=%#x",
+                                   (int)n, fIndex, (unsigned long long)v->save.rip,
+                                   (unsigned)(savedEventInj & 0xff));
+                }
                 fVmcs.clearInterruptShadow();
                 v->control.intState &= ~1u;
                 v->save.rip = v->control.nextRip ? v->control.nextRip
@@ -930,6 +1003,7 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                 v->control.eventInj    = savedEventInj;
                 v->control.eventInjErr = savedEventInjErr;
                 AMDHV_STAT_INC(vmHltReinjectExtInt); /* handled inside AMDHV; no VZ exit */
+                AMDHV_STAT_INC(vmInternalContinues);
                 continue;
             }
             if (action == amdhv::svm::HltShadowAction::ReturnToClient) {
@@ -940,33 +1014,38 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
                  * but returning to VZ is required so VZ can inject interrupts. Only a rapid
                  * same-vCPU repeat pays a 1ms backoff; normal idle exits return without sleeping.
                  */
-                static volatile SInt32 hltLogged;
-                SInt32 hn = OSIncrementAtomic(&hltLogged) + 1;
-                if ((hn <= 20 || (hn % 5000) == 0) && amdhv::log::level() >= AMDHV_LOG_DEBUG) {
-                    const uint64_t vmcs4824 = fVmcs.get(0x4824);
-                    AMDHV_DBG("HLT shadow exit #%d vcpu%u intState=%#x savedEventInj=%#x exitIntInfo=%#x vmcs4824=%#llx intCtl=%#x rip=%#llx rflags=%#llx",
-                              (int)hn, fIndex, (unsigned)v->control.intState, (unsigned)savedEventInj,
-                              (unsigned)v->control.exitIntInfo, (unsigned long long)vmcs4824,
-                              (unsigned)v->control.intCtl, (unsigned long long)v->save.rip,
-                              (unsigned long long)v->save.rflags);
+                if (amdhv::log::level() >= AMDHV_LOG_DEBUG) {
+                    static volatile SInt32 hltLogged;
+                    const SInt32 hn = OSIncrementAtomic(&hltLogged) + 1;
+                    if (hn <= 20 || (hn % 5000) == 0) {
+                        const uint64_t vmcs4824 = fVmcs.get(0x4824);
+                        AMDHV_DBG("HLT shadow exit #%d vcpu%u intState=%#x savedEventInj=%#x exitIntInfo=%#x vmcs4824=%#llx intCtl=%#x rip=%#llx rflags=%#llx",
+                                  (int)hn, fIndex, (unsigned)v->control.intState, (unsigned)savedEventInj,
+                                  (unsigned)v->control.exitIntInfo, (unsigned long long)vmcs4824,
+                                  (unsigned)v->control.intCtl, (unsigned long long)v->save.rip,
+                                  (unsigned long long)v->save.rflags);
+                    }
                 }
                 fVmcs.clearInterruptShadow();
                 v->control.intState &= ~1u;
                 AMDHV_STAT_INC(vmHltShadowReturns);
                 /* Normal idle STI;HLT returns are milliseconds apart and must return immediately;
-                 * only a rapid same-vCPU storm pays the 1ms backoff. Timestamp after the sleep so
-                 * consecutive storm exits keep backing off. */
-                uint64_t hltNs = 0;
-                absolutetime_to_nanoseconds(mach_absolute_time(), &hltNs);
-                if (amdhv::svm::hltShadowBackoff(fSleepEpoch != 0, fHaveHltShadowTs, fHltShadowTs, hltNs) ==
-                    amdhv::svm::HltShadowBackoff::Backoff) {
-                    IOLockUnlock(fLock);
-                    IOSleep(1);
-                    IOLockLock(fLock);
+                 * only a rapid same-vCPU storm after a wake pays the 1ms backoff. Timestamp after the
+                 * sleep so consecutive storm exits keep backing off; before a wake there is no
+                 * backoff at all, so skip the clock reads. */
+                if (fSleepEpoch != 0) {
+                    uint64_t hltNs = 0;
                     absolutetime_to_nanoseconds(mach_absolute_time(), &hltNs);
+                    if (amdhv::svm::hltShadowBackoff(true, fHaveHltShadowTs, fHltShadowTs, hltNs) ==
+                        amdhv::svm::HltShadowBackoff::Backoff) {
+                        IOLockUnlock(fLock);
+                        IOSleep(1);
+                        IOLockLock(fLock);
+                        absolutetime_to_nanoseconds(mach_absolute_time(), &hltNs);
+                    }
+                    fHaveHltShadowTs = true;
+                    fHltShadowTs = hltNs;
                 }
-                fHaveHltShadowTs = true;
-                fHltShadowTs = hltNs;
                 break;
             }
             fVmcs.clearInterruptShadow();
@@ -1012,7 +1091,6 @@ IOReturn com_amdhv_AMDHVVm::run(bool skipInstruction, AMDHVExit *out, uint64_t d
         }
     }
 
-    IOLockUnlock(fLock);
     return rc;
 }
 

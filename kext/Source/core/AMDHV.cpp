@@ -212,8 +212,9 @@ void com_amdhv_AMDHV::getInfo(AMDHVInfo *out)
 
 void com_amdhv_AMDHV::getStats(AMDHVStats *out)
 {
-    amdhv::gStats.logLevel = amdhv::log::level();
-    *out = amdhv::gStats;
+    AMDHVStats base = amdhv::gStats;
+    base.logLevel = amdhv::log::level();
+    amdhv::stats::aggregate(base, amdhv::stats::gCpuCounters, amdhv::stats::kNumBlocks, out);
 }
 
 bool com_amdhv_AMDHV::runSelfTest(uint32_t *ok, uint32_t *total)

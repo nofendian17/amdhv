@@ -30,6 +30,7 @@
 #include "HvReturnCodes.hpp"
 #include "SharedPageLayout.hpp"
 #include "HvVmObjects.hpp"
+#include "RunFieldLayout.hpp"
 
 /*
  * Native mode: the kext registers itself with xnu as the hypervisor provider, in the place of Apple's AppleHV, so that
@@ -545,6 +546,9 @@ volatile SInt32 gTraceCount[2][16];
  */
 void note(unsigned type, unsigned index, uint64_t arg)
 {
+    /* Statistics only feed the DEBUG trap trace; keep the hot path atomic-free otherwise. */
+    if (amdhv::log::level() < AMDHV_LOG_DEBUG)
+        return;
     SInt32 n = OSIncrementAtomic((volatile SInt32 *)&gTraceCount[type][index]) + 1;
     if (n <= 24 || (n % 1000) == 0)
         logTrap(type, index, arg, n);
@@ -705,6 +709,9 @@ kern_return_t tVcpuCreate(void *target, uint64_t arg)
         v->cpu->setApicModel(vm->apicAccel, &v->lapic, &vm->ioapic);
         /* HV_VCPU_ACCEL_RDPMC (hv_vcpu_options_t bit 0): default is RDPMC exiting on. */
         v->cpu->setRdpmcAccel((a.flags & 1) != 0);
+        uint64_t procCtls = 0;
+        if (v->cpu->vmcsRead(0x4002, &procCtls) == kIOReturnSuccess)
+            v->procCtls = procCtls;
     }
     IOLockLock(gTargetLock);
     IOLockLock(vm->lock);
@@ -910,11 +917,10 @@ constexpr unsigned R_XCR0 = 50, R_DR0 = 41, R_DR4 = 45, R_DR5 = 46, R_DR6 = 47; 
 /** The core's FP state and XCR0 into the page: the ro FP array (what hv_vcpu_read_fpstate reads) and the XCR0 register. */
 void fpuToPage(HvVcpu *v)
 {
-    v->cpu->getFpu(&v->fpu);
     uint8_t *dst = v->vm->kva[1] + kRoFpOff + v->id * v->vm->fpStride;
-    uint32_t n = v->fpu.size < v->vm->fpStride ? v->fpu.size : v->vm->fpStride;
-    bcopy(v->fpu.area, dst, n);
-    *gprWord(v, R_XCR0) = v->fpu.xcr0;
+    uint64_t xcr0 = 0;
+    v->cpu->getFpuArea(dst, v->vm->fpStride, &xcr0);
+    *gprWord(v, R_XCR0) = xcr0;
 }
 
 /* Thread trap 7: the client read a slot that is not valid in its cache: ask the SVM core for the field and put it there. */
@@ -937,6 +943,8 @@ kern_return_t tReadSlot(void *target, uint64_t slot)
         return hvFromIo(rc);
     *slotWord(v, (unsigned)slot) = val;
     markValid(v, (unsigned)slot);
+    if (field == 0x4002)
+        v->procCtls = val;
     return kHvOk;
 }
 
@@ -1227,13 +1235,14 @@ kern_return_t tVmSyncTsc(void *target, uint64_t tsc)
 /* The general registers live in the page, indexed by the framework's register number. */
 enum { R_RAX = 2, R_RCX = 3, R_RDX = 4, R_RBX = 5, R_RSI = 6, R_RDI = 7, R_RSP = 8, R_RBP = 9, R_R8 = 10, R_CR2 = 38, R_TPR = 49 };
 /* ---- thread traps: the VMRUN loop ---- */
-constexpr unsigned kSlotRsp = 75, kSlotRip = 76, kSlotRflags = 77;
 
-const uint32_t kRunFields[AMDHV_RUN_NFIELDS] = {
+constexpr uint32_t kRunFields[AMDHV_RUN_NFIELDS] = {
 #define AMDHV_X(enc) enc,
     AMDHV_RUN_FIELDS_LIST(AMDHV_X)
 #undef AMDHV_X
 };
+static_assert(kRunFields[0] == 0x4402, "vcpuRun reads the exit reason from fields[0]");
+constexpr unsigned kSlotRsp = 75, kSlotRip = 76, kSlotRflags = 77;
 
 /**
  * @brief Enter the guest for one vCPU through the framework trap.
@@ -1274,8 +1283,8 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     }
     v->cpuidPending = false;
 
-    AMDHVRegs regs;
-    cpu->getRegs(&regs);
+    AMDHVRegs regs = {};
+    cpu->getControlRegs(&regs.rsp, &regs.rip, &regs.rflags);
     regs.rax = *gprWord(v, R_RAX);
     regs.rcx = *gprWord(v, R_RCX);
     regs.rdx = *gprWord(v, R_RDX);
@@ -1298,22 +1307,65 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     if (isDirty(kSlotRflags))
         regs.rflags = *slotWord(v, kSlotRflags);
     unsigned rejected = 0;
-    for (unsigned slot = 1; slot < kCacheSlots; slot++) {
-        if (!isDirty(slot) || slot == kSlotRsp || slot == kSlotRip || slot == kSlotRflags)
-            continue;
-        uint32_t field = amdhv::hv::kSlotField[slot];
-        /* A field the SVM core does not model is skipped, not fatal: the framework accepts any write to a slot. */
-        if (field) {
-            IOReturn wr = cpu->vmcsWrite(field, *slotWord(v, slot));
-            if (wr != kIOReturnSuccess) {
-                rejected++;
-                static volatile SInt32 logged;
-                if (OSIncrementAtomic(&logged) < 20)    /* the framework told the client at write time; here the write is dropped, so say so */
-                    AMDHV_INFO("hv front end: VMCS write refused by the core: field %#x slot %u value %#llx (0x%x)", field, slot,
-                             *slotWord(v, slot), wr);
+    AMDHVVmcsWrite batch[8];
+    unsigned batchN = 0;
+    auto flushBatch = [&]() {
+        if (!batchN)
+            return;
+        uint32_t failed = 0, firstFailed = 0;
+        IOReturn firstRc = kIOReturnSuccess;
+        cpu->vmcsWriteMany(batch, batchN, &failed, &firstFailed, &firstRc);
+        if (failed) {
+            rejected += failed;
+            static volatile SInt32 logged;
+            if (OSIncrementAtomic(&logged) < 20)
+                AMDHV_INFO("hv front end: VMCS write refused by the core: field %#x value %#llx (0x%x, %u of %u in batch)",
+                         batch[firstFailed].field, (unsigned long long)batch[firstFailed].value, firstRc, failed, batchN);
+        }
+        batchN = 0;
+    };
+    auto queueWrite = [&](uint32_t field, uint64_t value) {
+        batch[batchN].field = field;
+        batch[batchN].value = value;
+        if (++batchN == 8)
+            flushBatch();
+    };
+    const uint64_t dirtyMask[2] = {
+        dirty[0] & ~(1ull << 0), /* slot 0 unused */
+        dirty[1] & ((1ull << (kCacheSlots - 64)) - 1ull)
+    };
+    for (unsigned w = 0; w < 2; w++) {
+        uint64_t bits = dirtyMask[w];
+        /* RSP/RIP/RFLAGS are consumed above; never write them as generic VMCS slots. */
+        if (w == 1)
+            bits &= ~((1ull << (kSlotRsp - 64)) | (1ull << (kSlotRip - 64)) | (1ull << (kSlotRflags - 64)));
+        while (bits) {
+            const unsigned bit = (unsigned)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            const unsigned slot = w * 64 + bit;
+            const uint32_t field = amdhv::hv::kSlotField[slot];
+            if (!field)
+                continue;
+            const uint64_t value = *slotWord(v, slot);
+            if (field == 0x4002) {
+                /* Handle separately so the cached processor controls stay coherent. */
+                flushBatch();
+                IOReturn wr = cpu->vmcsWrite(field, value);
+                if (wr == kIOReturnSuccess)
+                    v->procCtls = value;
+                else {
+                    rejected++;
+                    static volatile SInt32 logged;
+                    if (OSIncrementAtomic(&logged) < 20)
+                        AMDHV_INFO("hv front end: VMCS write refused by the core: field %#x slot %u value %#llx (0x%x)", field, slot,
+                                 (unsigned long long)value, wr);
+                }
+                continue;
             }
+            queueWrite(field, value);
         }
     }
+    flushBatch();
     if (rejected && v->id == 0)
         AMDHV_DBG("hv front end: %u VMCS writes were not accepted by the core", rejected);
     *dirtyWord(v, 0) = 0;
@@ -1416,6 +1468,8 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     {
         uint64_t procCtls = 0;
         const bool haveCtls = cpu->vmcsRead(0x4002, &procCtls) == kIOReturnSuccess;
+        if (haveCtls)
+            v->procCtls = procCtls;
         if (haveCtls && !v->tprLogged && (procCtls & (1u << 21)) && !(procCtls & (1u << 19))) {
             v->tprLogged = true;
             AMDHV_INFO("hv front end: vcpu%u of this client uses the TPR shadow (processor controls %#llx)", v->id, (unsigned long long)procCtls);
@@ -1493,10 +1547,10 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     }
 
     /* Sampled run-exit log for debugging stalled guests without flooding the default INFO ring. */
-    {
+    if (amdhv::log::level() >= AMDHV_LOG_DEBUG) {
         static volatile SInt32 runs;
         SInt32 n = OSIncrementAtomic(&runs) + 1;
-        if ((n <= 120 || (n % 5000) == 0) && amdhv::log::level() >= AMDHV_LOG_DEBUG) {
+        if (n <= 120 || (n % 5000) == 0) {
             uint64_t reason = 0, qual = 0, ilen = 0, intr = 0, cr0 = 0;
             for (unsigned i = 0; i < AMDHV_RUN_NFIELDS; i++) {
                 const uint64_t f = v->out.fields[i];
@@ -1517,10 +1571,8 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
         }
     }
     {
-        uint64_t exitReason = 0;
-        for (unsigned i = 0; i < AMDHV_RUN_NFIELDS; i++)
-            if (kRunFields[i] == 0x4402)
-                exitReason = v->out.fields[i];
+        /* AMDHV_RUN_FIELDS_LIST starts with the exit reason (0x4402): index 0. */
+        const uint64_t exitReason = v->out.fields[0];
         if ((exitReason & 0xFFFF) == 10) {
             v->cpuidPending = true;
             v->cpuidLeaf = (uint32_t)v->out.regs.rax;
@@ -1564,28 +1616,20 @@ static kern_return_t vcpuRun(void *target, uint64_t deadline)
     for (unsigned i = 0; i < 8; i++)
         *gprWord(v, R_R8 + i) = *or8_15[i];
     *slotWord(v, kSlotRsp) = o.rsp;
-    markValid(v, kSlotRsp);
     *slotWord(v, kSlotRip) = o.rip;
-    markValid(v, kSlotRip);
     *slotWord(v, kSlotRflags) = o.rflags;
-    markValid(v, kSlotRflags);
+    /* CR2 and TPR are registers in the page, not VMCS slots (indices 17/11 in AMDHV_RUN_FIELDS_LIST). */
+    v->cr2Page = v->out.fields[17];
+    *gprWord(v, R_CR2) = v->cr2Page;
+    v->tprPage = (v->out.fields[11] & 0xF) << 4;
+    *gprWord(v, R_TPR) = v->tprPage;
     for (unsigned i = 0; i < AMDHV_RUN_NFIELDS; i++) {
-        uint32_t enc = kRunFields[i];
-        uint64_t val = v->out.fields[i];
-        if (enc == 0xF000) {
-            *gprWord(v, R_CR2) = val;                  /* CR2 and TPR are registers in the page, not VMCS slots */
-            v->cr2Page = val;
-        } else if (enc == 0xF004) {
-            *gprWord(v, R_TPR) = (val & 0xF) << 4;
-            v->tprPage = (val & 0xF) << 4;
-        } else if ((enc >> 1) < amdhv::hv::kFieldSlotCount) {
-            unsigned slot = amdhv::hv::kFieldSlot[enc >> 1];
-            if (slot && slot < kCacheSlots) {
-                *slotWord(v, slot) = val;
-                markValid(v, slot);
-            }
-        }
+        const unsigned slot = amdhv::hv::kRunFieldSlot[i];
+        if (slot)
+            *slotWord(v, slot) = v->out.fields[i];
     }
+    *validWord(v, 0) = amdhv::hv::kRunOutputValid0;
+    *validWord(v, 1) = amdhv::hv::kRunOutputValid1;
     return kHvOk;
 }
 
