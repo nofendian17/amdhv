@@ -19,19 +19,19 @@ action by itself** — each stage needs a human decision.
 
 | Gate | Evidence | Status |
 | --- | --- | --- |
-| Host tests | `make test`: 25/25 (includes `cpuid_policy_test`, expanded `exitinfo_test`, post-wake HLT and lock-free TSC cases) | Green |
-| Kext build | Representative performance-fix build (stamped 0.7.5, UUID `D4B4726B`) loaded after the 2026-12-27 reboot; 404/404 imports resolve | Green |
+| Host tests | `make test`: 29/29 (includes `stats_test`, `tsc_aux_policy_test`, `run_field_layout_test`, `lazy_lookup_test`, `cpuid_policy_test`, expanded `exitinfo_test`, post-wake HLT and lock-free TSC cases) | Green |
+| Kext build | Release build in `build/AMDHV.kext` (stamped 0.7.7, UUID `E7532821`); loaded hot-path/diagnostic builds (stamped 0.7.6, UUIDs `60CD0F8F` / `F9DA9F9B`) after the 2026-12-29 reboot; 404/404 imports resolve | Green |
 | Public API probe | `amdhv-probe`: 79 of 79 functions observed; `--matrix`: 79 of 79 | Green |
 | APIC surface | `--apic`: 27 `ok` / 32 + 4 setup/teardown `ok`, plus 5 expected `HV_ERROR` answers from the event-specific exit helpers it probes; `--apic-inject` reaches all three handlers; `--apic-run` reaches RIP `0x1200` | Green (verified 2026-12-25) |
 | PIO notifier | `--pio-notifier`: add/remove `ok`, `OUT` suppressed, Mach message `addr=3f8 size=1 value=42` | Green (verified 2026-12-25) |
 | Exit info | Live 2026-12-25: `--exitinfo` all six `HV_ERROR` with no event; `--exitinfo-mmio` code 7 + value `0x10000`, code 4 + `vec=0x30`; `--exitinfo-init` code 2 bitmap `0x1000`, code 3 bitmap `0x1000`/RIP `0x8000`; `--exitinfo-gp` code 5/vector `0xd`/valid 1/err 0/restart 0; `--apic-mmio-paging` code 7 `0x55`/RIP `0x1006` then code 4 `0x30`/RIP `0x1016` | Green |
 | Guest CPUID filtering | Live 2026-12-25 `--cpuid-mask`: leaf 7.0 ECX `0xffffffe7`, Fn8000_0007 EDX `0xf7ffffff`, Fn8000_000A EDX `0x14e9`, unrelated leaves unchanged; `cpuid_policy_test` host coverage | Green |
 | Guest delivery | `--apic-run`: IRQ0 → vector `0x30`, exit at `RIP 0x1200` | Green (verified 2026-12-25) |
-| Smoke | `amdhv-smoke`: `PASS` | Green (verified 2026-12-27) |
+| Smoke | `amdhv-smoke`: `PASS` | Green (verified 2026-12-29) |
 | Host sanity | `amdhv-info info`: SVM active 12/12, 32768 ASIDs; `selftest`: 12 of 12 CPUs ok | Green (verified 2026-12-27) |
-| Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 after the 2026-12-27 performance validation | Green |
-| Repository state | Latest tag `v0.7.6` (2026-12-27); GitHub release `AMDHV v0.7.6` ships the Docker Desktop / Virtualization.framework performance regression fix (the 2026-12-27 live build was stamped 0.7.5, UUID `D4B4726B`). | **Published** |
-| Client re-test | 2026-11-23 0.3.0 (§7); 2026-11-28 0.5.0 covered tests/probe/selftest; 2026-12-06 0.6.0 added a live VZ guest across S3; **2026-12-27 Docker Desktop 4.103.0 (VZ) PASS on the performance fix**; 2026-12-25 0.7.4 retest: Kiri 0.3.4 (VZ) and QEMU 11.1.4 `-accel hvf` (CirrOS) PASS (§7) | **Partial** — VirtualBox, Android and colima unavailable; `kiri raw run` excluded (local disk lock) |
+| Failure counters | `vmInvalidExits`, `assertFailures`, `enableFailures`, `vmFpuMismatches` = 0 after the 2026-12-29 hot-path validation | Green |
+| Repository state | Tag `v0.7.7` (2026-12-29) marks the hot-path batch and diagnostic counters; the Release workflow builds the GitHub release assets from that tag. | **Release prepared** |
+| Client re-test | 2026-11-23 0.3.0 (§7); 2026-11-28 0.5.0 covered tests/probe/selftest; 2026-12-06 0.6.0 added a live VZ guest across S3; **2026-12-27 Docker Desktop 4.103.0 (VZ) PASS on the performance fix**; **2026-12-28 Kiri 0.3.4 (VZ) LAPIC-NPF fast-path benchmark PASS**; **2026-12-29 Kiri 0.3.4 (VZ) hot-path nginx benchmark PASS**; 2026-12-25 0.7.4 retest: Kiri 0.3.4 (VZ) and QEMU 11.1.4 `-accel hvf` (CirrOS) PASS (§7) | **Partial** — VirtualBox, Android and colima unavailable; `kiri raw run` excluded (local disk lock) |
 
 The `v*` tag is the source of truth for the version. `kext/Makefile` writes it into the built
 `Info.plist`; the value committed in `kext/Info.plist` is only a fallback for source archives
@@ -57,7 +57,7 @@ both states in CI terms: the full probe runs with the default VM, `--apic*` runs
 
 ## 3. Staged rollout
 
-The steps are version-agnostic. Let `<tag>` be the release tag you are shipping (latest: `v0.7.6`).
+The steps are version-agnostic. Let `<tag>` be the release tag you are shipping (latest: `v0.7.7`).
 
 1. **Merge and tag.** Merge the release PR into `main`, confirm `git describe --tags --abbrev=0`
    shows the intended `v*` tag, and check that `CHANGELOG.md` has a matching section. The kext
@@ -110,6 +110,19 @@ No data migration is involved — guest disks belong to the clients, not AMDHV.
 - [ ] Documentation updated: README boot-args table, CAPABILITIES, COMPATIBILITY_CHECKLIST, APIC_PENDING
 
 ## 7. Client retest history
+
+### 2026-12-29 — AMDHV 0.7.6 hot-path build (UUID `60CD0F8F`, diagnostic `F9DA9F9B`)
+
+The kext validated in this run was stamped `0.7.6` (UUID `60CD0F8F`); `v0.7.7` releases that code
+with the updated version stamp. The diagnostic build `F9DA9F9B` adds exit-reason and LAPIC MMIO
+offset counters on top of the same hot path.
+
+| Client | Result | Evidence |
+| --- | --- | --- |
+| Kiri 0.3.4 (VZ) | **Pass** | nginx 1.26.2 source rebuild (`docker buildx build --no-cache`, 3 configure/make passes): 6 runs on `60CD0F8F`, median 43.05 s (range 40.63-83.02 s, one outlier); per-build median `vmExits` +1.11M vs +2.16M on `0A9D9262`. Diagnostic `F9DA9F9B`: 3 runs 34.98-38.09 s, `amdhv-smoke` PASS, `amdhv-probe --matrix` 79/79, failure counters 0. LAPIC NPF histogram: `0x080-0x0BF`, `0x300-0x33F`, `0x380-0x3BF` dominate (~88% already handled by the opt-in in-kernel APIC handler). |
+| Docker Desktop 4.103.0 (VZ) | **Not re-tested** | Last live pass was the 2026-12-27 performance fix (below); this batch changes the run path and counters only. |
+| QEMU 11.1.4 `-accel hvf` | **Not re-tested** | Last live pass was the 2026-12-25 compatibility build (below). |
+| S3 wake | **Policy tests only** | Live suspend/resume was last exercised on 2026-12-06; this run did not suspend the host. |
 
 ### 2026-12-27 — AMDHV 0.7.5 performance-fix build (UUID `D4B4726B`)
 

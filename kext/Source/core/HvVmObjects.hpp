@@ -52,6 +52,7 @@ struct HvVcpu {
     amdhv::apic::LapicState lapic;  /* in-kernel APIC state of this vCPU */
     uint64_t applied[144];          /* last value handed to the core for each MSR cache index */
     uint8_t  appliedKnown[144];
+    uint64_t procCtls;              /* cached VMCS processor-based controls (0x4002) for NMI-window check */
 };
 
 struct HvVm {

@@ -5,6 +5,79 @@ semantic versioning. The `v*` git tag is the release version: `kext/Makefile` st
 built `Info.plist`. The value committed in `kext/Info.plist` is only a fallback for source archives
 made with `git archive`, which have no tag metadata.
 
+## [0.7.7] — 2026-12-29
+
+### Added
+
+- **Exit-reason and continuation counters:** `AMDHVStats` gains `vmInternalContinues`,
+  `vmNptGuardDrops`, and per-exit-reason counters (`vmExitCpuid`, `vmExitMsr`, `vmExitIoio`,
+  `vmExitHlt`, `vmExitIntr`, `vmExitVmcall`, `vmExitCr`, `vmExitOther`), printed by
+  `amdhv-info stats`. They separate exits served inside the kext from exits returned to the client.
+- **LAPIC MMIO offset histogram:** `vmLapicMmioBucket[64]` records LAPIC MMIO NPF faults in 64-byte
+  buckets (`offset >> 6`); `amdhv-info stats` prints only nonzero buckets. `AMDHVStats` grows from
+  37 to 111 `uint64_t` fields; host tests assert the new ABI size.
+
+### Performance
+
+- **Per-CPU stats counters:** `AMDHV_STAT_INC`/`AMDHV_STAT_ADD` now bump cacheline-aligned per-CPU
+  blocks (`kext/Source/diag/Stats.hpp`) instead of one shared `AMDHVStats`. `getStats()` aggregates
+  them. Removes the cross-CPU cacheline bounce on every guest exit. `vmEventInjLast` stays on the
+  global base so its last-value semantics survive aggregation.
+- **TSC_AUX swap skip:** the pre-run WRMSR of `IA32_TSC_AUX` is skipped when the host value already
+  equals the guest shadow (`kext/Source/policy/TscAuxPolicy.hpp`). macOS leaves TSC_AUX at 0 and the
+  guest starts at 0, so the common case costs no WRMSR.
+- **Cached VMCS controls and direct run-field readback:** `VmcsState` caches the control words and
+  shadow slot indices it re-reads per exit (`applyControls`, `tprShadowActive`, `recordExit`), and
+  `readRunFields()` fills the 55-field run output straight from the VMCB instead of 55 `read()`
+  calls. `runEx()` now holds `fLock` once across the whole set-regs / writes / run / get-regs /
+  read-fields sequence.
+- **Front-end run path:** `vcpuRun` reads only RSP/RIP/RFLAGS from the core (`getControlRegs`) and
+  takes the GPRs from the shared page; dirty VMCS slots are scanned with `__builtin_ctzll` and
+  written in batches of 8 (`vmcsWriteMany`) under one lock; the processor-controls word (0x4002) is
+  cached on the vCPU for the NMI-window check; the post-run output writes the valid-bit masks as two
+  constants (`kRunOutputValid0/1`) instead of 55 read-modify-writes, and `fpuToPage` copies the FPU
+  area straight into the shared page (`getFpuArea`) without the 3 KiB intermediate.
+- **NPF lazy fast path:** `faultInLazyGpa()` is only entered when the GPA is inside a lazy region
+  (`lazyCoversLocked`, checked under the existing NPT read lock), so the LAPIC-MMIO storm no longer
+  takes the write lock and kicks every vCPU.
+
+### Measured
+
+- Reference workload: nginx 1.26.2 source build (`./configure && make -j4`) inside the Kiri VZ
+  guest, `docker buildx build --no-cache` on builder `kiri`, 6 runs on kext UUID `60CD0F8F`.
+  Wall-clock median **43.05 s** (range 40.63-83.02 s; the 83 s run is an outlier). The prior
+  measurement on UUID `0A9D9262` (NPF fix only) was a median **47.23 s** total / **28.78 s** compile
+  layer, so the quick-win batch sits inside run-to-run noise and is kept for the exit-path work it
+  removes, not for a wall-clock win.
+- Per-build counter medians on `60CD0F8F`: `vmRuns` +617,792, `vmExits` +1,105,648,
+  `vmNptFaults` +446,818, `vmLapicMmioNpf` +426,864, `vmHltShadowReturns` +130,415. Versus the
+  `0A9D9262` build (`vmRuns` +675,806, `vmExits` +2,158,850, `vmNptFaults` +484,141) the exit count
+  roughly halved. `enableFailures`, `assertFailures`, `vmInvalidExits`, and `vmFpuMismatches` stayed
+  0 (`vmMapFailures` unchanged at its expected baseline of 1).
+- Diagnostic build `F9DA9F9B` (same hot path plus the new counters), 3 nginx rebuild runs: wall
+  **34.98-38.09 s**, `vmExits` 1.69-2.08 M/run. Exit breakdown: `vmExitIntr` 822k-1.19M (host
+  interrupts continued in-kernel), `vmLapicMmioNpf` 666k-756k, `vmExitHlt` 179k-200k.
+  `vmInternalContinues` matched `vmExitIntr` almost exactly. LAPIC NPF buckets were dominated by
+  offsets `0x080-0x0BF` (~232k/run, EOI/TPR), `0x300-0x33F` (~242k/run, ICR/LVT timer), and
+  `0x380-0x3BF` (~210k/run, timer init/current). About 88% cumulative LAPIC NPF hits already exist
+  in the in-kernel APIC handler, which is gated on `fApicAccel` (`amdhv_apic=1` **and** the client
+  requesting `HV_VM_ACCEL_APIC`). The default `amdhv_apic=0` keeps VZ's APIC model in userspace;
+  serving those offsets in-kernel without opt-in would desynchronize APIC state, so the default
+  stays unchanged.
+
+### Tests
+
+- `make test`: 29/29 (adds `stats_test`, `tsc_aux_policy_test`, `run_field_layout_test`).
+  `run_field_layout_test` cross-checks the front end's run-field slot table and valid masks against
+  `HvSlots.hpp` and `AMDHVShared.h`, so a slot renumber fails the build instead of silently serving
+  stale exit data. Kext build is clean under `-Wall -Wextra` (fixed a `-Wshadow` local name in
+  `Stats.hpp`); only the SDK linker deployment-version warnings remain.
+- Live 2026-12-29 validation on UUID `60CD0F8F` (0.7.6 stamp): `amdhv-smoke` PASS,
+  `amdhv-probe --matrix` 79/79, symbol check 404/404, `sysctl kern.hv_support=1`.
+- Diagnostic build UUID `F9DA9F9B` loaded after the 2026-12-29 reboot: `amdhv-smoke` PASS,
+  `amdhv-probe --matrix` 79/79; `enableFailures`, `assertFailures`, `vmInvalidExits`,
+  `vmFpuMismatches` all 0.
+
 ## [0.7.6] — 2026-12-27
 
 ### Fixed

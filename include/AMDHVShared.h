@@ -151,6 +151,17 @@ typedef struct AMDHVStats {
     uint64_t vmLapicMmioTmrLvt;   /* LAPIC MMIO NPF offset 0x320 (LVT timer) */
     uint64_t vmLapicMmioTmrInit;  /* LAPIC MMIO NPF offset 0x380 (initial count) */
     uint64_t vmLapicMmioTmrDiv;   /* LAPIC MMIO NPF offset 0x3E0 (divide config) */
+    uint64_t vmInternalContinues; /* run-loop continues that re-enter the guest without returning to the client */
+    uint64_t vmNptGuardDrops;     /* times the NPT read guard was released before a lazy fault-in */
+    uint64_t vmExitCpuid;         /* VMEXIT_CPUID */
+    uint64_t vmExitMsr;           /* VMEXIT_MSR */
+    uint64_t vmExitIoio;          /* VMEXIT_IOIO */
+    uint64_t vmExitHlt;           /* VMEXIT_HLT */
+    uint64_t vmExitIntr;          /* VMEXIT_INTR / VINTR */
+    uint64_t vmExitVmcall;        /* VMEXIT_VMMCALL */
+    uint64_t vmExitCr;            /* CR access exits */
+    uint64_t vmExitOther;         /* other exit reasons */
+    uint64_t vmLapicMmioBucket[64]; /* LAPIC MMIO NPF offsets, 64-byte buckets (offset >> 6) */
 } AMDHVStats;
 
 /*
@@ -303,7 +314,7 @@ typedef struct AMDHVLogChunk {
 
 /* Compile-time size checks that work in both C and C++. */
 typedef char amdhv_assert_log_chunk_size[(sizeof(AMDHVLogChunk) == AMDHV_LOG_CHUNK_SIZE) ? 1 : -1];
-typedef char amdhv_assert_stats_size[(sizeof(AMDHVStats) == 37 * sizeof(uint64_t)) ? 1 : -1];
+typedef char amdhv_assert_stats_size[(sizeof(AMDHVStats) == 111 * sizeof(uint64_t)) ? 1 : -1];
 typedef char amdhv_assert_regs_size[(sizeof(AMDHVRegs) == 18 * sizeof(uint64_t)) ? 1 : -1];
 typedef char amdhv_assert_fpu_size[(sizeof(AMDHVFpuState) == 16 + AMDHV_FPU_AREA_MAX) ? 1 : -1];
 typedef char amdhv_assert_exit_size[(sizeof(AMDHVExit) == 48) ? 1 : -1];

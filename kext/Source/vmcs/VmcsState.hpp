@@ -17,6 +17,7 @@
 
 #include <string.h>
 
+#include "../../../include/AMDHVShared.h"
 #include "CleanBits.hpp"
 #include "RipAdvance.hpp"
 #include "MsrMap.hpp"
@@ -164,11 +165,19 @@ static inline uint32_t eventInjFromVmx(uint32_t info, bool *isSoftware)
 
 class VmcsState {
 public:
-    VmcsState() : fVmcb(nullptr), fTprShadow(true) { memset(fShadow, 0, sizeof(fShadow)); memset(fDr, 0, sizeof(fDr)); }
-    explicit VmcsState(amdhv::vmcb::Vmcb *vmcb) : fVmcb(vmcb), fTprShadow(true) { memset(fShadow, 0, sizeof(fShadow)); memset(fDr, 0, sizeof(fDr)); }
+    VmcsState() : fVmcb(nullptr), fTprShadow(true) { init(); }
+    explicit VmcsState(amdhv::vmcb::Vmcb *vmcb) : fVmcb(vmcb), fTprShadow(true) { init(); }
 
     void attach(amdhv::vmcb::Vmcb *vmcb) { fVmcb = vmcb; }
-    void reset() { memset(fShadow, 0, sizeof(fShadow)); memset(fDr, 0, sizeof(fDr)); fTscAux = 0; }
+    void reset()
+    {
+        memset(fShadow, 0, sizeof(fShadow));
+        memset(fDr, 0, sizeof(fDr));
+        fTscAux = 0;
+        fCpuBased = fCpuBased2 = fExcBitmap = fTprThreshold = 0;
+        fCr0Mask = fCr4Mask = 0;
+        fVmEntryControls = fVmEntryIrqInfo = fVmEntryExcError = fVmEntryInstrLen = 0;
+    }
 
     /*
      * VMCB clean bits. The caller marks all groups clean after a successful VMRUN, and markAllDirty()
@@ -204,6 +213,19 @@ public:
         int idx = fieldIndex(enc);
         if (idx < 0 && !isExtField(enc))
             return R_INVALID_FIELD;
+        switch (enc) {
+        case F_CPU_BASED:       *out = fCpuBased;       return R_OK;
+        case F_CPU_BASED2:      *out = fCpuBased2;      return R_OK;
+        case F_EXC_BITMAP:      *out = fExcBitmap;      return R_OK;
+        case F_TPR_THRESHOLD:   *out = fTprThreshold;   return R_OK;
+        case F_CR0_MASK:        *out = fCr0Mask;        return R_OK;
+        case F_CR4_MASK:        *out = fCr4Mask;        return R_OK;
+        case F_VMENTRY_CONTROLS: *out = fVmEntryControls; return R_OK;
+        case F_VMENTRY_IRQ_INFO: *out = fVmEntryIrqInfo;  return R_OK;
+        case F_VMENTRY_EXC_ERROR: *out = fVmEntryExcError; return R_OK;
+        case F_VMENTRY_INSTR_LEN: *out = fVmEntryInstrLen; return R_OK;
+        default: break;
+        }
         StateMap m = mapField(enc);
         switch (m.kind) {
         case KIND_EXT_DR:
@@ -215,8 +237,6 @@ public:
                 v |= fShadow[idx] & CR4_VMXE;
             else if (enc == F_GUEST_CR0)
                 v |= fShadow[idx] & CR0_NW;
-            else if (enc == F_EXC_BITMAP)
-                v = fShadow[idx];
             *out = v & mask(fieldBytes(enc));
             return R_OK;
         }
@@ -250,18 +270,20 @@ public:
 
     Result write(uint32_t enc, uint64_t value)
     {
+        if (enc != F_GUEST_SS_AR && enc != F_GUEST_CR0 && enc != F_GUEST_RFLAGS)
+            return store(enc, value);
         const uint64_t cplModeBefore = cplModeBits();
         const Result r = store(enc, value);
         if (r != R_OK)
             return r;
         if (enc == F_GUEST_SS_AR)
             setCpl(intelCpl(fVmcb->save.cr0, fVmcb->save.rflags, ((uint32_t)value & SEG_DPL_MASK) >> 5));
-        else if ((enc == F_GUEST_CR0 || enc == F_GUEST_RFLAGS) && cplModeBits() != cplModeBefore)
+        else if (cplModeBits() != cplModeBefore)
             setCpl(intelCpl(fVmcb->save.cr0, fVmcb->save.rflags, (fVmcb->save.ss.attrib & SEG_DPL_MASK) >> 5));
         return r;
     }
 
-    bool clientInterceptsException(unsigned vector) const { return vector < 32 && ((get(F_EXC_BITMAP) >> vector) & 1); }
+    bool clientInterceptsException(unsigned vector) const { return vector < 32 && ((fExcBitmap >> vector) & 1); }
 
     /* An intercepted instruction that the VMM will complete/skip (HLT, MWAIT, ...) consumes the
      * one-instruction interrupt shadow, but SVM may leave VMCB interrupt shadow latched across the
@@ -269,7 +291,7 @@ public:
     void clearInterruptShadow()
     {
         fVmcb->control.intState &= ~1u;     /* SVM VMCB interrupt shadow (bit 0) */
-        const int idx = fieldIndex(F_GUEST_INTERRUPTIBILITY);
+        const int idx = fSlot[S_INT];
         if (idx >= 0)
             fShadow[idx] &= ~3ull;          /* VMX interruptibility: STI/MOV-SS only */
     }
@@ -291,6 +313,65 @@ public:
     }
 
 private:
+    enum ShadowSlot : unsigned {
+        S_INT = 0,
+        S_ACTIVITY,
+        S_CR0,
+        S_CR4,
+        S_VMENTRY_IRQ_INFO,
+        S_RO_EXIT_REASON,
+        S_RO_QUALIFICATION,
+        S_RO_INSTR_LEN,
+        S_RO_IRQ_INFO,
+        S_RO_IRQ_ERROR,
+        S_RO_GUEST_PHYS,
+        S_RO_GUEST_LIN_ADDR,
+        S_RO_IDT_INFO,
+        S_RO_IDT_ERROR,
+        S_COUNT
+    };
+
+    void init()
+    {
+        memset(fShadow, 0, sizeof(fShadow));
+        memset(fDr, 0, sizeof(fDr));
+        fTscAux = 0;
+        fCpuBased = fCpuBased2 = fExcBitmap = fTprThreshold = 0;
+        fCr0Mask = fCr4Mask = 0;
+        fVmEntryControls = fVmEntryIrqInfo = fVmEntryExcError = fVmEntryInstrLen = 0;
+        fSlot[S_INT]              = fieldIndex(F_GUEST_INTERRUPTIBILITY);
+        fSlot[S_ACTIVITY]         = fieldIndex(F_GUEST_ACTIVITY);
+        fSlot[S_CR0]              = fieldIndex(F_GUEST_CR0);
+        fSlot[S_CR4]              = fieldIndex(F_GUEST_CR4);
+        fSlot[S_VMENTRY_IRQ_INFO] = fieldIndex(F_VMENTRY_IRQ_INFO);
+        fSlot[S_RO_EXIT_REASON]   = fieldIndex(F_RO_EXIT_REASON);
+        fSlot[S_RO_QUALIFICATION] = fieldIndex(F_RO_QUALIFICATION);
+        fSlot[S_RO_INSTR_LEN]     = fieldIndex(F_RO_INSTR_LEN);
+        fSlot[S_RO_IRQ_INFO]      = fieldIndex(F_RO_IRQ_INFO);
+        fSlot[S_RO_IRQ_ERROR]     = fieldIndex(F_RO_IRQ_ERROR);
+        fSlot[S_RO_GUEST_PHYS]    = fieldIndex(F_RO_GUEST_PHYS);
+        fSlot[S_RO_GUEST_LIN_ADDR] = fieldIndex(F_RO_GUEST_LIN_ADDR);
+        fSlot[S_RO_IDT_INFO]      = fieldIndex(F_RO_IDT_INFO);
+        fSlot[S_RO_IDT_ERROR]     = fieldIndex(F_RO_IDT_ERROR);
+    }
+
+    void cacheValue(uint32_t enc, uint64_t value)
+    {
+        switch (enc) {
+        case F_CPU_BASED:         fCpuBased = (uint32_t)value;        break;
+        case F_CPU_BASED2:        fCpuBased2 = (uint32_t)value;       break;
+        case F_EXC_BITMAP:        fExcBitmap = (uint32_t)value;       break;
+        case F_TPR_THRESHOLD:     fTprThreshold = (uint32_t)value;    break;
+        case F_CR0_MASK:          fCr0Mask = value;                   break;
+        case F_CR4_MASK:          fCr4Mask = value;                   break;
+        case F_VMENTRY_CONTROLS:  fVmEntryControls = (uint32_t)value; break;
+        case F_VMENTRY_IRQ_INFO:  fVmEntryIrqInfo = (uint32_t)value;  break;
+        case F_VMENTRY_EXC_ERROR: fVmEntryExcError = (uint32_t)value; break;
+        case F_VMENTRY_INSTR_LEN: fVmEntryInstrLen = (uint32_t)value; break;
+        default: break;
+        }
+    }
+
     Result store(uint32_t enc, uint64_t value)
     {
         int idx = fieldIndex(enc);
@@ -298,6 +379,7 @@ private:
             return R_INVALID_FIELD;
         StateMap m = mapField(enc);
         value &= mask(fieldBytes(enc));
+        const uint64_t stored = value;
         /* A control field only accepts the bits AMDHV advertises (or the compatibility no-ops). Refusing the write is
          * better than shadowing a feature the kext cannot honour: the front end logs it, and a client that read the
          * capability word never sets those bits in the first place. */
@@ -320,6 +402,7 @@ private:
                 value |= kHostInterceptedExceptions;
             }
             storeBytes(m.vmcbOff, m.vmcbSize, value);
+            cacheValue(enc, stored);
             return R_OK;
         case KIND_SEG_AR:
             storeBytes(m.vmcbOff, 2, attribFromAr((uint32_t)value));
@@ -331,7 +414,6 @@ private:
             return R_READ_ONLY;
         case KIND_SHADOW:
         default:
-            fShadow[idx] = value;
             if (enc == F_GUEST_INTERRUPTIBILITY) {
                 /*
                  * Drop STI/MOV-SS shadow (VMX bits 0-1). SVM HLT intercepts do not retire the
@@ -341,9 +423,9 @@ private:
                  */
                 value &= ~3ull;
                 fVmcb->control.intState &= ~1u;
-                fShadow[idx] = value;
-                return R_OK;
             }
+            fShadow[idx] = value;
+            cacheValue(enc, stored);
             return R_OK;
         }
     }
@@ -362,11 +444,10 @@ public:
     /* The client uses the TPR shadow and has left CR8 accesses to the hardware (CR8-load exiting off). */
     bool tprShadowActive() const
     {
-        const uint32_t cpu = (uint32_t)get(F_CPU_BASED);
-        return (cpu & CPU_TPR_SHADOW) && !(cpu & CPU_CR8_LOAD_EXIT);
+        return (fCpuBased & CPU_TPR_SHADOW) && !(fCpuBased & CPU_CR8_LOAD_EXIT);
     }
     /* TPR threshold, bits 3:0 (the class of the interrupt that waits for a lower TPR); 0 means "never exit". */
-    uint32_t tprThreshold() const { return (uint32_t)get(F_TPR_THRESHOLD) & 0xF; }
+    uint32_t tprThreshold() const { return fTprThreshold & 0xF; }
 
     /* Convenience for the kext's own use. */
     uint64_t get(uint32_t enc) const { uint64_t v = 0; read(enc, &v); return v; }
@@ -379,8 +460,8 @@ public:
     {
         using namespace amdhv::vmcb;
         Control &c = fVmcb->control;
-        const uint32_t cpu  = (uint32_t)get(F_CPU_BASED);
-        const uint32_t cpu2 = (uint32_t)get(F_CPU_BASED2);
+        const uint32_t cpu  = fCpuBased;
+        const uint32_t cpu2 = fCpuBased2;
 
         /* Always: host interrupts, NMI/SMI/INIT, triple fault, CPUID and INVD (VMX always exits on both). */
         uint32_t v3 = V3_INTR | V3_NMI | V3_SMI | V3_INIT | V3_CPUID | V3_INVD | V3_SHUTDOWN;
@@ -413,12 +494,12 @@ public:
          * exit, except while the client has a TPR threshold set: then the write is intercepted so Vm::run can compare
          * the new TPR with the threshold (Intel exits with "TPR below threshold" at that point).
          */
-        if (tprShadowActive() && tprThreshold())
+        if (tprShadowActive() && (fTprThreshold & 0xF))
             cr |= 1u << (16 + 8);
-        const uint64_t cr0Mask = get(F_CR0_MASK);
+        const uint64_t cr0Mask = fCr0Mask;
         if (cr0Mask & (CR0_TS | CR0_MP)) cr |= 1u << (16 + 0);
         else if (cr0Mask)                v3 |= V3_CR0_SEL_WRITE;
-        if (get(F_CR4_MASK)) cr |= 1u << (16 + 4);
+        if (fCr4Mask) cr |= 1u << (16 + 4);
 
         /* Interrupt window: ask the CPU for a virtual interrupt and exit when the guest can take it. */
         if (cpu & CPU_INTR_WINDOW) {
@@ -445,7 +526,7 @@ public:
         c.interceptCr   = cr;
         c.interceptDr   = (cpu & CPU_MOV_DR_EXIT) ? 0xFFFFFFFFu : 0;
         /* interceptExc is the client's exception bitmap (F_EXC_BITMAP maps onto it) plus the host's own vectors. */
-        c.interceptExc = (uint32_t)get(F_EXC_BITMAP) | kHostInterceptedExceptions;
+        c.interceptExc = fExcBitmap | kHostInterceptedExceptions;
         if (oldV3 != c.interceptVec3 || oldV4 != c.interceptVec4 ||
             oldCr != c.interceptCr || oldDr != c.interceptDr || oldExc != c.interceptExc ||
             oldPfc != c.pauseFilterCount || oldPft != c.pauseFilterThresh)
@@ -454,7 +535,7 @@ public:
         /* The EFER.LMA bit follows the "IA-32e mode guest" entry control, like VM entry does. */
         const uint64_t oldEfer = fVmcb->save.efer;
         uint64_t efer = oldEfer | EFER_SVME;
-        if (get(F_VMENTRY_CONTROLS) & ENTRY_IA32E_GUEST) efer |= EFER_LMA; else efer &= ~EFER_LMA;
+        if (fVmEntryControls & ENTRY_IA32E_GUEST) efer |= EFER_LMA; else efer &= ~EFER_LMA;
         if (efer != oldEfer) {
             fVmcb->save.efer = efer;
             markDirty(CLEAN_CR);
@@ -464,13 +545,17 @@ public:
 
         /* Event injection. */
         bool soft = false;
-        uint32_t ev = eventInjFromVmx((uint32_t)get(F_VMENTRY_IRQ_INFO), &soft);
+        uint32_t ev = eventInjFromVmx(fVmEntryIrqInfo, &soft);
         c.eventInj    = ev;
-        c.eventInjErr = (uint32_t)get(F_VMENTRY_EXC_ERROR);
+        c.eventInjErr = fVmEntryExcError;
         if (ev && soft)
-            c.nextRip = amdhv::rip::advanceRip(fVmcb->save.rip, get(F_VMENTRY_INSTR_LEN));
+            c.nextRip = amdhv::rip::advanceRip(fVmcb->save.rip, fVmEntryInstrLen);
         /* Like VM entry: the valid bit is consumed, the event is injected once. */
-        set(F_VMENTRY_IRQ_INFO, get(F_VMENTRY_IRQ_INFO) & ~(1ull << 31));
+        const uint32_t irqInfo = fVmEntryIrqInfo & ~(1u << 31);
+        fVmEntryIrqInfo = irqInfo;
+        const int irqIdx = fSlot[S_VMENTRY_IRQ_INFO];
+        if (irqIdx >= 0)
+            fShadow[irqIdx] = irqInfo;
     }
 
     /*
@@ -493,17 +578,91 @@ public:
         if (!ok)
             return false;
 
-        set(F_RO_EXIT_REASON, out.reason);
-        set(F_RO_QUALIFICATION, out.qual);
-        set(F_RO_INSTR_LEN, out.instrLen);
-        set(F_RO_IRQ_INFO, out.intrInfo);
-        set(F_RO_IRQ_ERROR, out.intrError);
-        set(F_RO_GUEST_PHYS, out.gpa);
-        set(F_RO_GUEST_LIN_ADDR, out.guestLinear);
+        setSlot(S_RO_EXIT_REASON, F_RO_EXIT_REASON, out.reason);
+        setSlot(S_RO_QUALIFICATION, F_RO_QUALIFICATION, out.qual);
+        setSlot(S_RO_INSTR_LEN, F_RO_INSTR_LEN, out.instrLen);
+        setSlot(S_RO_IRQ_INFO, F_RO_IRQ_INFO, out.intrInfo);
+        setSlot(S_RO_IRQ_ERROR, F_RO_IRQ_ERROR, out.intrError);
+        setSlot(S_RO_GUEST_PHYS, F_RO_GUEST_PHYS, out.gpa);
+        setSlot(S_RO_GUEST_LIN_ADDR, F_RO_GUEST_LIN_ADDR, out.guestLinear);
         /* Interrupted event delivery: SVM's EXITINTINFO has the same layout as VMX's IDT-vectoring information. */
-        set(F_RO_IDT_INFO, fVmcb->control.exitIntInfo);
-        set(F_RO_IDT_ERROR, fVmcb->control.exitIntInfoErr);
+        setSlot(S_RO_IDT_INFO, F_RO_IDT_INFO, fVmcb->control.exitIntInfo);
+        setSlot(S_RO_IDT_ERROR, F_RO_IDT_ERROR, fVmcb->control.exitIntInfoErr);
         return true;
+    }
+
+    /* Fill the 55 VMCS fields returned by every run (AMDHV_RUN_FIELDS_LIST order) straight from
+     * the VMCB and shadow, avoiding a fieldIndex+mapField lookup per field. */
+    void readRunFields(uint64_t *out) const
+    {
+        using namespace amdhv::vmcb;
+        static_assert(AMDHV_RUN_NFIELDS == 55, "readRunFields covers the run field list");
+        out[0]  = shadowSlot(S_RO_EXIT_REASON);
+        out[1]  = shadowSlot(S_RO_QUALIFICATION);
+        out[2]  = shadowSlot(S_RO_INSTR_LEN);
+        out[3]  = shadowSlot(S_RO_IRQ_INFO);
+        out[4]  = shadowSlot(S_RO_IRQ_ERROR);
+        out[5]  = shadowSlot(S_RO_IDT_INFO);
+        out[6]  = shadowSlot(S_RO_IDT_ERROR);
+        out[7]  = shadowSlot(S_RO_GUEST_PHYS);
+        out[8]  = shadowSlot(S_RO_GUEST_LIN_ADDR);
+        out[9]  = shadowSlot(S_INT) & ~3ull;
+        out[10] = shadowSlot(S_ACTIVITY);
+        out[11] = loadBytes(AMDHV_CTL_OFF(intCtl), 1);
+        out[12] = loadBytes(AMDHV_SAVE_OFF(cr0), 8) | (shadowSlot(S_CR0) & CR0_NW);
+        out[13] = loadBytes(AMDHV_SAVE_OFF(cr3), 8);
+        out[14] = loadBytes(AMDHV_SAVE_OFF(cr4), 8) | (shadowSlot(S_CR4) & CR4_VMXE);
+        out[15] = loadBytes(AMDHV_SAVE_OFF(efer), 8) & ~EFER_SVME;
+        out[16] = loadBytes(AMDHV_SAVE_OFF(dr7), 8);
+        out[17] = loadBytes(AMDHV_SAVE_OFF(cr2), 8);
+        out[18] = fCpuBased;
+
+        /* Segment selectors. */
+        out[19] = loadBytes(AMDHV_SAVE_OFF(es) + offsetof(Seg, selector), 2);
+        out[20] = loadBytes(AMDHV_SAVE_OFF(cs) + offsetof(Seg, selector), 2);
+        out[21] = loadBytes(AMDHV_SAVE_OFF(ss) + offsetof(Seg, selector), 2);
+        out[22] = loadBytes(AMDHV_SAVE_OFF(ds) + offsetof(Seg, selector), 2);
+        out[23] = loadBytes(AMDHV_SAVE_OFF(fs) + offsetof(Seg, selector), 2);
+        out[24] = loadBytes(AMDHV_SAVE_OFF(gs) + offsetof(Seg, selector), 2);
+        out[25] = loadBytes(AMDHV_SAVE_OFF(ldtr) + offsetof(Seg, selector), 2);
+        out[26] = loadBytes(AMDHV_SAVE_OFF(tr) + offsetof(Seg, selector), 2);
+
+        /* Segment limits, GDTR/IDTR limits. */
+        out[27] = loadBytes(AMDHV_SAVE_OFF(es) + offsetof(Seg, limit), 4);
+        out[28] = loadBytes(AMDHV_SAVE_OFF(cs) + offsetof(Seg, limit), 4);
+        out[29] = loadBytes(AMDHV_SAVE_OFF(ss) + offsetof(Seg, limit), 4);
+        out[30] = loadBytes(AMDHV_SAVE_OFF(ds) + offsetof(Seg, limit), 4);
+        out[31] = loadBytes(AMDHV_SAVE_OFF(fs) + offsetof(Seg, limit), 4);
+        out[32] = loadBytes(AMDHV_SAVE_OFF(gs) + offsetof(Seg, limit), 4);
+        out[33] = loadBytes(AMDHV_SAVE_OFF(ldtr) + offsetof(Seg, limit), 4);
+        out[34] = loadBytes(AMDHV_SAVE_OFF(tr) + offsetof(Seg, limit), 4);
+        out[35] = loadBytes(AMDHV_SAVE_OFF(gdtr) + offsetof(Seg, limit), 4);
+        out[36] = loadBytes(AMDHV_SAVE_OFF(idtr) + offsetof(Seg, limit), 4);
+
+        /* Segment access rights (SS gets its DPL from the VMCB CPL, like read()). */
+        out[37] = arFromAttrib((uint16_t)loadBytes(AMDHV_SAVE_OFF(es) + offsetof(Seg, attrib), 2));
+        out[38] = arFromAttrib((uint16_t)loadBytes(AMDHV_SAVE_OFF(cs) + offsetof(Seg, attrib), 2));
+        {
+            uint32_t ar = arFromAttrib((uint16_t)loadBytes(AMDHV_SAVE_OFF(ss) + offsetof(Seg, attrib), 2));
+            out[39] = (ar & ~SEG_DPL_MASK) | ((uint32_t)fVmcb->save.cpl << 5);
+        }
+        out[40] = arFromAttrib((uint16_t)loadBytes(AMDHV_SAVE_OFF(ds) + offsetof(Seg, attrib), 2));
+        out[41] = arFromAttrib((uint16_t)loadBytes(AMDHV_SAVE_OFF(fs) + offsetof(Seg, attrib), 2));
+        out[42] = arFromAttrib((uint16_t)loadBytes(AMDHV_SAVE_OFF(gs) + offsetof(Seg, attrib), 2));
+        out[43] = arFromAttrib((uint16_t)loadBytes(AMDHV_SAVE_OFF(ldtr) + offsetof(Seg, attrib), 2));
+        out[44] = arFromAttrib((uint16_t)loadBytes(AMDHV_SAVE_OFF(tr) + offsetof(Seg, attrib), 2));
+
+        /* Segment and descriptor-table bases. */
+        out[45] = loadBytes(AMDHV_SAVE_OFF(es) + offsetof(Seg, base), 8);
+        out[46] = loadBytes(AMDHV_SAVE_OFF(cs) + offsetof(Seg, base), 8);
+        out[47] = loadBytes(AMDHV_SAVE_OFF(ss) + offsetof(Seg, base), 8);
+        out[48] = loadBytes(AMDHV_SAVE_OFF(ds) + offsetof(Seg, base), 8);
+        out[49] = loadBytes(AMDHV_SAVE_OFF(fs) + offsetof(Seg, base), 8);
+        out[50] = loadBytes(AMDHV_SAVE_OFF(gs) + offsetof(Seg, base), 8);
+        out[51] = loadBytes(AMDHV_SAVE_OFF(ldtr) + offsetof(Seg, base), 8);
+        out[52] = loadBytes(AMDHV_SAVE_OFF(tr) + offsetof(Seg, base), 8);
+        out[53] = loadBytes(AMDHV_SAVE_OFF(gdtr) + offsetof(Seg, base), 8);
+        out[54] = loadBytes(AMDHV_SAVE_OFF(idtr) + offsetof(Seg, base), 8);
     }
 
     /*
@@ -563,13 +722,13 @@ public:
      */
     void recordSynthetic(uint32_t reason, uint32_t idtInfo = 0, uint32_t idtError = 0)
     {
-        set(F_RO_EXIT_REASON, reason);
-        set(F_RO_QUALIFICATION, 0);
-        set(F_RO_INSTR_LEN, 0);
-        set(F_RO_IRQ_INFO, 0);
-        set(F_RO_IRQ_ERROR, 0);
-        set(F_RO_IDT_INFO, idtInfo);
-        set(F_RO_IDT_ERROR, idtError);
+        setSlot(S_RO_EXIT_REASON, F_RO_EXIT_REASON, reason);
+        setSlot(S_RO_QUALIFICATION, F_RO_QUALIFICATION, 0);
+        setSlot(S_RO_INSTR_LEN, F_RO_INSTR_LEN, 0);
+        setSlot(S_RO_IRQ_INFO, F_RO_IRQ_INFO, 0);
+        setSlot(S_RO_IRQ_ERROR, F_RO_IRQ_ERROR, 0);
+        setSlot(S_RO_IDT_INFO, F_RO_IDT_INFO, idtInfo);
+        setSlot(S_RO_IDT_ERROR, F_RO_IDT_ERROR, idtError);
     }
 
 private:
@@ -592,21 +751,48 @@ private:
             fVmcb->control.clean &= ~(1u << bit);
     }
 
+    uint64_t shadowSlot(ShadowSlot slot) const
+    {
+        const int idx = fSlot[slot];
+        return idx >= 0 ? fShadow[idx] : 0;
+    }
+
+    void setSlot(ShadowSlot slot, uint32_t enc, uint64_t v)
+    {
+        const int idx = fSlot[slot];
+        if (idx >= 0)
+            fShadow[idx] = v & mask(fieldBytes(enc));
+    }
+
     void set(uint32_t enc, uint64_t v)
     {
         int idx = fieldIndex(enc);
-        if (idx >= 0)
-            fShadow[idx] = v & mask(fieldBytes(enc));
+        if (idx >= 0) {
+            const uint64_t masked = v & mask(fieldBytes(enc));
+            fShadow[idx] = masked;
+            cacheValue(enc, masked);
+        }
     }
 
     amdhv::vmcb::Vmcb *fVmcb;
     uint64_t         fShadow[kNumFields];
     uint64_t         fDr[4];
+    int              fSlot[S_COUNT];
     uint64_t         fTscAux = 0;
     uint64_t         fHostTscLoss = 0;
     bool             fTprShadow;
     bool             fPauseFilter = false;
     bool             fPauseThresh = false;
+    uint32_t         fCpuBased = 0;
+    uint32_t         fCpuBased2 = 0;
+    uint32_t         fExcBitmap = 0;
+    uint32_t         fTprThreshold = 0;
+    uint64_t         fCr0Mask = 0;
+    uint64_t         fCr4Mask = 0;
+    uint32_t         fVmEntryControls = 0;
+    uint32_t         fVmEntryIrqInfo = 0;
+    uint32_t         fVmEntryExcError = 0;
+    uint32_t         fVmEntryInstrLen = 0;
 };
 
 } // namespace vmx

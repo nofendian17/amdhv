@@ -74,6 +74,27 @@ returns during normal operation, plus the VM-wide `tscLock` on the normal run pa
 the backoff to post-suspend wakes (`sleepEpoch != 0`) and skips `tscLock` when host TSC loss is
 unchanged. See [CHANGELOG.md](../CHANGELOG.md).
 
+## 6. Hot-path batch check (v0.7.7)
+
+The v0.7.7 hot-path batch (per-CPU stats, TSC_AUX swap skip, cached VMCS controls, batched
+dirty-slot writes, LAPIC-NPF lazy coverage check) was measured on the same Kiri VZ guest with an
+nginx 1.26.2 source rebuild (`docker buildx build --no-cache`, 3 configure/make passes):
+
+| Metric (per build) | Prior UUID `0A9D9262` | v0.7.7 hot-path batch (`60CD0F8F`) |
+| --- | ---: | ---: |
+| Wall median | 47.23 s | **43.05 s** (range 40.63-83.02 s; 83 s outlier) |
+| `vmExits` | ~2.16M | **~1.11M** |
+| `vmRuns` | ~676k | **~618k** |
+| `vmNptFaults` | ~484k | **~447k** |
+| `vmLapicMmioNpf` | ~635k | **~427k** |
+
+The wall-clock difference sits inside run-to-run noise; the exit-path reduction is the measured
+gain. The diagnostic build (`F9DA9F9B`) shows the remaining LAPIC MMIO NPF exits come from EOI/TPR,
+ICR/LVT and timer-init offsets that the in-kernel APIC handler already covers, but that handler
+stays opt-in (`amdhv_apic=1` plus a client requesting `HV_VM_ACCEL_APIC`). With the default
+`amdhv_apic=0`, VZ keeps its userspace APIC model; the default is unchanged. See
+[CHANGELOG.md](../CHANGELOG.md).
+
 ## Troubleshooting
 
 | symptom | cause and fix |

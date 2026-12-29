@@ -484,9 +484,17 @@ void com_amdhv_AMDHVVm::resetLocked(uint16_t cs, uint16_t ip)
     }
 }
 
-IOReturn com_amdhv_AMDHVVm::getRegs(AMDHVRegs *out)
+static inline IOReturn vmcsResultIo(amdhv::vmx::Result r)
 {
-    IOLockLock(fLock);
+    switch (r) {
+    case amdhv::vmx::R_OK:        return kIOReturnSuccess;
+    case amdhv::vmx::R_READ_ONLY: return kIOReturnNotWritable;
+    default:                      return kIOReturnBadArgument;
+    }
+}
+
+IOReturn com_amdhv_AMDHVVm::getRegsLocked(AMDHVRegs *out)
+{
     const Vmcb *v = (const Vmcb *)fVmcb.va;
     out->rax = v->save.rax;
     out->rbx = fGprs.rbx;
@@ -506,13 +514,30 @@ IOReturn com_amdhv_AMDHVVm::getRegs(AMDHVRegs *out)
     out->r15 = fGprs.r15;
     out->rip    = v->save.rip;
     out->rflags = v->save.rflags;
+    return kIOReturnSuccess;
+}
+
+IOReturn com_amdhv_AMDHVVm::getRegs(AMDHVRegs *out)
+{
+    IOLockLock(fLock);
+    IOReturn rc = getRegsLocked(out);
+    IOLockUnlock(fLock);
+    return rc;
+}
+
+IOReturn com_amdhv_AMDHVVm::getControlRegs(uint64_t *rsp, uint64_t *rip, uint64_t *rflags)
+{
+    IOLockLock(fLock);
+    const Vmcb *v = (const Vmcb *)fVmcb.va;
+    *rsp = v->save.rsp;
+    *rip = v->save.rip;
+    *rflags = v->save.rflags;
     IOLockUnlock(fLock);
     return kIOReturnSuccess;
 }
 
-IOReturn com_amdhv_AMDHVVm::setRegs(const AMDHVRegs *in)
+IOReturn com_amdhv_AMDHVVm::setRegsLocked(const AMDHVRegs *in)
 {
-    IOLockLock(fLock);
     Vmcb *v = (Vmcb *)fVmcb.va;
     v->save.rax = in->rax;
     fGprs.rbx = in->rbx;
@@ -539,8 +564,15 @@ IOReturn com_amdhv_AMDHVVm::setRegs(const AMDHVRegs *in)
         fHaveNextRip = false;
     v->save.rip    = in->rip;
     fVmcs.write(amdhv::vmx::F_GUEST_RFLAGS, in->rflags | 0x2);   /* bit 1 is always set */
-    IOLockUnlock(fLock);
     return kIOReturnSuccess;
+}
+
+IOReturn com_amdhv_AMDHVVm::setRegs(const AMDHVRegs *in)
+{
+    IOLockLock(fLock);
+    IOReturn rc = setRegsLocked(in);
+    IOLockUnlock(fLock);
+    return rc;
 }
 
 /*
@@ -726,11 +758,21 @@ bool com_amdhv_AMDHVVm::writeGuestPredCmd(uint64_t value)
 
 IOReturn com_amdhv_AMDHVVm::getFpu(AMDHVFpuState *out)
 {
-    bzero(out, sizeof(*out));
     IOLockLock(fLock);
     out->xcr0 = fGuestXcr0;
     out->size = fFpuSize;
+    out->reserved = 0;
     bcopy(fGuestFpu.va, out->area, fFpuSize);
+    IOLockUnlock(fLock);
+    return kIOReturnSuccess;
+}
+
+IOReturn com_amdhv_AMDHVVm::getFpuArea(void *dst, uint32_t cap, uint64_t *xcr0)
+{
+    IOLockLock(fLock);
+    const uint32_t n = fFpuSize < cap ? fFpuSize : cap;
+    bcopy(fGuestFpu.va, dst, n);
+    *xcr0 = fGuestXcr0;
     IOLockUnlock(fLock);
     return kIOReturnSuccess;
 }
@@ -777,46 +819,56 @@ IOReturn com_amdhv_AMDHVVm::vmcsRead(uint32_t field, uint64_t *value)
 
 IOReturn com_amdhv_AMDHVVm::runEx(const AMDHVRunIn *in, AMDHVRunOut *out, uint64_t deadline)
 {
-    bzero(out, sizeof(*out));
-    if (in->nWrites > AMDHV_RUN_MAX_WRITES)
+    if (in->nWrites > AMDHV_RUN_MAX_WRITES) {
+        bzero(out, sizeof(*out));
         return kIOReturnBadArgument;
+    }
 
-    IOReturn rc;
+    out->failedWrite = 0;
+    out->reserved = 0;
+
+    IOLockLock(fLock);
+    fVmcs.compensateHostTscLoss(svm::hostTscLoss());
     if (in->flags & AMDHV_RUN_REGS) {
-        rc = setRegs(&in->regs);
-        if (rc != kIOReturnSuccess)
+        IOReturn rc = setRegsLocked(&in->regs);
+        if (rc != kIOReturnSuccess) {
+            IOLockUnlock(fLock);
+            bzero(out, sizeof(*out));
             return rc;
+        }
     }
     for (uint32_t i = 0; i < in->nWrites; i++) {
-        rc = vmcsWrite(in->writes[i].field, in->writes[i].value);
+        IOReturn rc = vmcsWriteLocked(in->writes[i].field, in->writes[i].value);
         if (rc != kIOReturnSuccess) {
-            out->failedWrite = i;
+            IOLockUnlock(fLock);
+            const uint32_t failed = i;
+            bzero(out, sizeof(*out));
+            out->failedWrite = failed;
             return rc;
         }
     }
     if (!(in->flags & AMDHV_RUN_NO_RUN)) {
-        rc = run((in->flags & AMDHV_RUN_SKIP) != 0, &out->exit, deadline);
-        if (rc != kIOReturnSuccess)
+        IOReturn rc = runLocked((in->flags & AMDHV_RUN_SKIP) != 0, &out->exit, deadline);
+        if (rc != kIOReturnSuccess) {
+            IOLockUnlock(fLock);
+            bzero(out, sizeof(*out));
             return rc;
+        }
+    } else {
+        bzero(&out->exit, sizeof(out->exit));
     }
 
-    getRegs(&out->regs);
-    unsigned n = 0;
-    IOLockLock(fLock);                                    /* one lock for all the fields, not one per field */
-#define AMDHV_X(enc) do { uint64_t v_ = 0; (void)fVmcs.read(enc, &v_); out->fields[n++] = v_; } while (0);
-    AMDHV_RUN_FIELDS_LIST(AMDHV_X)
-#undef AMDHV_X
+    getRegsLocked(&out->regs);
+    fVmcs.readRunFields(out->fields);
     IOLockUnlock(fLock);
     return kIOReturnSuccess;
 }
 
-IOReturn com_amdhv_AMDHVVm::vmcsWrite(uint32_t field, uint64_t value)
+IOReturn com_amdhv_AMDHVVm::vmcsWriteLocked(uint32_t field, uint64_t value)
 {
     /* MOV to DR0-DR3 faults on a non-canonical address, and the kext loads these in kernel mode. */
     if (field >= amdhv::vmx::X_DR0 && field <= amdhv::vmx::X_DR3 && (uint64_t)(((int64_t)(value << 16)) >> 16) != value)
         return kIOReturnBadArgument;
-    IOLockLock(fLock);
-    fVmcs.compensateHostTscLoss(svm::hostTscLoss());
     amdhv::vmx::Result r = fVmcs.write(field, value);
     if (r == amdhv::vmx::R_OK && field == amdhv::vmx::F_GUEST_RIP)
         fHaveNextRip = false;           /* the client moved RIP itself */
@@ -829,12 +881,43 @@ IOReturn com_amdhv_AMDHVVm::vmcsWrite(uint32_t field, uint64_t value)
     if (r == amdhv::vmx::R_OK && (field == amdhv::vmx::F_GUEST_CR3 || field == amdhv::vmx::F_GUEST_CR0 ||
                                   field == amdhv::vmx::F_GUEST_CR4 || field == amdhv::vmx::F_GUEST_EFER))
         __atomic_store_n(&fForceTlbFlush, 1, __ATOMIC_RELEASE);
+    return vmcsResultIo(r);
+}
+
+IOReturn com_amdhv_AMDHVVm::vmcsWrite(uint32_t field, uint64_t value)
+{
+    IOLockLock(fLock);
+    fVmcs.compensateHostTscLoss(svm::hostTscLoss());
+    IOReturn rc = vmcsWriteLocked(field, value);
     IOLockUnlock(fLock);
-    switch (r) {
-    case amdhv::vmx::R_OK:         return kIOReturnSuccess;
-    case amdhv::vmx::R_READ_ONLY:  return kIOReturnNotWritable;
-    default:                     return kIOReturnBadArgument;
+    return rc;
+}
+
+IOReturn com_amdhv_AMDHVVm::vmcsWriteMany(const AMDHVVmcsWrite *writes, uint32_t n, uint32_t *failed,
+                                          uint32_t *firstFailed, IOReturn *firstRc)
+{
+    uint32_t failedCount = 0, firstIdx = 0;
+    IOReturn first = kIOReturnSuccess;
+    IOLockLock(fLock);
+    fVmcs.compensateHostTscLoss(svm::hostTscLoss());
+    for (uint32_t i = 0; i < n; i++) {
+        IOReturn rc = vmcsWriteLocked(writes[i].field, writes[i].value);
+        if (rc != kIOReturnSuccess) {
+            if (failedCount == 0) {
+                firstIdx = i;
+                first = rc;
+            }
+            failedCount++;
+        }
     }
+    IOLockUnlock(fLock);
+    if (failed)
+        *failed = failedCount;
+    if (firstFailed)
+        *firstFailed = firstIdx;
+    if (firstRc)
+        *firstRc = first;
+    return failedCount ? first : kIOReturnSuccess;
 }
 
 void com_amdhv_AMDHVVm::dumpVmcb(const char *why)

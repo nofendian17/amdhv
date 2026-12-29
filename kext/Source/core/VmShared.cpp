@@ -11,6 +11,7 @@
 #include "RunDeadline.hpp"
 #include "SleepPolicy.hpp"
 #include "TlbPolicy.hpp"
+#include "LazyLookup.hpp"
 #include "X86.hpp"
 #include "Log.hpp"
 #include "SVM.hpp"
@@ -366,13 +367,15 @@ int com_amdhv_AMDHVVmShared::lazySlot(const amdhv::npt::Table *table) const
 /* The registration covering `gpa`, or nullptr. Registrations are kept sorted by gpa. */
 com_amdhv_AMDHVVmShared::LazyReg *com_amdhv_AMDHVVmShared::findLazyReg(int slot, uint64_t gpa) const
 {
-    for (LazyReg *r = fLazy[slot]; r; r = r->next) {
-        if (r->gpa > gpa)
-            break;
-        if (gpa < r->gpa + r->size)
-            return r;
-    }
-    return nullptr;
+    return const_cast<LazyReg *>(amdhv::lazy::find(fLazy[slot], gpa));
+}
+
+/* Caller holds fRw for reading. No locks taken here, and no vCPU is kicked. */
+bool com_amdhv_AMDHVVmShared::lazyCoversLocked(uint32_t space, uint64_t gpa)
+{
+    amdhv::npt::Table *table = tableFor(space);
+    const int slot           = table ? lazySlot(table) : -1;
+    return slot >= 0 && amdhv::lazy::covers(fLazy[slot], gpa);
 }
 
 /* Ensure no registration crosses `boundary` (split it, sharing its chunk). False only on OOM. */

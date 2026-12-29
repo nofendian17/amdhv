@@ -484,6 +484,88 @@ void testCapabilities()
     CHECK(f.st.write(0x4002, bit(21) | bit(17)) == R_INVALID_FIELD);
 }
 
+
+void testReadRunFields()
+{
+    Fixture f;
+    static const uint32_t kRunFields[AMDHV_RUN_NFIELDS] = {
+#define AMDHV_X(enc) enc,
+        AMDHV_RUN_FIELDS_LIST(AMDHV_X)
+#undef AMDHV_X
+    };
+
+    /* Give every run field a distinct, non-trivial value (including the shadows and
+     * conversions that readRunFields() must replicate without going through read()). */
+    CHECK(f.st.write(0x4002, CPU_HLT_EXIT | CPU_TPR_SHADOW | CPU_MWAIT_EXIT | CPU_INTR_WINDOW) == R_OK);
+    CHECK(f.st.write(0x6800, 0x20000031) == R_OK);                 /* NW kept in shadow */
+    CHECK(f.st.write(0x6802, 0x0000000123400000ull) == R_OK);
+    CHECK(f.st.write(0x6804, 0x2620) == R_OK);                     /* VMXE kept in shadow */
+    CHECK(f.st.write(0x2806, 0xD01) == R_OK);
+    CHECK(f.st.write(0x681a, 0x400) == R_OK);
+    CHECK(f.st.write(X_CR2, 0xdeadbeef000ull) == R_OK);
+    CHECK(f.st.write(0x4824, 8) == R_OK);                          /* NMI blocking only */
+    CHECK(f.st.write(0x4826, 3) == R_OK);                          /* activity state */
+    f.vmcb.control.intCtl = INT_CTL_V_INTR_MASKING | 0xB;
+    f.vmcb.save.cpl = 3;
+
+    struct SegInit { uint32_t sel, lim, ar, base; };
+    const SegInit segs[8] = {
+        { 0x10, 0xFFFF, 0x0A09B, 0x1000 }, { 0x08, 0xFFFFF, 0x0A09B, 0x2000 },
+        { 0x1B, 0xFFFF, 0x0F093, 0x3000 }, { 0x23, 0xFFFF, 0x0C093, 0x4000 },
+        { 0x2B, 0xFFFF, 0x0C093, 0x5000 }, { 0x33, 0xFFFF, 0x0C093, 0x6000 },
+        { 0x3B, 0xFFFF, 0x0082B, 0x7000 }, { 0x43, 0xFFFF, 0x0088B, 0x8000 },
+    };
+    const uint32_t selEnc[8] = { 0x0800, 0x0802, 0x0804, 0x0806, 0x0808, 0x080a, 0x080c, 0x080e };
+    const uint32_t limEnc[8] = { 0x4800, 0x4802, 0x4804, 0x4806, 0x4808, 0x480a, 0x480c, 0x480e };
+    const uint32_t arEnc[8]  = { 0x4814, 0x4816, 0x4818, 0x481a, 0x481c, 0x481e, 0x4820, 0x4822 };
+    const uint32_t baseEnc[8] = { 0x6806, 0x6808, 0x680a, 0x680c, 0x680e, 0x6810, 0x6812, 0x6814 };
+    for (unsigned i = 0; i < 8; i++) {
+        CHECK(f.st.write(selEnc[i], segs[i].sel) == R_OK);
+        CHECK(f.st.write(limEnc[i], segs[i].lim) == R_OK);
+        CHECK(f.st.write(arEnc[i], segs[i].ar) == R_OK);
+        CHECK(f.st.write(baseEnc[i], segs[i].base) == R_OK);
+    }
+    CHECK(f.st.write(0x4810, 0x7F) == R_OK && f.st.write(0x4812, 0xFFF) == R_OK);
+    CHECK(f.st.write(0x6816, 0x9000) == R_OK && f.st.write(0x6818, 0xA000) == R_OK);
+    CHECK(f.st.write(0x4012, ENTRY_IA32E_GUEST) == R_OK);
+
+    auto compare = [&]() {
+        uint64_t fast[AMDHV_RUN_NFIELDS];
+        f.st.readRunFields(fast);
+        for (unsigned i = 0; i < AMDHV_RUN_NFIELDS; i++) {
+            uint64_t slow = 0;
+            CHECK(f.st.read(kRunFields[i], &slow) == R_OK);
+            if (fast[i] != slow) {
+                printf("run field %u (%#x): fast %#llx slow %#llx\n", i, kRunFields[i],
+                       (unsigned long long)fast[i], (unsigned long long)slow);
+                fails++;
+            }
+        }
+    };
+
+    compare();
+    f.st.applyControls();                                          /* EFER.LMA, RFLAGS bit 1, intCtl */
+    compare();
+    f.vmcb.control.exitCode = EXIT_HLT;
+    f.vmcb.control.exitIntInfo = (1u << 31) | (3u << 8) | 14;
+    f.vmcb.control.exitIntInfoErr = 6;
+    CHECK(f.st.recordExit(0));
+    compare();
+    f.st.recordSynthetic(VMX_EXT_INTR, 0x800000ec, 0);
+    compare();
+    CHECK(f.st.write(0x4016, (1u << 31) | (4u << 8) | 0x21) == R_OK);
+    f.st.applyControls();
+    compare();
+
+    /* reset() must clear the cached control shadows just like the shadow array. */
+    f.st.reset();
+    uint64_t v = ~0ull;
+    CHECK(f.st.read(0x4002, &v) == R_OK && v == 0);
+    CHECK(!f.st.tprShadowActive() && f.st.tprThreshold() == 0);
+    CHECK(f.st.read(0x4004, &v) == R_OK && v == 0);
+    f.st.applyControls();
+    CHECK(!(f.vmcb.control.interceptVec3 & V3_HLT) && (f.vmcb.control.interceptExc & kHostInterceptedExceptions));
+}
 } // namespace
 
 int main()
@@ -498,6 +580,7 @@ int main()
     testEventInjection();
     testRecordExit();
     testExtensionsAndMsrs();
+    testReadRunFields();
     if (fails) {
         printf("vmcs_state_test: %d FAILED\n", fails);
         return 1;
